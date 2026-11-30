@@ -519,6 +519,7 @@ class VisionLLMClient:
         media_notes: list[dict[str, Any]] = []
         pic_idx = 0
         vid_idx = 0
+        aud_idx = 0
         use_ninfer = self.config.backend == "ninfer"
 
         for att in attachments:
@@ -533,6 +534,11 @@ class VisionLLMClient:
                 parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}):"})
                 parts.append({"type": "image_url", "image_url": {"url": uri}})
                 media_notes.append({"label": label, "kind": "image", "filename": path.name})
+            elif kind == "audio":
+                aud_idx += 1
+                label = f"<Audio {aud_idx}>"
+                parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}):"})
+                media_notes.append({"label": label, "kind": "audio", "filename": path.name})
             elif kind == "video":
                 vid_idx += 1
                 label = f"<Video {vid_idx}>"

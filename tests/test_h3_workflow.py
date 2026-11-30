@@ -436,3 +436,38 @@ def test_curveattn_sparse_dense_fallback_without_sol():
     assert calls, "dense backend must be invoked for the owned step"
     assert state.dense_calls == 1 and state.sparse_calls == 0
     assert state.last_reason == "test GPU has no sol_attn; using dense"
+
+
+def test_keep_reference_audio_and_audio_refs_wire_into_graph():
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    req = H3GenerationRequest(
+        prompt="Keep the street ambience.",
+        mode="REF2VA",
+        duration=7.0,
+        aspect_ratio="16:9",
+        attention_preset="dense_kitchen",
+        ref_images=["glimmer_studio/ref1.png"],
+        ref_videos=["glimmer_studio/clip1.mp4"],
+        ref_audios=["glimmer_studio/music.wav"],
+        use_video_audio=True,
+    )
+    graph, _ = build_h3_workflow(req, cfg)
+    assert _validate_subset(graph) == []
+    enc = next(n for n in graph.values() if n["class_type"] == "KeystoneReferenceEncodes")
+    assert enc["inputs"]["ref_video_use_own_audio"] is True
+    aud_keys = sorted(k for k in enc["inputs"] if k.startswith("ref_audios.ref_audio_"))
+    assert len(aud_keys) == 1
+    loader_id = next(nid for nid, n in graph.items() if n["class_type"] == "LoadAudio")
+    assert enc["inputs"][aud_keys[0]] == [loader_id, 0]
+
+    req_off = H3GenerationRequest(
+        prompt="Fresh score.",
+        mode="REF2VA",
+        duration=7.0,
+        aspect_ratio="16:9",
+        attention_preset="dense_kitchen",
+        ref_videos=["glimmer_studio/clip1.mp4"],
+    )
+    graph_off, _ = build_h3_workflow(req_off, cfg)
+    enc_off = next(n for n in graph_off.values() if n["class_type"] == "KeystoneReferenceEncodes")
+    assert enc_off["inputs"]["ref_video_use_own_audio"] is False

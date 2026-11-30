@@ -1068,7 +1068,7 @@ class StudioServer:
             ref_images=ref_images,
             ref_videos=ref_videos,
             ref_audios=ref_audios,
-            use_video_audio=bool(body.get("use_video_audio", False)),
+            use_video_audio=bool(body.get("use_video_audio", cfg.generation.use_video_audio)),
             guide_audio=bool(body.get("guide_audio", False)),
             loras=list(loras_in or []),
             lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,

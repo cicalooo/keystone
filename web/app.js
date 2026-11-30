@@ -81,6 +81,7 @@ const state = {
   clipDevice: "default",
   videoVaeName: "",
   audioVaeName: "",
+  useVideoAudio: false,
 
   attentionPreset: "curveattn_vsa_chunked",
   attention: {
@@ -601,6 +602,7 @@ function buildSettingsPayload() {
       cfg: state.cfg,
       seed: state.seed,
       sampler_name: state.samplerName,
+      use_video_audio: !!state.useVideoAudio,
       lora_quantized_layers: state.loraQuantizedLayers,
       loras: state.loras.map((r) => ({
         on: !!r.on,
@@ -1222,9 +1224,16 @@ function renderAttachments() {
   header.innerHTML = `
     <span>Pinned references (${state.attachments.length}) · kept across chat turns</span>
     ${hasImg && !hasVid ? `<button class="ref-role-pill" id="btn-toggle-ref-role" title="Switch how attached reference images are used">${escapeHtml(roleLabel)}</button>` : ""}
+    ${state.attachments.some((a) => a.kind === "video") ? `<button class="ref-role-pill" id="btn-toggle-ref-audio" title="Keep the original reference video audio instead of generating new audio">${state.useVideoAudio ? "✓ Keep ref audio" : "Keep ref audio"}</button>` : ""}
     <button class="ref-clear-btn" id="btn-clear-refs" title="Remove all pinned references">Clear refs</button>
   `;
   strip.appendChild(header);
+  const refAudioBtn = header.querySelector("#btn-toggle-ref-audio");
+  if (refAudioBtn) refAudioBtn.addEventListener("click", () => {
+    state.useVideoAudio = !state.useVideoAudio;
+    renderAttachments();
+    scheduleAutoSave(true);
+  });
 
   const roleBtn = header.querySelector("#btn-toggle-ref-role");
   if (roleBtn) {
@@ -1266,6 +1275,7 @@ function renderAttachments() {
       <span class="att-tag">${escapeHtml(tag)}</span>
       <span>${escapeHtml(att.filename)}</span>
       ${dim ? `<span class="att-dim">${escapeHtml(dim)}</span>` : ""}
+      ${att.kind === "audio" && Number(att.duration_s) > 0 ? `<span class="att-dim" title="Audio duration">${fmtTrimSec(att.duration_s)}s</span>` : ""}
       ${trimLabel ? `<span class="att-trim-badge" title="Trimmed reference range">${escapeHtml(trimLabel)}</span>` : ""}
       ${att.kind === "video" && Number(att.duration_s) > 0 ? `<button class="composer-att-trim" title="Trim video reference">✂</button>` : ""}
       <button class="composer-att-rm" title="Remove reference">✕</button>
@@ -2244,6 +2254,7 @@ function buildWorkflowRequestBody(overrides = {}) {
     loras: state.loras,
     lora_quantized_layers: state.loraQuantizedLayers,
     attachment_ids: overrides.attachment_ids ?? state.attachments.map((x) => x.id),
+    use_video_audio: !!state.useVideoAudio,
     batch_count: overrides.batch_count || 1,
   };
 }
@@ -2649,6 +2660,7 @@ function populateSelectors() {
   state.hardware = { ...state.hardware, ...(cfg.hardware || {}) };
   state.loraQuantizedLayers = gen.lora_quantized_layers || "auto";
   state.loras = Array.isArray(gen.loras) ? gen.loras.map((r) => ({ ...r })) : [];
+  state.useVideoAudio = !!gen.use_video_audio;
 
   state.unetName = cfg.comfy.default_unet;
   state.unetWeightDtype = cfg.comfy.unet_weight_dtype || "default";

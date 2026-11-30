@@ -593,6 +593,7 @@ class GenerationConfig:
     scheduler: str = "power_shift"
     shift_video: float = 12.0
     shift_audio: float = 3.0
+    use_video_audio: bool = False
     lora_quantized_layers: str = "auto"
     loras: list[dict[str, Any]] = field(default_factory=list)
 

@@ -566,3 +566,43 @@ def test_stream_chat_empty_completion_raises_instead_of_fake_done():
             vllm_mod.aiohttp.ClientSession = real_session
 
     asyncio.run(_run())
+
+
+def test_keep_audio_request_mapping_and_audio_tag(tmp_path):
+    from pipeline.vision_llm import VisionLLMClient
+
+    assert PipelineConfig().generation.use_video_audio is False
+
+    pipe = load_pipeline(tmp_path / "config.json")
+    st = _make_store(tmp_path)
+    srv = StudioServer(pipe, st)
+    try:
+        r1, _ = srv._request_from_body({"prompt": "x", "mode": "T2VA"})
+        assert r1.use_video_audio is False
+        r2, _ = srv._request_from_body({"prompt": "x", "mode": "REF2VA", "use_video_audio": True})
+        assert r2.use_video_audio is True
+        pipe.config.generation.use_video_audio = True
+        r3, _ = srv._request_from_body({"prompt": "x", "mode": "T2VA"})
+        assert r3.use_video_audio is True
+
+        wav = tmp_path / "ref.wav"
+        wav.write_bytes(b"RIFF....WAVE")
+        rec = st.save_attachment(
+            {"filename": "ref.wav", "kind": "audio", "mime": "audio/wav", "path": str(wav)}
+        )
+        r4, atts = srv._request_from_body(
+            {"prompt": "x", "mode": "REF2VA", "attachment_ids": [rec["id"]]}
+        )
+        assert r4.ref_audios == [str(wav)]
+        assert r4.mode == "REF2VA"
+        assert atts and atts[0]["kind"] == "audio"
+    finally:
+        st.close()
+
+    client = VisionLLMClient(pipe.config.llm, pipe.berth)
+    parts, notes = client.build_multimodal_user_content(
+        "hi", [{"id": "au1", "kind": "audio", "filename": "ref.wav", "path": str(wav)}]
+    )
+    assert parts[0] == {"type": "text", "text": "<Audio 1> (ref.wav):"}
+    assert parts[-1] == {"type": "text", "text": "hi"}
+    assert notes and notes[0]["kind"] == "audio"
