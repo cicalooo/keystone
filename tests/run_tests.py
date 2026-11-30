@@ -32,6 +32,27 @@ if "pytest" not in sys.modules:
         pmod.mark = _Mark()  # type: ignore[attr-defined]
         sys.modules["pytest"] = pmod
 
+def _cases_for(mod_name: str, name: str, fn) -> list[tuple[str, dict]]:
+    """Expand one test into (label, kwargs) cases.
+
+    Supports the no-pytest shim (`fn._parametrize`) and real pytest
+    (`@pytest.mark.parametrize`, stored on `fn.pytestmark`), so the suite
+    runs the same whether or not pytest is installed in the venv.
+    """
+    if hasattr(fn, "_parametrize"):
+        arg, vals = fn._parametrize
+        return [(f"{mod_name}.{name}[{v}]", {arg: v}) for v in vals]
+    for mark in getattr(fn, "pytestmark", []):
+        if getattr(mark, "name", "") != "parametrize" or len(mark.args) < 2:
+            continue
+        names = [n.strip() for n in str(mark.args[0]).split(",")]
+        cases = []
+        for v in mark.args[1]:
+            row = tuple(v) if isinstance(v, (tuple, list)) else (v,)
+            cases.append((f"{mod_name}.{name}[{row[0]}]", dict(zip(names, row))))
+        return cases
+    return [(f"{mod_name}.{name}", {})]
+
 
 def main() -> int:
     passed = 0
@@ -51,10 +72,7 @@ def main() -> int:
         for name, fn in inspect.getmembers(mod, inspect.isfunction):
             if not name.startswith("test_"):
                 continue
-            cases = [(f"{mod_name}.{name}", {})]
-            if hasattr(fn, "_parametrize"):
-                arg, vals = fn._parametrize
-                cases = [(f"{mod_name}.{name}[{v}]", {arg: v}) for v in vals]
+            cases = _cases_for(mod_name, name, fn)
             sig = inspect.signature(fn)
             for label, kw in cases:
                 try:
