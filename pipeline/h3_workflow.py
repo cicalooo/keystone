@@ -55,6 +55,23 @@ def _normalize_lora_rows(raw_loras: list[dict[str, Any]] | None) -> list[dict[st
     return out
 
 
+def _sol_sparse_available() -> bool:
+    """True when the compiled Kitchen sol_attn kernels can run on this host.
+
+    Unknown/probe failure returns True: the CurveAttn node re-probes at apply
+    time and falls back to dense per call, so the builder only steps down to
+    dense_kitchen on a definitive False.
+    """
+    try:
+        import comfy_kitchen as ck
+    except Exception:
+        return True
+    try:
+        return bool(ck.sol_attn_is_available())
+    except Exception:
+        return True
+
+
 def _resolve_attention_preset(
     req: H3GenerationRequest,
     config: PipelineConfig,
@@ -131,6 +148,14 @@ def _resolve_attention_preset(
             )
             key = "curveattn_vsa_chunked"
             preset = dict(ATTENTION_PRESETS[key])
+    if preset["backend"] == "curveattn" and not _sol_sparse_available():
+        notes.append(
+            "Comfy Kitchen sol_attn is not available on this GPU "
+            "(needs sm_80+ CUDA or WMMA HIP); stepped down "
+            f"{key} -> dense_kitchen (dense reference attention)."
+        )
+        key = "dense_kitchen"
+        preset = dict(ATTENTION_PRESETS[key])
 
     if preset["backend"] == "curveattn":
         preset["keep_percent"] = _clamp(preset.get("keep_percent", 10.0), 0.5, 95.0)

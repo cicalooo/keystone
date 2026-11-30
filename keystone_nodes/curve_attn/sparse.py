@@ -55,6 +55,25 @@ SELECTIONS = ("sla", "sol-attn", "vsa", "reblock")
 DENSE_BACKENDS = ("comfy_kitchen_int8", "pytorch")
 QKV_MODES = ("native", "owned_bf16", "chunked")
 VSA_PLAN_CACHE = 4
+def _sol_backend_available() -> tuple[bool, str | None]:
+    """Probe the compiled Kitchen sol_attn kernels without raising.
+
+    Returns (True, None) when sparse attention can run, else (False, reason).
+    An unprobable backend (CPU-only torch, missing ext) counts as unavailable
+    so fresh installs fall back to dense rendering instead of erroring.
+    """
+    try:
+        if ck.sol_attn_is_available():
+            return True, None
+    except Exception as exc:
+        return False, f"sol_attn probe failed ({exc}); using dense"
+    try:
+        cap = torch.cuda.get_device_capability()
+    except Exception:
+        cap = None
+    detail = f"sm_{cap[0]}{cap[1]}" if cap else "no CUDA device"
+    return False, (f"Comfy Kitchen sol_attn is not available on this GPU ({detail}, "
+                   "needs sm_80+ CUDA or WMMA HIP); using dense")
 
 
 # ---------------------------------------------------------------- validation
@@ -121,6 +140,12 @@ def is_fatal_device_error(exc) -> bool:
 
 
 class SparseState:
+    # CurveAttn Sparse never hard-fails on missing kernels: apply_sparse()
+    # sets these per patched model; the default keeps directly-constructed
+    # states (tests) on the sparse path.
+    sol_available = True
+    sol_unavailable_reason = None
+
     def __init__(self, *, dense_attention, selection="sla", keep_ratio=.2,
                  keep_ratio_end=None, tau=1.3, tau_end=None, min_tokens=12288,
                  dense_steps=frozenset(), dense_last_steps=0, tail=False, token_aug=0,
@@ -682,6 +707,9 @@ def make_attention_override(state: SparseState, previous=None):
             return dense("attention mask present")
         if state.failure_reason is not None:
             return dense(state.failure_reason)
+        if not getattr(state, "sol_available", True):
+            return dense(state.sol_unavailable_reason
+                         or "Comfy Kitchen sol_attn is not available on this GPU; using dense")
         owned = isinstance(q, AttentionTensorContainer)
         inputs = [tensor.peek() for tensor in (q, k, v)] if owned else [q, k, v]
         tokens = inputs[0].shape[2] if skip_reshape else inputs[0].shape[1]
@@ -877,8 +905,9 @@ def apply_sparse(model, *, selection="sla", keep_percent=20.0, keep_percent_end=
     if cache is not None and cache.span == "whole" and qkv_mode != "native" \
             and selection != "reblock":
         raise ValueError(f"{WHO}: whole-span CurveAttn Cache requires native qkv_mode")
-    if not ck.sol_attn_is_available():
-        raise RuntimeError(f"{WHO}: Comfy Kitchen sol_attn is not available on this GPU.")
+    sol_available, sol_reason = _sol_backend_available()
+    if not sol_available:
+        LOG.warning("%s: %s", WHO, sol_reason)
     dense_attention = get_attention_function(dense_backend, None)
     if dense_attention is None:
         raise RuntimeError(f"{WHO}: dense backend {dense_backend} is unavailable.")
@@ -932,6 +961,8 @@ def apply_sparse(model, *, selection="sla", keep_percent=20.0, keep_percent_end=
         qkv_mode=qkv_mode, prepared_available=prepared_available, verbose=bool(verbose),
         reblock_summary=reblock_summary, reblock_updates=int(reblock_updates),
         reblock_refresh=int(reblock_refresh))
+    state.sol_available = sol_available
+    state.sol_unavailable_reason = sol_reason
 
     state.vsa_gate = vsa_gate
     m = model.clone()

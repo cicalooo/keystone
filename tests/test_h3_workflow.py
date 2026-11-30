@@ -371,3 +371,68 @@ def test_smallbig_ignores_curveattn_overrides_and_clamps_sparsity():
     sb = next(n for n in g.values() if n["class_type"] == "KeystoneSmallBigAttention")
     assert sb["inputs"]["dense_backend"] == "comfy_kitchen"
     assert sb["inputs"]["sparsity_ratio"] <= 0.95
+
+
+def test_curveattn_steps_down_to_dense_without_sol():
+    import comfy_kitchen as ck
+    real = ck.sol_attn_is_available
+    ck.sol_attn_is_available = lambda *args, **kwargs: False
+    try:
+        cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+        req = H3GenerationRequest(
+            prompt="Fresh install probe.",
+            mode="T2VA",
+            duration=5.0,
+            aspect_ratio="16:9",
+            attention_preset="curveattn_vsa_chunked",
+        )
+        graph, meta = build_h3_workflow(req, cfg)
+    finally:
+        ck.sol_attn_is_available = real
+    assert meta["attention_preset"] == "dense_kitchen"
+    class_types = {n["class_type"] for n in graph.values()}
+    assert "KeystoneCurveAttnSparse" not in class_types
+    assert "ModelAttentionBackend" in class_types
+    assert any("sol_attn" in note for note in meta["notes"])
+    assert _validate_subset(graph) == []
+
+
+def test_sol_backend_probe_never_raises_and_reports_reason():
+    import comfy_kitchen as ck
+    from keystone_nodes.curve_attn import sparse as curve_sparse
+
+    real = ck.sol_attn_is_available
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    ck.sol_attn_is_available = _boom
+    try:
+        available, reason = curve_sparse._sol_backend_available()
+    finally:
+        ck.sol_attn_is_available = real
+    assert available is False
+    assert reason and "dense" in reason
+
+
+def test_curveattn_sparse_dense_fallback_without_sol():
+    import torch
+    from keystone_nodes.curve_attn import sparse as curve_sparse
+
+    calls = []
+
+    def _dense(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "dense-out"
+
+    state = curve_sparse.SparseState(dense_attention=_dense, min_tokens=0)
+    state.sol_available = False
+    state.sol_unavailable_reason = "test GPU has no sol_attn; using dense"
+    options = curve_sparse.publish({}, state, state.base_decision())
+    override = curve_sparse.make_attention_override(state)
+    q = torch.zeros((1, 64, 256), dtype=torch.float32)
+    out = override(None, q, q, q, 2, transformer_options=options)
+    assert out == "dense-out"
+    assert calls, "dense backend must be invoked for the owned step"
+    assert state.dense_calls == 1 and state.sparse_calls == 0
+    assert state.last_reason == "test GPU has no sol_attn; using dense"
