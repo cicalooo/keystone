@@ -1,0 +1,367 @@
+"""Tests for SQLite persistence, Berth arbitration, aiohttp REST/WS routes, and zero-CivitAI policy."""
+from __future__ import annotations
+
+import asyncio
+import re
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+STUDIO_ROOT = Path(__file__).resolve().parent.parent
+if str(STUDIO_ROOT) not in sys.path:
+    sys.path.insert(0, str(STUDIO_ROOT))
+
+from pipeline.config import load_pipeline_config
+from pipeline.loader import load_pipeline
+from server.app import STREAM_TOKEN_HEADER, create_app
+from server.store import StudioStore
+from server.vault import MemoryKeyring, VaultManager
+
+
+def _make_test_store(tmp_path: Path, name: str = "studio.db") -> StudioStore:
+    vault = VaultManager(tmp_path / f"{name}.vault.json", keyring=MemoryKeyring())
+    return StudioStore(tmp_path / name, vault=vault)
+
+
+def _extract_stream_token(html: str) -> str:
+    m = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', html)
+    assert m, "keystone-stream-token meta tag not found in index.html"
+    return m.group(1)
+
+
+def test_store_conversations_branching_and_jobs(tmp_path):
+    st = _make_test_store(tmp_path, "test.db")
+    try:
+        conv = st.create_conversation(title="Neon scene", h3_mode="REF2VA")
+        m1 = st.add_message(conv["id"], "user", "Make a rain shot")
+        m2 = st.add_message(
+            conv["id"],
+            "assistant",
+            "Mode: I2VA\nDuration: 8 seconds | Aspect ratio: 9:16",
+            reasoning="Analyze lighting...",
+            h3_meta={"mode": "I2VA", "duration": 8, "aspect_ratio": "9:16", "enhanced_prompt": "Rain shot"},
+            metrics={"total_tokens": 500, "elapsed_s": 5.0, "tok_per_s": 100.0},
+            parent_id=m1["id"],
+        )
+        branch = st.branch_from_message(m2["id"])
+        assert branch is not None
+        assert "(branch)" in branch["title"]
+        assert len(st.list_messages(branch["id"])) == 2
+
+        job = st.create_job(
+            prompt_id="pid_123",
+            conversation_id=conv["id"],
+            message_id=m2["id"],
+            aspect_ratio="9:16",
+            duration=8,
+            mode="I2VA",
+            attention_preset="curveattn_vsa_chunked",
+            cache_preset="turbo_safe",
+        )
+        assert job["status"] == "queued"
+        updated = st.update_job_by_prompt_id("pid_123", status="done", step=8, outputs=[{"filename": "out.mp4"}])
+        assert updated["status"] == "done"
+        assert updated["outputs"][0]["filename"] == "out.mp4"
+    finally:
+        st.close()
+
+
+def test_no_civitai_anywhere_in_studio_code():
+    for folder in ("web", "server", "pipeline"):
+        for p in (STUDIO_ROOT / folder).rglob("*"):
+            if p.is_file() and p.suffix in (".py", ".js", ".html", ".css"):
+                text = p.read_text(encoding="utf-8", errors="ignore").lower()
+                assert "civitai" not in text, f"Forbidden CivitAI reference found in {p}"
+                if folder == "web":
+                    assert "\uff0b" not in text, f"Missing-glyph U+FF0B found in {p}"
+
+
+def test_server_endpoints_and_path_traversal_blocked(tmp_path):
+    async def _run():
+        cfg_file = tmp_path / "config.json"
+        pipe = load_pipeline(cfg_file)
+        pipe.config.state_dir = str(tmp_path)
+        # Avoid real ComfyUI WS connection during unit test
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
+
+        st = _make_test_store(tmp_path, "studio.db")
+        app = create_app(pipeline=pipe, store=st)
+
+        async with TestClient(TestServer(app)) as client:
+            # External callers without chat stream session cookie + token are rejected (403)
+            for ep in ("/api/conversations", "/api/bootstrap"):
+                unauth = await client.get(ep)
+                assert unauth.status == 403, f"Expected 403 for external GET {ep}, got {unauth.status}"
+            unauth_wf = await client.post("/api/workflow/preview", json={"prompt": "x"})
+            assert unauth_wf.status == 403
+
+            # Loading GET / mints HttpOnly SameSite=Strict session cookie + ephemeral stream token
+            r_idx = await client.get("/")
+            assert r_idx.status == 200
+            set_cookie = r_idx.headers.get("Set-Cookie", "")
+            assert "keystone_chat_session=" in set_cookie
+            assert "HttpOnly" in set_cookie
+            assert "SameSite=Strict" in set_cookie
+            assert "no-store" in (r_idx.headers.get("Cache-Control") or "")
+            html_body = await r_idx.text()
+            assert "__KEYSTONE_ASSET_V__" not in html_body
+            assert "<script>" not in html_body
+            assert "/static/theme_init.js?v=" in html_body
+            assert "/static/styles.css?v=" in html_body
+            assert "/static/app.js?v=" in html_body
+            for asset in ("/static/theme_init.js", "/static/styles.css", "/static/app.js", "/static/pip_preview.js"):
+                ra = await client.get(asset)
+                assert ra.status == 200
+                assert ra.headers.get("Cache-Control") == "no-cache"
+            tok = _extract_stream_token(html_body)
+            hdrs = {STREAM_TOKEN_HEADER: tok}
+
+            # Cookie alone without X-Glimmer-Stream-Token header is rejected
+            assert (await client.get("/api/conversations")).status == 403
+
+            # Cross-origin caller even with cookie + token is rejected
+            cross = await client.get(
+                "/api/conversations",
+                headers={**hdrs, "Origin": "http://evil.example"},
+            )
+            assert cross.status == 403
+
+            r = await client.get("/api/bootstrap", headers=hdrs)
+            assert r.status == 200
+            boot = await r.json()
+            assert "curveattn_vsa_chunked" in boot["attention_presets"]
+            assert "curveattn_reblock_pooled" in boot["attention_presets"]
+            assert boot["vault"]["unlocked"] is True
+
+            # Live model rescan endpoint
+            rm = await client.get("/api/models", headers=hdrs)
+            assert rm.status == 200
+            mdata = await rm.json()
+            assert "video_vaes" in mdata["discovered_models"]
+            assert "loras" in mdata["discovered_models"]
+
+            # Auto-save settings endpoint writes to isolated tmp_path/config.json
+            rs = await client.post(
+                "/api/settings",
+                headers=hdrs,
+                json={
+                    "comfy": {
+                        "default_unet": "minimax_h3_turbo.safetensors",
+                        "compute_dtype": "bf16",
+                        "enable_fp16_accumulation": True,
+                        "default_video_vae": "minimax_h3_sol_vae.safetensors",
+                        "default_audio_vae": "minimax_h3_audio_vae.safetensors",
+                    },
+                    "attention": {"preset": "curveattn_sla_chunked", "keep_percent": 25.0, "cache_preset": "off"},
+                    "generation": {
+                        "steps": 12,
+                        "duration": 6.5,
+                        "h3_snap_mode": "nearest",
+                        "lora_quantized_layers": "auto",
+                        "loras": [{"on": True, "lora": "minimax_h3_character_v1.safetensors", "strength": 0.7}],
+                    },
+                },
+            )
+            assert rs.status == 200
+            assert cfg_file.is_file()
+            reloaded = load_pipeline_config(cfg_file)
+            assert reloaded.comfy.compute_dtype == "bf16"
+            assert reloaded.comfy.enable_fp16_accumulation is True
+            assert reloaded.attention.preset == "curveattn_sla_chunked"
+            assert reloaded.attention.keep_percent == 25.0
+            assert reloaded.generation.steps == 12
+            assert reloaded.generation.duration == 6.5
+            assert reloaded.generation.loras[0]["lora"] == "minimax_h3_character_v1.safetensors"
+
+            # Conversation pinned ref_attachments persistence + branch copy
+            rc = await client.post("/api/conversations", headers=hdrs, json={"title": "Ref Session", "h3_mode": "REF2VA"})
+            assert rc.status == 201
+            conv = await rc.json()
+            fake_ref = [{"id": "att_1", "kind": "image", "filename": "face.png", "path": str(tmp_path / "face.png")}]
+            rp = await client.patch(f"/api/conversations/{conv['id']}", headers=hdrs, json={"ref_attachments": fake_ref})
+            assert rp.status == 200
+            patched = await rp.json()
+            assert len(patched["ref_attachments"]) == 1
+            assert patched["ref_attachments"][0]["id"] == "att_1"
+
+            r2 = await client.post(
+                "/api/workflow/preview",
+                headers=hdrs,
+                json={
+                    "prompt": "Test neon street",
+                    "mode": "T2VA",
+                    "duration": 8,
+                    "aspect_ratio": "9:16",
+                    "attention_preset": "curveattn_vsa_chunked",
+                    "cache_preset": "turbo_safe",
+                },
+            )
+            assert r2.status == 200
+            wf = await r2.json()
+            assert wf["meta"]["attention_preset"] == "curveattn_vsa_chunked"
+            assert any(n["class_type"] == "KeystoneCurveAttnSparse" for n in wf["workflow"].values())
+            assert any(n["class_type"] == "KeystoneLoras" for n in wf["workflow"].values())
+
+            # Path traversal must be rejected
+            r3 = await client.get("/api/outputs/../../etc/passwd")
+            assert r3.status == 404
+
+            # Verify live_preview event relay through WS (authenticated by HttpOnly session cookie)
+            ws = await client.ws_connect("/ws")
+            first = await ws.receive_json()
+            assert first["type"] == "telemetry"
+
+            srv = app["studio_server"]
+            await srv.on_comfy_event(
+                {
+                    "type": "keystone_live_preview",
+                    "data": {
+                        "prompt_id": "p_live",
+                        "step": 2,
+                        "total": 8,
+                        "mime": "image/jpeg",
+                        "image": "AAAA",
+                        "source": "taehv",
+                        "fps": 24,
+                    },
+                }
+            )
+            ev = await ws.receive_json()
+            assert ev["type"] == "live_preview"
+            assert ev["prompt_id"] == "p_live"
+            assert ev["payload"]["step"] == 2
+            await ws.close()
+
+            # Vault lock -> 423 Locked -> Vault unlock -> 200 OK
+            rlock = await client.post("/api/vault/lock", headers=hdrs)
+            assert rlock.status == 200
+            lock_data = await rlock.json()
+            assert lock_data["vault"]["unlocked"] is False
+            hdrs = {STREAM_TOKEN_HEADER: lock_data["stream_token"]}
+
+            r_locked = await client.get("/api/conversations", headers=hdrs)
+            assert r_locked.status == 423
+
+            runlock = await client.post("/api/vault/unlock", headers=hdrs)
+            assert runlock.status == 200
+            unlock_data = await runlock.json()
+            assert unlock_data["vault"]["unlocked"] is True
+            hdrs = {STREAM_TOKEN_HEADER: unlock_data["stream_token"]}
+
+            r_ok = await client.get("/api/conversations", headers=hdrs)
+            assert r_ok.status == 200
+            convs = (await r_ok.json())["conversations"]
+            assert any(c["title"] == "Ref Session" for c in convs)
+
+    asyncio.run(_run())
+
+
+def test_multiturn_vision_history_retains_image_refs(tmp_path):
+    from PIL import Image
+    from pipeline.vision_llm import VisionLLMClient
+    from pipeline.config import LLMConfig
+
+    img1 = tmp_path / "ref1.png"
+    img2 = tmp_path / "ref2.png"
+    Image.new("RGB", (64, 64), (200, 50, 80)).save(img1)
+    Image.new("RGB", (64, 64), (40, 120, 220)).save(img2)
+
+    att1 = [{"id": "att_1", "kind": "image", "filename": "ref1.png", "path": str(img1)}]
+    att12 = att1 + [{"id": "att_2", "kind": "image", "filename": "ref2.png", "path": str(img2)}]
+
+    client = VisionLLMClient(config=LLMConfig(), berth=None)  # type: ignore[arg-type]
+
+    # Turn 1: injects image_url part on current user turn
+    msgs1, notes1 = client.build_messages_with_history("SYS", [], "Make her smile", att1)
+    assert len(notes1) == 1
+    assert isinstance(msgs1[-1]["content"], list)
+    assert any(p.get("type") == "image_url" for p in msgs1[-1]["content"])
+
+    # Turn 2 with same pinned ref: image stays in history turn 1 (KV cache hit!), turn 2 is plain text
+    hist = [
+        {"role": "user", "content": "Make her smile", "attachments": att1},
+        {"role": "assistant", "content": "Mode: REF2VA\nDuration: 8 seconds | Aspect ratio: 9:16\n```prompt\n...\n```"},
+    ]
+    msgs2, notes2 = client.build_messages_with_history("SYS", hist, "Switch lighting to dusk", att1)
+    assert notes2 == []
+    assert isinstance(msgs2[1]["content"], list)
+    assert any(p.get("type") == "image_url" for p in msgs2[1]["content"])
+    assert msgs2[-1]["content"] == "Switch lighting to dusk"
+
+    # Turn 3 with added ref2: re-injects updated multimodal parts on current turn
+    msgs3, notes3 = client.build_messages_with_history("SYS", hist, "Use <Picture 2> background", att12)
+    assert len(notes3) == 2
+    assert isinstance(msgs3[-1]["content"], list)
+    assert sum(1 for p in msgs3[-1]["content"] if p.get("type") == "image_url") == 2
+
+
+def test_comfy_event_terminal_progress_logging(tmp_path):
+    import logging
+
+    class _ListHandler(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.records: list[str] = []
+
+        def emit(self, record):
+            self.records.append(self.format(record))
+
+    async def _run():
+        pipe = load_pipeline(tmp_path / "config.json")
+        pipe.config.state_dir = str(tmp_path)
+        pipe.comfy.delete_history = AsyncMock(return_value=True)
+        st = _make_test_store(tmp_path, "studio_log.db")
+        app = create_app(pipeline=pipe, store=st)
+        srv = app["studio_server"]
+        st.create_job(
+            prompt_id="pid_log_test_01",
+            conversation_id="conv_x",
+            message_id="msg_x",
+            aspect_ratio="9:16",
+            duration=8.0,
+            mode="T2VA",
+            attention_preset="curveattn_vsa_chunked",
+            cache_preset="off",
+            total_steps=8,
+            workflow={"1": {"class_type": "KeystoneDiffusionModelLoader", "_meta": {"title": "Diffusion Model Loader KJ (H3)"}}},
+        )
+
+        logger = logging.getLogger("keystone.server")
+        prev_level = logger.level
+        logger.setLevel(logging.INFO)
+        h = _ListHandler()
+        logger.addHandler(h)
+        try:
+            await srv.on_comfy_event({"type": "execution_start", "data": {"prompt_id": "pid_log_test_01"}})
+            await srv.on_comfy_event({"type": "executing", "data": {"prompt_id": "pid_log_test_01", "node": "1"}})
+            await srv.on_comfy_event({"type": "progress", "data": {"prompt_id": "pid_log_test_01", "value": 1, "max": 8}})
+            # Duplicate preview for step 1 must NOT double-log step 1
+            await srv.on_comfy_event({"type": "keystone_live_preview", "data": {"prompt_id": "pid_log_test_01", "step": 1, "total": 8}})
+            await srv.on_comfy_event({"type": "progress", "data": {"prompt_id": "pid_log_test_01", "value": 2, "max": 8}})
+            await srv.on_comfy_event({
+                "type": "executed",
+                "data": {"prompt_id": "pid_log_test_01", "output": {"videos": [{"filename": "out.mp4", "subfolder": "video", "type": "output"}]}},
+            })
+            await srv.on_comfy_event({
+                "type": "execution_success",
+                "data": {"prompt_id": "pid_log_test_01"},
+            })
+        finally:
+            logger.removeHandler(h)
+            logger.setLevel(prev_level)
+            st.close()
+
+        joined = "\n".join(h.records)
+        assert "Execution started" in joined
+        assert "Node 1: Diffusion Model Loader KJ (H3)" in joined
+        assert sum("Step 1/8" in r for r in h.records) == 1
+        assert sum("Step 2/8" in r for r in h.records) == 1
+        assert "Done in" in joined and "video/out.mp4" in joined
+        pipe.comfy.delete_history.assert_awaited_once_with("pid_log_test_01")
+
+    asyncio.run(_run())

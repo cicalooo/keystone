@@ -1,0 +1,1683 @@
+"""keystone local aiohttp backend (REST + SSE + WebSocket live preview multiplexer)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import mimetypes
+import os
+import secrets
+import shutil
+import subprocess
+import time
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import av
+from aiohttp import WSMsgType, web
+from PIL import Image
+
+from pipeline import H3GenerationRequest, load_pipeline
+from pipeline.config import (
+    GENERATION_PRESETS,
+    H3_ASPECT_RATIOS,
+    HARDWARE_PROFILES,
+    _pick_existing,
+    discover_local_models,
+    save_pipeline_config,
+)
+from pipeline.berth import write_berth_toml
+from pipeline.loader import KeystonePipeline
+from server.store import StudioStore
+from server.vault import VaultError, VaultLockedError
+
+LOGGER = logging.getLogger("keystone.server")
+STUDIO_ROOT = Path(__file__).resolve().parent.parent
+WEB_DIR = STUDIO_ROOT / "web"
+SESSION_COOKIE = "keystone_chat_session"
+STREAM_TOKEN_HEADER = "X-Keystone-Stream-Token"
+CSP_POLICY = (
+    "default-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' blob:; "
+    "frame-src http://127.0.0.1:8188; "
+    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
+    "connect-src 'self' ws: wss:"
+)
+
+
+def _web_asset_version() -> str:
+    """Return a compact cache-busting token derived from static web asset mtimes."""
+    mtimes: list[int] = []
+    for name in ("styles.css", "app.js", "pip_preview.js", "theme_init.js"):
+        p = WEB_DIR / name
+        if p.is_file():
+            mtimes.append(p.stat().st_mtime_ns)
+    return format(max(mtimes, default=0), "x")
+
+
+def _make_media_thumbnail(src: Path, thumb_dest: Path, kind: str) -> tuple[int, int, float]:
+    w, h, dur = 0, 0, 0.0
+    thumb_dest.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "image":
+        with Image.open(src) as im:
+            w, h = im.size
+            cp = im.convert("RGB")
+            cp.thumbnail((320, 320))
+            cp.save(thumb_dest, format="JPEG", quality=82)
+    elif kind == "video":
+        ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+        ffprobe = shutil.which("ffprobe") or "/usr/bin/ffprobe"
+        try:
+            res = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=width,height,duration",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "json",
+                    str(src),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                info = json.loads(res.stdout)
+                st = (info.get("streams") or [{}])[0]
+                w = int(st.get("width") or 0)
+                h = int(st.get("height") or 0)
+                dur = float(st.get("duration") or (info.get("format") or {}).get("duration") or 0.0)
+        except Exception:
+            pass
+        try:
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(src),
+                    "-vf",
+                    "scale=320:-2",
+                    "-frames:v",
+                    "1",
+                    str(thumb_dest),
+                ],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+        except Exception:
+            pass
+    return w, h, dur
+
+
+def _extract_last_frame_png(src: Path, dest_png: Path) -> tuple[int, int]:
+    """Decode the final video frame via PyAV and save as a PNG."""
+    dest_png.parent.mkdir(parents=True, exist_ok=True)
+    last_frame = None
+
+    def _decode(seek_near_end: bool) -> Any:
+        frame = None
+        with av.open(str(src)) as container:
+            vstreams = [s for s in container.streams if s.type == "video"]
+            if not vstreams:
+                raise ValueError("No video stream found")
+            stream = vstreams[0]
+            stream.thread_type = "AUTO"
+            if seek_near_end and container.duration and container.duration > 2_000_000:
+                try:
+                    container.seek(max(0, int(container.duration - 2_000_000)))
+                except Exception:
+                    pass
+            for f in container.decode(stream):
+                frame = f
+        return frame
+
+    last_frame = _decode(seek_near_end=True)
+    if last_frame is None:
+        last_frame = _decode(seek_near_end=False)
+    if last_frame is None:
+        raise RuntimeError(f"Could not decode any video frames from {src.name}")
+    img = last_frame.to_image().convert("RGB")
+    img.save(dest_png, format="PNG")
+    return img.size
+
+
+def _fmt_duration(secs: float) -> str:
+    s = max(0.0, float(secs))
+    if s < 60.0:
+        return f"{s:.1f}s"
+    m = int(s // 60)
+    rem = int(round(s % 60))
+    if rem == 60:
+        m += 1
+        rem = 0
+    return f"{m}m{rem:02d}s"
+
+
+def _progress_bar(step: int, total: int, width: int = 8) -> str:
+    if total <= 0:
+        return "░" * width
+    filled = max(0, min(width, int(round((step / total) * width))))
+    return "█" * filled + "░" * (width - filled)
+
+
+class StudioServer:
+    def __init__(self, pipeline: KeystonePipeline, store: StudioStore) -> None:
+        self.pipeline = pipeline
+        self.store = store
+        self.vault = store.vault
+        self.state_dir = Path(pipeline.config.state_dir).resolve()
+        self.media_dir = (self.state_dir / "media").resolve()
+        self.thumb_dir = (self.state_dir / "thumbs").resolve()
+        self.output_root = (Path(pipeline.config.comfy.comfy_root) / "output").resolve()
+        self.media_dir.mkdir(parents=True, exist_ok=True)
+        self.thumb_dir.mkdir(parents=True, exist_ok=True)
+        for d in (self.state_dir, self.media_dir, self.thumb_dir):
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+
+        self._ws_clients: set[web.WebSocketResponse] = set()
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._active_chat_cancel: asyncio.Event | None = None
+        self._telemetry_task: asyncio.Task[None] | None = None
+        self._last_prompt_id: str | None = None
+        self._job_timing: dict[str, dict[str, Any]] = {}
+
+    def _mint_stream_session(self) -> tuple[str, str]:
+        sid = secrets.token_urlsafe(32)
+        token = secrets.token_urlsafe(32)
+        self._sessions[sid] = {"token": token, "created_at": time.time()}
+        if len(self._sessions) > 16:
+            oldest = sorted(self._sessions.items(), key=lambda kv: kv[1]["created_at"])[0][0]
+            self._sessions.pop(oldest, None)
+        return sid, token
+
+    @staticmethod
+    def _set_session_cookie(resp: web.StreamResponse, sid: str) -> None:
+        resp.set_cookie(
+            SESSION_COOKIE,
+            sid,
+            httponly=True,
+            samesite="Strict",
+            path="/",
+        )
+
+    def _validate_origin(self, request: web.Request) -> bool:
+        sfs = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            return False
+        origin = (request.headers.get("Origin") or "").strip()
+        if origin:
+            port = self.pipeline.config.port
+            allowed = {
+                f"http://127.0.0.1:{port}",
+                f"http://localhost:{port}",
+                f"{request.scheme}://{request.host}",
+            }
+            if origin not in allowed:
+                return False
+        return True
+
+    def _check_stream_access(
+        self,
+        request: web.Request,
+        *,
+        require_token_header: bool = True,
+        require_unlocked: bool = True,
+    ) -> web.Response | None:
+        if not self._validate_origin(request):
+            return web.json_response({"error": "Cross-origin access denied"}, status=403)
+        sid = request.cookies.get(SESSION_COOKIE, "")
+        sess = self._sessions.get(sid) if sid else None
+        if not sess:
+            return web.json_response(
+                {"error": "Chat access restricted to active keystone chat stream session"},
+                status=403,
+            )
+        if require_token_header:
+            hdr_tok = request.headers.get(STREAM_TOKEN_HEADER, "")
+            if not hdr_tok or not secrets.compare_digest(hdr_tok, sess["token"]):
+                return web.json_response(
+                    {"error": "Missing or invalid stream session token"},
+                    status=403,
+                )
+        if require_unlocked and not self.vault.is_unlocked:
+            return web.json_response(
+                {"error": "Vault is locked", "vault": self.vault.status()},
+                status=423,
+            )
+        return None
+
+    def _ensure_timing(self, pid: str) -> dict[str, Any]:
+        return self._job_timing.setdefault(
+            pid,
+            {"started_at": time.monotonic(), "last_step": 0, "last_step_at": None, "step_times": [], "last_node": ""},
+        )
+
+    def _log_comfy_step(self, pid: str, step: int, total: int) -> None:
+        if not pid or step <= 0 or total <= 0:
+            return
+        t = self._ensure_timing(pid)
+        if step <= int(t["last_step"]):
+            return
+        now = time.monotonic()
+        prev_t = t["last_step_at"] if t["last_step_at"] is not None else t["started_at"]
+        step_dt = max(0.01, now - prev_t)
+        delta_steps = max(1, step - int(t["last_step"]))
+        t["step_times"].append(step_dt / delta_steps)
+        t["last_step"] = step
+        t["last_step_at"] = now
+        avg = sum(t["step_times"]) / len(t["step_times"])
+        elapsed = now - t["started_at"]
+        eta = avg * max(0, total - step)
+        pct = int(round((step / total) * 100))
+        bar = _progress_bar(step, total)
+        LOGGER.info(
+            "[comfy] [%s] Step %d/%d (%d%%) [%s] | %.1fs/step | elapsed %s | ETA %s",
+            pid[:8],
+            step,
+            total,
+            pct,
+            bar,
+            avg,
+            _fmt_duration(elapsed),
+            _fmt_duration(eta),
+        )
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        if not self._ws_clients:
+            return
+        text = json.dumps(payload)
+        dead: list[web.WebSocketResponse] = []
+        for ws in list(self._ws_clients):
+            try:
+                await ws.send_str(text)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._ws_clients.discard(ws)
+
+    async def on_comfy_event(self, event: dict[str, Any]) -> None:
+        ev_type = event.get("type")
+        data = event.get("data") or {}
+        prompt_id = data.get("prompt_id") or self._last_prompt_id
+
+        if ev_type == "comfy_ws_status":
+            if event.get("connected"):
+                LOGGER.info("[comfy] WebSocket connected (%s)", self.pipeline.config.comfy.direct_url)
+            else:
+                LOGGER.info("[comfy] WebSocket disconnected — reconnecting...")
+            return
+
+        if ev_type == "execution_start" and data.get("prompt_id"):
+            self._last_prompt_id = str(data["prompt_id"])
+            self._job_timing[self._last_prompt_id] = {
+                "started_at": time.monotonic(),
+                "last_step": 0,
+                "last_step_at": None,
+                "step_times": [],
+                "last_node": "",
+            }
+            LOGGER.info("[comfy] [%s] Execution started", self._last_prompt_id[:8])
+            try:
+                job = self.store.update_job_by_prompt_id(self._last_prompt_id, status="running")
+            except VaultLockedError:
+                job = None
+            await self.broadcast({"type": "job_update", "job": job})
+
+        elif ev_type == "executing":
+            node_id = data.get("node")
+            pid = str(data.get("prompt_id") or prompt_id or "")
+            if pid and node_id:
+                node_str = str(node_id)
+                t = self._ensure_timing(pid)
+                if t["last_node"] != node_str:
+                    t["last_node"] = node_str
+                    try:
+                        job = self.store.get_job_by_prompt_id(pid)
+                    except VaultLockedError:
+                        job = None
+                    label = node_str
+                    if job and isinstance(job.get("workflow"), dict):
+                        nspec = job["workflow"].get(node_str)
+                        if isinstance(nspec, dict):
+                            title = (nspec.get("_meta") or {}).get("title")
+                            ctype = nspec.get("class_type") or ""
+                            label = f"{title} ({ctype})" if (title and ctype and title != ctype) else (title or ctype or node_str)
+                    LOGGER.info("[comfy] [%s] Node %s: %s", pid[:8], node_str, label)
+
+        elif ev_type == "progress":
+            val = int(data.get("value") or 0)
+            mx = int(data.get("max") or 0)
+            if prompt_id:
+                try:
+                    existing = self.store.get_job_by_prompt_id(prompt_id)
+                except VaultLockedError:
+                    existing = None
+                if existing and existing.get("status") in ("done", "cancelled", "error"):
+                    return
+                self._log_comfy_step(str(prompt_id), val, mx)
+                try:
+                    job = self.store.update_job_by_prompt_id(prompt_id, status="running", step=val, total_steps=mx)
+                except VaultLockedError:
+                    job = None
+                await self.broadcast({"type": "job_progress", "prompt_id": prompt_id, "step": val, "total": mx, "job": job})
+
+        elif ev_type in ("keystone_live_preview", "minimax_h3_preview"):
+            pid = str(data.get("prompt_id") or prompt_id or "")
+            try:
+                job = self.store.get_job_by_prompt_id(pid) if pid else None
+            except VaultLockedError:
+                job = None
+            if job and job.get("status") in ("done", "cancelled", "error"):
+                return
+            if pid and data.get("step") is not None:
+                step_i = int(data.get("step") or 0)
+                total_i = int(data.get("total") or (job["total_steps"] if job else 0))
+                self._log_comfy_step(pid, step_i, total_i)
+                try:
+                    job = self.store.update_job_by_prompt_id(
+                        pid,
+                        status="running",
+                        step=step_i,
+                        total_steps=total_i,
+                    )
+                except VaultLockedError:
+                    pass
+            await self.broadcast(
+                {
+                    "type": "live_preview",
+                    "prompt_id": pid,
+                    "job_id": job["id"] if job else "",
+                    "message_id": job["message_id"] if job else "",
+                    "conversation_id": job["conversation_id"] if job else "",
+                    "payload": data,
+                }
+            )
+
+        elif ev_type == "latent_preview_fallback":
+            pid = str(prompt_id or "")
+            try:
+                job = self.store.get_job_by_prompt_id(pid) if pid else None
+            except VaultLockedError:
+                job = None
+            if job and job.get("status") in ("done", "cancelled", "error"):
+                return
+            await self.broadcast(
+                {
+                    "type": "live_preview",
+                    "prompt_id": pid,
+                    "job_id": job["id"] if job else "",
+                    "message_id": job["message_id"] if job else "",
+                    "conversation_id": job["conversation_id"] if job else "",
+                    "payload": data,
+                }
+            )
+
+        elif ev_type == "executed":
+            pid = str(data.get("prompt_id") or prompt_id or "")
+            node_id = str(data.get("node") or "")
+            output = data.get("output") or {}
+            if not pid:
+                return
+            try:
+                job = self.store.get_job_by_prompt_id(pid)
+            except VaultLockedError:
+                job = None
+            if job and job.get("status") == "cancelled":
+                return
+            save_node_id = str((job.get("meta") or {}).get("save_node_id") or "") if job else ""
+            if save_node_id and node_id and node_id != save_node_id:
+                return
+            files = self._extract_output_files(output)
+            if files:
+                t = self._job_timing.pop(pid, None)
+                el = _fmt_duration(time.monotonic() - t["started_at"]) if t else "?"
+                names = ", ".join(f["rel_path"] for f in files)
+                LOGGER.info("[comfy] [%s] Done in %s -> %s", pid[:8], el, names)
+                try:
+                    job = self.store.update_job_by_prompt_id(
+                        pid,
+                        status="done",
+                        outputs=files,
+                        finished_at=time.time(),
+                    )
+                except VaultLockedError:
+                    job = None
+                await self.broadcast({"type": "job_done", "prompt_id": pid, "job": job, "outputs": files})
+
+        elif ev_type == "execution_success":
+            pid = str(data.get("prompt_id") or prompt_id or "")
+            if pid:
+                try:
+                    job = self.store.get_job_by_prompt_id(pid)
+                except VaultLockedError:
+                    job = None
+                if job and job["status"] != "cancelled" and (job["status"] != "done" or not job.get("outputs")):
+                    # Fetch outputs from /history if executed event didn't carry them
+                    hist = await self.pipeline.comfy.get_history(pid)
+                    save_node_id = (job.get("meta") or {}).get("save_node_id")
+                    files = self._extract_history_outputs(hist.get(pid, {}), save_node_id=save_node_id)
+                    t = self._job_timing.pop(pid, None)
+                    el = _fmt_duration(time.monotonic() - t["started_at"]) if t else "?"
+                    out_list = files or job["outputs"]
+                    names = ", ".join(f.get("rel_path", f.get("filename", "")) for f in out_list) or "(no files)"
+                    LOGGER.info("[comfy] [%s] Done in %s -> %s", pid[:8], el, names)
+                    try:
+                        job = self.store.update_job_by_prompt_id(
+                            pid,
+                            status="done",
+                            outputs=out_list,
+                            finished_at=time.time(),
+                        )
+                    except VaultLockedError:
+                        pass
+                    await self.broadcast({"type": "job_done", "prompt_id": pid, "job": job, "outputs": job["outputs"] if job else []})
+                else:
+                    self._job_timing.pop(pid, None)
+                await self.pipeline.comfy.delete_history(pid)
+
+        elif ev_type in ("execution_error", "execution_interrupted"):
+            pid = str(data.get("prompt_id") or prompt_id or "")
+            is_cancel = ev_type == "execution_interrupted"
+            err = "Stopped by user" if is_cancel else str(data.get("exception_message") or ev_type)
+            status = "cancelled" if is_cancel else "error"
+            if pid:
+                self._job_timing.pop(pid, None)
+                LOGGER.warning("[comfy] [%s] %s", pid[:8], status.upper())
+                try:
+                    job = self.store.update_job_by_prompt_id(pid, status=status, error=err, finished_at=time.time())
+                except VaultLockedError:
+                    job = None
+                await self.pipeline.comfy.delete_history(pid)
+                out_type = "job_cancelled" if is_cancel else "job_error"
+                await self.broadcast({"type": out_type, "prompt_id": pid, "job": job, "error": err})
+
+    @staticmethod
+    def _extract_output_files(output: dict[str, Any]) -> list[dict[str, Any]]:
+        files: list[dict[str, Any]] = []
+        for bucket in ("videos", "gifs", "images"):
+            for item in output.get(bucket) or []:
+                if not isinstance(item, dict):
+                    continue
+                folder_type = str(item.get("type") or "output").strip().lower()
+                if folder_type != "output":
+                    continue
+                fname = item.get("filename")
+                if not fname:
+                    continue
+                sub = (item.get("subfolder") or "").strip("/")
+                rel = f"{sub}/{fname}" if sub else fname
+                files.append(
+                    {
+                        "filename": fname,
+                        "subfolder": sub,
+                        "rel_path": rel,
+                        "url": f"/api/outputs/{rel}",
+                        "kind": "video" if fname.lower().endswith((".mp4", ".webm", ".mkv", ".mov")) else "image",
+                    }
+                )
+        return files
+
+    def _extract_history_outputs(self, entry: dict[str, Any], save_node_id: str | None = None) -> list[dict[str, Any]]:
+        outputs_map = entry.get("outputs") or {}
+        if save_node_id and str(save_node_id) in outputs_map:
+            preferred = self._extract_output_files(outputs_map[str(save_node_id)])
+            if preferred:
+                return preferred
+        out: list[dict[str, Any]] = []
+        for node_out in outputs_map.values():
+            out.extend(self._extract_output_files(node_out))
+        return out
+
+    async def _telemetry_loop(self) -> None:
+        while True:
+            try:
+                if self._ws_clients:
+                    t = await self.pipeline.telemetry()
+                    await self.broadcast({"type": "telemetry", "data": t})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOGGER.debug("Telemetry poll error: %s", exc)
+            await asyncio.sleep(1.5)
+
+    # ---------- HTTP Handlers ----------
+
+    async def handle_index(self, request: web.Request) -> web.StreamResponse:
+        sid, token = self._mint_stream_session()
+        html = (
+            (WEB_DIR / "index.html")
+            .read_text(encoding="utf-8")
+            .replace("__KEYSTONE_STREAM_TOKEN__", token)
+            .replace("__KEYSTONE_ASSET_V__", _web_asset_version())
+        )
+        resp = web.Response(
+            text=html,
+            content_type="text/html",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Frame-Options": "SAMEORIGIN",
+                "Content-Security-Policy": CSP_POLICY,
+            },
+        )
+        self._set_session_cookie(resp, sid)
+        return resp
+
+    async def handle_vault_status(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request, require_token_header=True, require_unlocked=False)
+        if denied:
+            return denied
+        return web.json_response(self.vault.status())
+
+    async def handle_vault_lock(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request, require_token_header=True, require_unlocked=False)
+        if denied:
+            return denied
+        self.vault.lock()
+        self._sessions.clear()
+        sid, token = self._mint_stream_session()
+        LOGGER.info("[vault] Locked (in-memory DEK zeroed, active stream sessions revoked)")
+        resp = web.json_response({"ok": True, "vault": self.vault.status(), "stream_token": token})
+        self._set_session_cookie(resp, sid)
+        return resp
+
+    async def handle_vault_unlock(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request, require_token_header=True, require_unlocked=False)
+        if denied:
+            return denied
+        try:
+            self.vault.unlock_or_init()
+            migrated = self.store.migrate_plaintext_to_encrypted()
+            if migrated:
+                LOGGER.info("[vault] Migrated %d legacy field(s) to AES-256-GCM", migrated)
+        except VaultError as exc:
+            return web.json_response({"ok": False, "error": str(exc), "vault": self.vault.status()}, status=503)
+        self._sessions.clear()
+        sid, token = self._mint_stream_session()
+        LOGGER.info("[vault] Unlocked via Linux keyring")
+        resp = web.json_response({"ok": True, "vault": self.vault.status(), "stream_token": token})
+        self._set_session_cookie(resp, sid)
+        return resp
+
+    async def handle_bootstrap(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request, require_token_header=True, require_unlocked=False)
+        if denied:
+            return denied
+        data = await self.pipeline.bootstrap()
+        data["hardware_profiles"] = HARDWARE_PROFILES
+        data["generation_presets"] = GENERATION_PRESETS
+        data["vault"] = self.vault.status()
+        if self.vault.is_unlocked:
+            data["conversations"] = self.store.list_conversations()
+            data["jobs"] = self.store.list_jobs(limit=50)
+        else:
+            data["conversations"] = []
+            data["jobs"] = []
+        return web.json_response(data)
+
+    async def handle_list_conversations(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        q = request.query.get("q", "")
+        return web.json_response({"conversations": self.store.list_conversations(q)})
+
+    async def handle_create_conversation(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        body = await request.json() if request.can_read_body else {}
+        cfg = self.pipeline.config
+        conv = self.store.create_conversation(
+            title=str(body.get("title") or "New chat"),
+            preset=str(body.get("preset") or cfg.generation.prompt_preset or "auto_official"),
+            h3_mode=str(body.get("h3_mode") or cfg.generation.mode or "REF2VA"),
+            unet_name=str(body.get("unet_name") or cfg.comfy.default_unet),
+            attention_preset=str(body.get("attention_preset") or cfg.attention.preset),
+            cache_preset=str(body.get("cache_preset") or cfg.attention.cache_preset),
+            ref_attachments=list(body.get("ref_attachments") or []),
+        )
+        return web.json_response(conv, status=201)
+
+    async def handle_update_conversation(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        cid = request.match_info["id"]
+        body = await request.json()
+        conv = self.store.update_conversation(cid, **body)
+        if not conv:
+            return web.json_response({"error": "Not found"}, status=404)
+        return web.json_response(conv)
+
+    async def handle_delete_conversation(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        cid = request.match_info["id"]
+        ok = self.store.delete_conversation(cid)
+        return web.json_response({"deleted": ok}, status=200 if ok else 404)
+
+    async def handle_get_messages(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        cid = request.match_info["id"]
+        msgs = self.store.list_messages(cid)
+        jobs = self.store.list_jobs(conversation_id=cid, limit=100)
+        return web.json_response({"messages": msgs, "jobs": jobs})
+
+    async def handle_update_message(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        mid = request.match_info["id"]
+        body = await request.json()
+        msg = self.store.update_message(mid, content=body.get("content"), h3_meta=body.get("h3_meta"))
+        if not msg:
+            return web.json_response({"error": "Not found"}, status=404)
+        return web.json_response(msg)
+
+    async def handle_delete_message(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        mid = request.match_info["id"]
+        ok = self.store.delete_message(mid)
+        return web.json_response({"deleted": ok}, status=200 if ok else 404)
+
+    async def handle_branch_message(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        mid = request.match_info["id"]
+        new_conv = self.store.branch_from_message(mid)
+        if not new_conv:
+            return web.json_response({"error": "Message not found"}, status=404)
+        return web.json_response(new_conv, status=201)
+
+    async def handle_media_upload(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        reader = await request.multipart()
+        uploaded: list[dict[str, Any]] = []
+        while True:
+            field = await reader.next()
+            if field is None:
+                break
+            if field.name != "file":
+                continue
+            orig_name = Path(field.filename or f"upload_{uuid.uuid4().hex[:6]}").name
+            safe = "".join(c if (c.isalnum() or c in "._-") else "_" for c in orig_name)
+            ext = Path(safe).suffix.lower()
+            if ext in (".mp4", ".webm", ".mkv", ".mov", ".avi"):
+                kind = "video"
+            elif ext in (".wav", ".mp3", ".flac", ".ogg", ".m4a"):
+                kind = "audio"
+            else:
+                kind = "image"
+            mime = mimetypes.guess_type(safe)[0] or (
+                "video/mp4" if kind == "video" else ("audio/wav" if kind == "audio" else "image/jpeg")
+            )
+            aid = f"att_{uuid.uuid4().hex[:12]}"
+            dest = (self.media_dir / f"{aid}_{safe}").resolve()
+            if not dest.is_relative_to(self.media_dir):
+                return web.json_response({"error": "Invalid filename"}, status=400)
+            with open(dest, "wb") as f:
+                while True:
+                    chunk = await field.read_chunk(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            thumb = (self.thumb_dir / f"{aid}.jpg").resolve()
+            loop = asyncio.get_running_loop()
+            w, h, dur = await loop.run_in_executor(None, _make_media_thumbnail, dest, thumb, kind)
+            rec = self.store.save_attachment(
+                {
+                    "id": aid,
+                    "filename": orig_name,
+                    "kind": kind,
+                    "mime": mime,
+                    "path": str(dest),
+                    "thumb_path": str(thumb) if thumb.is_file() else "",
+                    "width": w,
+                    "height": h,
+                    "duration_s": round(dur, 2),
+                }
+            )
+            rec["url"] = f"/api/media/{aid}"
+            rec["thumb_url"] = f"/api/media/{aid}/thumb" if thumb.is_file() else f"/api/media/{aid}"
+            uploaded.append(rec)
+        return web.json_response({"attachments": uploaded})
+
+    async def handle_stage_output_as_attachment(self, request: web.Request) -> web.Response:
+        """Insert a finished ComfyUI output video/image back as a chat attachment (<Video 1>/<Picture 1>)."""
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        body = await request.json()
+        rel = str(body.get("rel_path") or "").lstrip("/")
+        src = (self.output_root / rel).resolve()
+        if not src.is_relative_to(self.output_root) or not src.is_file():
+            return web.json_response({"error": "Output file not found"}, status=404)
+        ext = src.suffix.lower()
+        kind = "video" if ext in (".mp4", ".webm", ".mkv", ".mov") else "image"
+        mime = mimetypes.guess_type(src.name)[0] or ("video/mp4" if kind == "video" else "image/png")
+        aid = f"att_{uuid.uuid4().hex[:12]}"
+        dest = (self.media_dir / f"{aid}_{src.name}").resolve()
+        shutil.copy2(src, dest)
+        thumb = (self.thumb_dir / f"{aid}.jpg").resolve()
+        loop = asyncio.get_running_loop()
+        w, h, dur = await loop.run_in_executor(None, _make_media_thumbnail, dest, thumb, kind)
+        rec = self.store.save_attachment(
+            {
+                "id": aid,
+                "filename": src.name,
+                "kind": kind,
+                "mime": mime,
+                "path": str(dest),
+                "thumb_path": str(thumb) if thumb.is_file() else "",
+                "width": w,
+                "height": h,
+                "duration_s": round(dur, 2),
+            }
+        )
+        rec["url"] = f"/api/media/{aid}"
+        rec["thumb_url"] = f"/api/media/{aid}/thumb" if thumb.is_file() else f"/api/media/{aid}"
+        return web.json_response({"attachment": rec})
+
+    async def handle_extract_last_frame(self, request: web.Request) -> web.Response:
+        """Extract the final frame of a rendered video as a PNG image attachment for shot chaining."""
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        body = await request.json()
+        rel = str(body.get("rel_path") or "").lstrip("/")
+        if not rel:
+            return web.json_response({"error": "rel_path is required"}, status=400)
+        src = (self.output_root / rel).resolve()
+        if not src.is_relative_to(self.output_root) or not src.is_file():
+            return web.json_response({"error": "Output file not found"}, status=404)
+        aid = f"att_{uuid.uuid4().hex[:12]}"
+        out_name = f"{src.stem}_lastframe.png"
+        dest = (self.media_dir / f"{aid}_{out_name}").resolve()
+        thumb = (self.thumb_dir / f"{aid}.jpg").resolve()
+        loop = asyncio.get_running_loop()
+        try:
+            w, h = await loop.run_in_executor(None, _extract_last_frame_png, src, dest)
+            await loop.run_in_executor(None, _make_media_thumbnail, dest, thumb, "image")
+        except Exception as exc:
+            LOGGER.warning("Last-frame extraction failed for %s: %s", src.name, exc)
+            return web.json_response({"error": f"Last-frame extraction failed: {exc}"}, status=422)
+        rec = self.store.save_attachment(
+            {
+                "id": aid,
+                "filename": out_name,
+                "kind": "image",
+                "mime": "image/png",
+                "path": str(dest),
+                "thumb_path": str(thumb) if thumb.is_file() else "",
+                "width": w,
+                "height": h,
+                "duration_s": 0.0,
+            }
+        )
+        rec["url"] = f"/api/media/{aid}"
+        rec["thumb_url"] = f"/api/media/{aid}/thumb" if thumb.is_file() else f"/api/media/{aid}"
+        return web.json_response({"attachment": rec})
+
+    async def handle_get_media(self, request: web.Request) -> web.StreamResponse:
+        denied = self._check_stream_access(request, require_token_header=False, require_unlocked=True)
+        if denied:
+            return denied
+        aid = request.match_info["id"]
+        att = self.store.get_attachment(aid)
+        if not att:
+            return web.json_response({"error": "Not found"}, status=404)
+        p = Path(att["path"]).resolve()
+        if not p.is_relative_to(self.media_dir) or not p.is_file():
+            return web.json_response({"error": "File missing"}, status=404)
+        return web.FileResponse(p)
+
+    async def handle_get_media_thumb(self, request: web.Request) -> web.StreamResponse:
+        denied = self._check_stream_access(request, require_token_header=False, require_unlocked=True)
+        if denied:
+            return denied
+        aid = request.match_info["id"]
+        att = self.store.get_attachment(aid)
+        if not att:
+            return web.json_response({"error": "Not found"}, status=404)
+        tp = Path(att["thumb_path"]).resolve() if att.get("thumb_path") else None
+        if tp and tp.is_relative_to(self.thumb_dir) and tp.is_file():
+            return web.FileResponse(tp)
+        p = Path(att["path"]).resolve()
+        if p.is_relative_to(self.media_dir) and p.is_file():
+            return web.FileResponse(p)
+        return web.json_response({"error": "Not found"}, status=404)
+
+    async def handle_chat_stream(self, request: web.Request) -> web.StreamResponse:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        body = await request.json()
+        cfg = self.pipeline.config
+        cid = str(body.get("conversation_id") or "")
+        user_text = str(body.get("message") or "").strip()
+        has_explicit_att_ids = "attachment_ids" in body and body.get("attachment_ids") is not None
+        att_ids = list(body.get("attachment_ids") or []) if has_explicit_att_ids else []
+        preset = str(body.get("preset") or cfg.generation.prompt_preset or "auto_official")
+        mode = str(body.get("mode") or cfg.generation.mode or "REF2VA").upper()
+        duration = round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2)
+        aspect_ratio = str(body.get("aspect_ratio") or cfg.generation.aspect_ratio or "9:16")
+
+        conv = self.store.get_conversation(cid) if cid else None
+        if not conv:
+            conv = self.store.create_conversation(
+                title=(user_text[:48] or "Visual Prompt Session"),
+                preset=preset,
+                h3_mode=mode,
+                unet_name=cfg.comfy.default_unet,
+                attention_preset=cfg.attention.preset,
+                cache_preset=cfg.attention.cache_preset,
+            )
+            cid = conv["id"]
+
+        if has_explicit_att_ids:
+            attachments = self.store.get_attachments(att_ids)
+            for a in attachments:
+                a["url"] = f"/api/media/{a['id']}"
+                a["thumb_url"] = f"/api/media/{a['id']}/thumb"
+            self.store.update_conversation(cid, ref_attachments=attachments)
+        else:
+            attachments = list(conv.get("ref_attachments") or [])
+            for a in attachments:
+                a.setdefault("url", f"/api/media/{a['id']}")
+                a.setdefault("thumb_url", f"/api/media/{a['id']}/thumb")
+
+        if attachments and mode == "T2VA":
+            mode = "REF2VA"
+        elif not attachments and mode in ("REF2VA", "I2VA", "V2V_GUIDE"):
+            mode = "T2VA"
+
+        self.store.update_conversation(cid, h3_mode=mode, preset=preset)
+
+        history = self.store.list_messages(cid)
+        user_msg = self.store.add_message(cid, "user", user_text, attachments=attachments)
+        if len(history) == 0 and user_text:
+            self.store.update_conversation(cid, title=user_text[:52])
+
+        resp = web.StreamResponse(
+            status=200,
+            reason="OK",
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(request)
+
+        async def send_sse(obj: dict[str, Any]) -> bool:
+            try:
+                await resp.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                return True
+            except (ConnectionResetError, ConnectionError):
+                return False
+
+        cancel_ev = asyncio.Event()
+        self._active_chat_cancel = cancel_ev
+        if not await send_sse({"type": "user_message", "conversation_id": cid, "message": user_msg}):
+            self._active_chat_cancel = None
+            return resp
+
+        LOGGER.info("[llm] Chat | mode=%s preset=%s refs=%d dur=%gs ar=%s", mode, preset, len(attachments), duration, aspect_ratio)
+        try:
+            async for ev in self.pipeline.enhance_prompt(
+                history=history,
+                user_text=user_text,
+                attachments=attachments,
+                preset=preset,
+                default_mode=mode,
+                default_duration=duration,
+                default_aspect_ratio=aspect_ratio,
+                cancel_event=cancel_ev,
+            ):
+                if ev["type"] == "done":
+                    a_msg = self.store.add_message(
+                        cid,
+                        "assistant",
+                        ev["content"],
+                        reasoning=ev["reasoning"],
+                        h3_meta=ev["parsed"],
+                        attachments=attachments,
+                        metrics=ev["metrics"],
+                        parent_id=user_msg["id"],
+                    )
+                    p_info = ev["parsed"]
+                    m_info = ev["metrics"]
+                    LOGGER.info(
+                        "[llm] Done in %ss | %s tok (%s t/s) | Mode=%s %ss %s",
+                        m_info.get("elapsed_s", 0),
+                        m_info.get("completion_tokens", 0),
+                        m_info.get("tok_per_s", 0),
+                        p_info.get("mode", mode),
+                        p_info.get("duration", duration),
+                        p_info.get("aspect_ratio", aspect_ratio),
+                    )
+                    await send_sse({"type": "assistant_message", "message": a_msg, "parsed": ev["parsed"], "metrics": ev["metrics"]})
+                else:
+                    if not await send_sse(ev):
+                        cancel_ev.set()
+                        break
+        except (ConnectionResetError, ConnectionError):
+            LOGGER.info("Chat SSE client disconnected")
+        except Exception as exc:
+            LOGGER.exception("Chat stream error")
+            await send_sse({"type": "error", "error": str(exc)})
+        finally:
+            self._active_chat_cancel = None
+            try:
+                await resp.write(b"data: [DONE]\n\n")
+            except Exception:
+                pass
+        return resp
+
+    def _request_from_body(self, body: dict[str, Any]) -> tuple[H3GenerationRequest, list[dict[str, Any]]]:
+        cfg = self.pipeline.config
+        att_ids = list(body.get("attachment_ids") or [])
+        attachments = self.store.get_attachments(att_ids)
+        if not attachments and body.get("message_id"):
+            msg = self.store.get_message(str(body["message_id"]))
+            if msg and msg.get("attachments"):
+                attachments = msg["attachments"]
+        requested_mode = str(body.get("mode") or "").upper()
+        if not attachments and body.get("conversation_id") and requested_mode != "T2VA":
+            conv = self.store.get_conversation(str(body["conversation_id"]))
+            if conv and conv.get("ref_attachments"):
+                attachments = list(conv["ref_attachments"])
+
+        ref_images = [a["path"] for a in attachments if a.get("kind") == "image"]
+        ref_videos = [a["path"] for a in attachments if a.get("kind") == "video"]
+        ref_audios = [a["path"] for a in attachments if a.get("kind") == "audio"]
+
+        loras_in = body["loras"] if "loras" in body and body["loras"] is not None else cfg.generation.loras
+        raw_ar = str(body.get("aspect_ratio") or cfg.generation.aspect_ratio or "9:16")
+        if raw_ar not in H3_ASPECT_RATIOS:
+            raw_ar = cfg.generation.aspect_ratio if cfg.generation.aspect_ratio in H3_ASPECT_RATIOS else "9:16"
+        steps_val = max(1, min(50, int(body.get("steps") or cfg.generation.steps or 6)))
+        mp_val = (
+            round(max(0.1, min(2.0, float(body["megapixels"]))), 2)
+            if body.get("megapixels") is not None
+            else None
+        )
+        req = H3GenerationRequest(
+            prompt=str(body.get("prompt") or "").strip(),
+            mode=str(body.get("mode") or ("REF2VA" if (ref_images or ref_videos) else "T2VA")),
+            duration=round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2),
+            h3_snap_mode=body.get("h3_snap_mode") or cfg.generation.h3_snap_mode,
+            aspect_ratio=raw_ar,
+            unet_name=body.get("unet_name") or None,
+            unet_weight_dtype=body.get("unet_weight_dtype") or None,
+            compute_dtype=body.get("compute_dtype") or None,
+            enable_fp16_accumulation=(
+                bool(body["enable_fp16_accumulation"])
+                if "enable_fp16_accumulation" in body and body["enable_fp16_accumulation"] is not None
+                else None
+            ),
+            clip_name=body.get("clip_name") or None,
+            clip_device=body.get("clip_device") or None,
+            video_vae_name=body.get("video_vae_name") or None,
+            audio_vae_name=body.get("audio_vae_name") or None,
+            steps=steps_val,
+            cfg=float(body.get("cfg") if body.get("cfg") is not None else cfg.generation.cfg),
+            seed=int(body["seed"]) if body.get("seed") is not None else int(cfg.generation.seed),
+            sampler_name=str(body.get("sampler_name") or cfg.generation.sampler_name or "er_sde"),
+            scheduler=str(body.get("scheduler") or cfg.generation.scheduler or "power_shift"),
+            shift_video=float(body.get("shift_video") or cfg.generation.shift_video or 12.0),
+            shift_audio=float(body.get("shift_audio") or cfg.generation.shift_audio or 3.0),
+            attention_preset=body.get("attention_preset") or None,
+            attention_overrides=dict(body.get("attention_overrides") or {}),
+            cache_preset=body.get("cache_preset") if "cache_preset" in body else None,
+            cache_overrides=dict(body.get("cache_overrides") or {}),
+            auto_vram_guard=bool(body.get("auto_vram_guard", cfg.attention.auto_vram_guard)),
+            megapixels=mp_val,
+            ref_images=ref_images,
+            ref_videos=ref_videos,
+            ref_audios=ref_audios,
+            use_video_audio=bool(body.get("use_video_audio", False)),
+            guide_audio=bool(body.get("guide_audio", False)),
+            loras=list(loras_in or []),
+            lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
+        )
+        return req, attachments
+
+    async def handle_workflow_preview(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        body = await request.json()
+        req, _ = self._request_from_body(body)
+        graph, meta = self.pipeline.build_workflow(req, stage_paths=False)
+        return web.json_response({"workflow": graph, "meta": meta})
+
+    async def handle_generate(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        body = await request.json()
+        req, attachments = self._request_from_body(body)
+        if not req.prompt:
+            return web.json_response({"error": "Prompt is required."}, status=400)
+        batch_count = max(1, min(4, int(body.get("batch_count") or 1)))
+        cid = str(body.get("conversation_id") or "")
+        mid = str(body.get("message_id") or "")
+        if not cid or not self.store.get_conversation(cid):
+            conv = self.store.create_conversation(title=req.prompt[:48], h3_mode=req.mode)
+            cid = conv["id"]
+
+        # Direct Create from composer: attach a user + prompt card message so inline previews & errors show in chat
+        created_message = None
+        if not mid:
+            for a in attachments:
+                a["url"] = f"/api/media/{a['id']}"
+                a["thumb_url"] = f"/api/media/{a['id']}/thumb"
+            u_msg = self.store.add_message(cid, "user", req.prompt, attachments=attachments)
+            created_message = self.store.add_message(
+                cid,
+                "assistant",
+                req.prompt,
+                h3_meta={
+                    "mode": req.mode,
+                    "duration": req.duration,
+                    "aspect_ratio": req.aspect_ratio,
+                    "enhanced_prompt": req.prompt,
+                },
+                attachments=attachments,
+                parent_id=u_msg["id"],
+            )
+            mid = created_message["id"]
+
+        created_jobs: list[dict[str, Any]] = []
+        for idx in range(1, batch_count + 1):
+            run_req = H3GenerationRequest(**{**req.__dict__, "seed": req.seed if (idx == 1 and req.seed >= 0) else -1})
+            result = await self.pipeline.create_video(run_req, stage_paths=True)
+            m = result["meta"]
+            short_unet = Path(str(m.get("unet", ""))).stem
+            LOGGER.info(
+                "[comfy] Queued %s | %s %.2fs (%df) %s | %s | %s | %s fp16_accum=%s | LoRAs=%d",
+                result["prompt_id"][:8],
+                run_req.mode,
+                float(m.get("actual_duration_s", run_req.duration)),
+                int(m.get("snapped_frames", 0)),
+                run_req.aspect_ratio,
+                short_unet,
+                m.get("attention_preset", ""),
+                m.get("compute_dtype", "bf16"),
+                "on" if m.get("enable_fp16_accumulation") else "off",
+                len(m.get("loras") or []),
+            )
+            job = self.store.create_job(
+                prompt_id=result["prompt_id"],
+                conversation_id=cid,
+                message_id=mid,
+                aspect_ratio=run_req.aspect_ratio,
+                duration=run_req.duration,
+                mode=run_req.mode,
+                attention_preset=result["meta"]["attention_preset"],
+                cache_preset=result["meta"]["cache_preset"],
+                batch_index=idx,
+                batch_total=batch_count,
+                total_steps=run_req.steps,
+                workflow=result["workflow"],
+                meta=result["meta"],
+            )
+            created_jobs.append(job)
+            await self.broadcast({"type": "job_queued", "job": job})
+
+        return web.json_response({"jobs": created_jobs, "conversation_id": cid, "message": created_message})
+
+    async def _reconcile_cancelled_jobs(self, running_pids: list[str]) -> None:
+        if not running_pids:
+            return
+        await asyncio.sleep(2.0)
+        try:
+            q = await self.pipeline.comfy.get_queue()
+            still_running = {
+                str(item[1])
+                for item in (q.get("queue_running") or [])
+                if isinstance(item, (list, tuple)) and len(item) >= 2
+            }
+        except Exception:
+            still_running = set()
+        for pid in running_pids:
+            if pid in still_running:
+                continue
+            try:
+                job = self.store.get_job_by_prompt_id(pid)
+            except VaultLockedError:
+                continue
+            if job and job.get("status") in ("queued", "running"):
+                self._job_timing.pop(pid, None)
+                try:
+                    updated = self.store.update_job_by_prompt_id(
+                        pid,
+                        status="cancelled",
+                        error="Stopped by user",
+                        finished_at=time.time(),
+                    )
+                except VaultLockedError:
+                    updated = None
+                await self.pipeline.comfy.delete_history(pid)
+                await self.broadcast(
+                    {"type": "job_cancelled", "prompt_id": pid, "job": updated, "error": "Stopped by user"}
+                )
+
+    async def handle_cancel(self, request: web.Request) -> web.Response:
+        chat_cancelled = False
+        if self._active_chat_cancel:
+            self._active_chat_cancel.set()
+            chat_cancelled = True
+        comfy_interrupted = await self.pipeline.cancel_comfy()
+        cancelled_ids: list[str] = []
+        running_pids: list[str] = []
+        try:
+            jobs = self.store.list_jobs(limit=50)
+        except VaultLockedError:
+            jobs = []
+        for j in jobs:
+            st = j.get("status")
+            pid = str(j.get("prompt_id") or "")
+            if st == "queued" and pid:
+                self._job_timing.pop(pid, None)
+                try:
+                    updated = self.store.update_job_by_prompt_id(
+                        pid,
+                        status="cancelled",
+                        error="Stopped by user",
+                        finished_at=time.time(),
+                    )
+                except VaultLockedError:
+                    updated = None
+                cancelled_ids.append(j["id"])
+                await self.broadcast(
+                    {"type": "job_cancelled", "prompt_id": pid, "job": updated, "error": "Stopped by user"}
+                )
+            elif st == "running" and pid:
+                running_pids.append(pid)
+        if running_pids:
+            asyncio.create_task(self._reconcile_cancelled_jobs(running_pids))
+        return web.json_response(
+            {
+                "chat_cancelled": chat_cancelled,
+                "comfy_interrupted": comfy_interrupted,
+                "cancelled_jobs": cancelled_ids,
+            }
+        )
+
+    async def handle_list_outputs(self, request: web.Request) -> web.Response:
+        items: list[dict[str, Any]] = []
+        if self.output_root.is_dir():
+            for p in self.output_root.rglob("*"):
+                if not p.is_file():
+                    continue
+                if p.suffix.lower() not in (".mp4", ".webm", ".mkv", ".png", ".jpg", ".webp"):
+                    continue
+                rel = str(p.relative_to(self.output_root))
+                st = p.stat()
+                items.append(
+                    {
+                        "filename": p.name,
+                        "rel_path": rel,
+                        "url": f"/api/outputs/{rel}",
+                        "kind": "video" if p.suffix.lower() in (".mp4", ".webm", ".mkv") else "image",
+                        "size_mb": round(st.st_size / (1024 ** 2), 2),
+                        "mtime": st.st_mtime,
+                    }
+                )
+        items.sort(key=lambda x: x["mtime"], reverse=True)
+        return web.json_response({"outputs": items[:200]})
+
+    async def handle_serve_output(self, request: web.Request) -> web.StreamResponse:
+        sub = request.match_info["subpath"].lstrip("/")
+        target = (self.output_root / sub).resolve()
+        if not target.is_relative_to(self.output_root) or not target.is_file():
+            return web.json_response({"error": "Not found"}, status=404)
+        return web.FileResponse(target)
+
+    async def handle_berth_status(self, request: web.Request) -> web.Response:
+        return web.json_response(await self.pipeline.telemetry())
+
+    async def handle_berth_park_comfy(self, request: web.Request) -> web.Response:
+        return web.json_response(await self.pipeline.berth.park_comfyui())
+
+    async def handle_berth_stop_llm(self, request: web.Request) -> web.Response:
+        return web.json_response(await self.pipeline.berth.stop_llm())
+
+    async def handle_refresh_models(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        cfg = self.pipeline.config
+        discovered = self.pipeline.refresh_models()
+        cfg.comfy.default_unet = _pick_existing(
+            cfg.comfy.default_unet, discovered["all_unets"] or discovered["h3_unets"], "h3"
+        )
+        cfg.comfy.default_clip = _pick_existing(cfg.comfy.default_clip, discovered["text_encoders"], "minimax")
+        cfg.comfy.default_video_vae = _pick_existing(cfg.comfy.default_video_vae, discovered["video_vaes"], "sol_vae")
+        cfg.comfy.default_audio_vae = _pick_existing(cfg.comfy.default_audio_vae, discovered["audio_vaes"], "audio_vae")
+        if cfg.comfy.default_tae_decoder != "auto":
+            cfg.comfy.default_tae_decoder = _pick_existing(
+                cfg.comfy.default_tae_decoder, discovered["tae_decoders"], "taehv"
+            )
+        cfg.live_preview.tae_decoder = cfg.comfy.default_tae_decoder
+        return web.json_response({"discovered_models": discovered, "config": cfg.to_dict()})
+
+    async def handle_update_settings(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        cfg = self.pipeline.config
+        for sec_name, target in (
+            ("hardware", cfg.hardware),
+            ("attention", cfg.attention),
+            ("cf3090", cfg.cf3090),
+            ("generation", cfg.generation),
+            ("live_preview", cfg.live_preview),
+            ("llm", cfg.llm),
+            ("comfy", cfg.comfy),
+            ("model_stores", cfg.model_stores),
+        ):
+            sub = body.get(sec_name)
+            if isinstance(sub, dict):
+                for k, v in sub.items():
+                    if not hasattr(target, k):
+                        continue
+                    if sec_name == "hardware":
+                        if k == "profile":
+                            p_str = str(v or "rtx_3090_24gb")
+                            setattr(target, k, p_str if p_str in HARDWARE_PROFILES else "custom")
+                        elif k == "vram_gib":
+                            try:
+                                setattr(target, k, round(max(4.0, min(256.0, float(v))), 1))
+                            except (TypeError, ValueError):
+                                pass
+                        elif k == "vram_guard_max_mp":
+                            try:
+                                setattr(target, k, round(max(0.1, min(2.0, float(v))), 2))
+                            except (TypeError, ValueError):
+                                pass
+                        elif k == "vram_guard_max_duration":
+                            try:
+                                setattr(target, k, round(max(1.0, min(150.0, float(v))), 1))
+                            except (TypeError, ValueError):
+                                pass
+                        elif k == "allow_vae_preview":
+                            setattr(target, k, bool(v))
+                        else:
+                            setattr(target, k, str(v or ""))
+                        continue
+                    if sec_name == "live_preview" and k == "vae_preview":
+                        setattr(target, k, str(v) if cfg.hardware.allow_vae_preview else "off")
+                        continue
+                    if sec_name == "generation" and k == "seed":
+                        try:
+                            s_val = int(v)
+                            setattr(target, k, -1 if s_val < 0 else min((1 << 50) - 1, s_val))
+                        except (TypeError, ValueError):
+                            pass
+                        continue
+                    if sec_name == "generation" and k == "loras" and isinstance(v, list):
+                        clean_loras: list[dict[str, Any]] = []
+                        for row in v:
+                            if not isinstance(row, dict):
+                                continue
+                            name = str(row.get("lora") or row.get("name") or "").strip()
+                            if not name:
+                                continue
+                            try:
+                                strength = round(float(row.get("strength", 1.0)), 3)
+                            except (TypeError, ValueError):
+                                strength = 1.0
+                            is_on = bool(row["on"]) if "on" in row else bool(row.get("enabled", True))
+                            clean_loras.append({"on": is_on, "lora": name, "strength": strength})
+                        setattr(target, k, clean_loras)
+                        continue
+                    if sec_name == "generation" and k == "steps":
+                        try:
+                            setattr(target, k, max(1, min(50, int(v))))
+                        except (TypeError, ValueError):
+                            pass
+                        continue
+                    if sec_name == "generation" and k == "aspect_ratio":
+                        ar_str = str(v or "")
+                        if ar_str in H3_ASPECT_RATIOS:
+                            setattr(target, k, ar_str)
+                        continue
+                    if sec_name == "cf3090" and k == "megapixels":
+                        try:
+                            setattr(target, k, round(max(0.1, min(2.0, float(v))), 2))
+                        except (TypeError, ValueError):
+                            pass
+                        continue
+                    setattr(target, k, v)
+        save_pipeline_config(cfg)
+        return web.json_response({"ok": True, "config": cfg.to_dict()})
+
+    async def handle_fs_browse(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        raw_path = (request.query.get("path") or "").strip()
+        target = Path(raw_path).expanduser() if raw_path else Path.home()
+        if not target.exists():
+            target = Path.home()
+        if target.is_file():
+            target = target.parent
+        try:
+            resolved = target.resolve()
+        except OSError:
+            resolved = Path.home().resolve()
+
+        shortcuts: list[dict[str, str]] = []
+        seen_sc: set[str] = set()
+        for label, cand in (
+            ("Home", Path.home()),
+            ("keystone Models", Path(self.pipeline.config.comfy.comfy_root) / "models"),
+            ("~/models", Path.home() / "models"),
+            ("/mnt", Path("/mnt")),
+            ("Media", Path("/run/media")),
+        ):
+            if cand.is_dir():
+                sp = str(cand.resolve())
+                if sp not in seen_sc:
+                    seen_sc.add(sp)
+                    shortcuts.append({"label": label, "path": sp})
+
+        entries: list[dict[str, Any]] = []
+        try:
+            children = sorted(resolved.iterdir(), key=lambda p: p.name.lower())
+        except PermissionError:
+            return web.json_response({"error": f"Permission denied: {resolved}"}, status=403)
+        except OSError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        comfy_markers = {"diffusion_models", "unet", "text_encoders", "clip", "vae", "loras", "vae_approx"}
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            try:
+                if not child.is_dir():
+                    continue
+                sub_names: set[str] = set()
+                gguf_cnt = 0
+                ninfer_cnt = 0
+                try:
+                    for idx, item in enumerate(child.iterdir()):
+                        if idx >= 80:
+                            break
+                        if item.is_dir():
+                            sub_names.add(item.name.lower())
+                        else:
+                            suf = item.suffix.lower()
+                            if suf == ".gguf":
+                                gguf_cnt += 1
+                            elif suf == ".ninfer":
+                                ninfer_cnt += 1
+                except OSError:
+                    pass
+                entries.append(
+                    {
+                        "name": child.name,
+                        "path": str(child.resolve()),
+                        "is_dir": True,
+                        "comfy_hint": bool(sub_names & comfy_markers),
+                        "gguf_count": gguf_cnt,
+                        "ninfer_count": ninfer_cnt,
+                    }
+                )
+            except OSError:
+                continue
+
+        parent = str(resolved.parent) if resolved.parent != resolved else None
+        return web.json_response(
+            {
+                "current": str(resolved),
+                "parent": parent,
+                "shortcuts": shortcuts,
+                "entries": entries,
+            }
+        )
+
+    async def handle_update_model_stores(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        body = await request.json()
+        cfg = self.pipeline.config
+        if "comfy_model_dirs" in body and isinstance(body["comfy_model_dirs"], list):
+            cfg.model_stores.comfy_model_dirs = [
+                str(Path(str(d)).expanduser().resolve())
+                for d in body["comfy_model_dirs"]
+                if str(d).strip() and Path(str(d)).expanduser().is_dir()
+            ]
+        if "llm_model_dirs" in body and isinstance(body["llm_model_dirs"], list):
+            cfg.model_stores.llm_model_dirs = [
+                str(Path(str(d)).expanduser().resolve())
+                for d in body["llm_model_dirs"]
+                if str(d).strip() and Path(str(d)).expanduser().is_dir()
+            ]
+
+        discovered = self.pipeline.refresh_models()
+        yaml_path = self.pipeline.sync_extra_model_paths()
+        self.pipeline.save_config()
+
+        comfy_reload = {"ok": False, "skipped": True}
+        if await self.pipeline.comfy.is_reachable():
+            comfy_reload = await self.pipeline.comfy.reload_model_paths(yaml_path)
+
+        try:
+            write_berth_toml(cfg)
+        except Exception as exc:
+            LOGGER.warning("Failed to update berth.toml after model store update: %s", exc)
+
+        return web.json_response(
+            {
+                "ok": True,
+                "model_stores": cfg.model_stores.__dict__,
+                "discovered_models": discovered,
+                "extra_model_paths_file": str(yaml_path),
+                "comfy_reload": comfy_reload,
+                "config": cfg.to_dict(),
+            }
+        )
+
+    async def handle_apply_llm(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        body = await request.json()
+        llm = self.pipeline.config.llm
+        backend = str(body.get("backend") or llm.backend).strip().lower()
+        if backend not in ("llamacpp", "ninfer"):
+            return web.json_response({"error": f"Unsupported LLM backend: {backend}"}, status=400)
+        llm.backend = backend
+
+        for key in (
+            "model_path",
+            "mmproj_path",
+            "model_alias",
+            "kv_cache_type",
+            "reasoning_strength",
+            "ninfer_serve_bin",
+            "ninfer_model_path",
+            "ninfer_model_id",
+            "ninfer_kv_dtype",
+            "ninfer_vision_residency",
+        ):
+            if key in body and body[key] is not None:
+                setattr(llm, key, str(body[key]))
+        for key in (
+            "context_length",
+            "max_tokens",
+            "ninfer_context_length",
+            "ninfer_vision_max_merged",
+            "ninfer_kv_headroom_mib",
+            "ninfer_host_cache_mib",
+        ):
+            if key in body and body[key] is not None:
+                setattr(llm, key, int(body[key]))
+        for key in ("cpu_embed", "cpu_mmproj", "ninfer_vision"):
+            if key in body and body[key] is not None:
+                setattr(llm, key, bool(body[key]))
+        if "video_fps" in body and body["video_fps"] is not None:
+            llm.video_fps = float(body["video_fps"])
+
+        if backend == "llamacpp" and body.get("model_path") and not body.get("model_alias"):
+            llm.model_alias = Path(llm.model_path).stem.lower().replace(" ", "-")
+        if backend == "ninfer" and body.get("ninfer_model_path") and not body.get("ninfer_model_id"):
+            llm.ninfer_model_id = Path(llm.ninfer_model_path).stem.lower().replace(" ", "-")
+
+        self.pipeline.refresh_models()
+        self.pipeline.save_config()
+        reload_res = await self.pipeline.berth.reload_llm_engine()
+        return web.json_response(
+            {
+                "ok": bool(reload_res.get("ok", True)),
+                "reload": reload_res,
+                "config": self.pipeline.config.to_dict(),
+                "discovered_models": self.pipeline.config.discovered_models,
+            }
+        )
+
+    async def handle_ws(self, request: web.Request) -> web.StreamResponse:
+        denied = self._check_stream_access(request, require_token_header=False, require_unlocked=False)
+        if denied:
+            return denied
+        ws = web.WebSocketResponse(heartbeat=25.0)
+        await ws.prepare(request)
+        self._ws_clients.add(ws)
+        try:
+            t = await self.pipeline.telemetry()
+            await ws.send_str(json.dumps({"type": "telemetry", "data": t}))
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    if msg.data == "ping":
+                        await ws.send_str('{"type":"pong"}')
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            self._ws_clients.discard(ws)
+        return ws
+
+
+def create_app(
+    pipeline: KeystonePipeline | None = None,
+    store: StudioStore | None = None,
+) -> web.Application:
+    pipe = pipeline or load_pipeline()
+    db_path = Path(pipe.config.state_dir) / "studio.db"
+    st = store or StudioStore(db_path)
+    srv = StudioServer(pipe, st)
+    pipe.subscribe_events(srv.on_comfy_event)
+
+    app = web.Application(client_max_size=512 * 1024 * 1024)
+    app["studio_server"] = srv
+    app["pipeline"] = pipe
+    app["store"] = st
+
+    app.router.add_get("/", srv.handle_index)
+    app.router.add_get("/api/vault/status", srv.handle_vault_status)
+    app.router.add_post("/api/vault/lock", srv.handle_vault_lock)
+    app.router.add_post("/api/vault/unlock", srv.handle_vault_unlock)
+    app.router.add_get("/api/bootstrap", srv.handle_bootstrap)
+    app.router.add_get("/api/conversations", srv.handle_list_conversations)
+    app.router.add_post("/api/conversations", srv.handle_create_conversation)
+    app.router.add_patch("/api/conversations/{id}", srv.handle_update_conversation)
+    app.router.add_delete("/api/conversations/{id}", srv.handle_delete_conversation)
+    app.router.add_get("/api/conversations/{id}/messages", srv.handle_get_messages)
+    app.router.add_patch("/api/messages/{id}", srv.handle_update_message)
+    app.router.add_delete("/api/messages/{id}", srv.handle_delete_message)
+    app.router.add_post("/api/messages/{id}/branch", srv.handle_branch_message)
+    app.router.add_post("/api/media/upload", srv.handle_media_upload)
+    app.router.add_post("/api/media/from-output", srv.handle_stage_output_as_attachment)
+    app.router.add_post("/api/media/last-frame", srv.handle_extract_last_frame)
+    app.router.add_get("/api/media/{id}", srv.handle_get_media)
+    app.router.add_get("/api/media/{id}/thumb", srv.handle_get_media_thumb)
+    app.router.add_post("/api/chat/stream", srv.handle_chat_stream)
+    app.router.add_post("/api/workflow/preview", srv.handle_workflow_preview)
+    app.router.add_post("/api/generate", srv.handle_generate)
+    app.router.add_post("/api/cancel", srv.handle_cancel)
+    app.router.add_get("/api/outputs", srv.handle_list_outputs)
+    app.router.add_get("/api/outputs/{subpath:.*}", srv.handle_serve_output)
+    app.router.add_get("/api/berth/status", srv.handle_berth_status)
+    app.router.add_post("/api/berth/park-comfy", srv.handle_berth_park_comfy)
+    app.router.add_post("/api/berth/stop-llm", srv.handle_berth_stop_llm)
+    app.router.add_get("/api/models", srv.handle_refresh_models)
+    app.router.add_get("/api/fs/browse", srv.handle_fs_browse)
+    app.router.add_post("/api/model-stores", srv.handle_update_model_stores)
+    app.router.add_post("/api/llm/apply", srv.handle_apply_llm)
+    app.router.add_post("/api/settings", srv.handle_update_settings)
+    app.router.add_get("/ws", srv.handle_ws)
+    app.router.add_static("/static", WEB_DIR, show_index=False)
+
+    async def on_response_prepare(request: web.Request, response: web.StreamResponse) -> None:
+        if request.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+
+    async def on_startup(_app: web.Application) -> None:
+        await pipe.start()
+        srv._telemetry_task = asyncio.create_task(srv._telemetry_loop(), name="studio_telemetry")
+
+    async def on_cleanup(_app: web.Application) -> None:
+        if srv._telemetry_task:
+            srv._telemetry_task.cancel()
+            try:
+                await srv._telemetry_task
+            except asyncio.CancelledError:
+                pass
+        await pipe.close()
+        st.close()
+
+    app.on_response_prepare.append(on_response_prepare)
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    return app
+
+
+def main() -> None:
+    verbose = os.environ.get("STUDIO_VERBOSE") == "1"
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    if not verbose:
+        logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+    app = create_app()
+    cfg = app["pipeline"].config
+    LOGGER.info("[keystone] WebUI ready on http://%s:%d", cfg.host, cfg.port)
+    web.run_app(
+        app,
+        host=cfg.host,
+        port=cfg.port,
+        access_log=logging.getLogger("aiohttp.access") if verbose else None,
+        print=None,
+    )
+
+
+if __name__ == "__main__":
+    main()

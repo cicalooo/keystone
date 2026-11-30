@@ -1,0 +1,67 @@
+"""Tests verifying lifted Keystone V3 nodes, power_shift scheduler, and standalone ComfyUI isolation."""
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+KEYSTONE_ROOT = Path(__file__).resolve().parent.parent
+COMFY_ROOT = KEYSTONE_ROOT / "engine" / "comfyui"
+if str(KEYSTONE_ROOT) not in sys.path:
+    sys.path.insert(0, str(KEYSTONE_ROOT))
+
+
+def test_keystone_nodes_register_all_13_and_power_shift():
+    if str(COMFY_ROOT) not in sys.path:
+        sys.path.insert(0, str(COMFY_ROOT))
+
+    import comfy.samplers
+    import custom_nodes.keystone_nodes as kn
+
+    async def _run():
+        ext = await kn.comfy_entrypoint()
+        nodes = await ext.get_node_list()
+        schemas = {cls.define_schema().node_id: cls.define_schema() for cls in nodes}
+        expected = {
+            "KeystoneDiffusionModelLoader",
+            "KeystoneLoras",
+            "KeystoneLivePreview",
+            "KeystoneCurveAttnSparse",
+            "KeystoneCurveAttnCache",
+            "KeystoneSmallBigAttention",
+            "KeystoneH3Frameset",
+            "KeystoneLoadVideo",
+            "KeystoneReferenceEncodes",
+            "KeystoneReferenceGeneration",
+            "KeystoneH3AddGuide",
+            "KeystoneSaveVideo",
+            "KeystoneTurboPreset",
+        }
+        assert set(schemas.keys()) == expected
+        for nid, sc in schemas.items():
+            assert sc.category.startswith("Keystone"), f"{nid} category not Keystone-branded: {sc.category}"
+            assert "Keystone" in (sc.display_name or ""), f"{nid} display_name not Keystone-branded: {sc.display_name}"
+
+        assert "power_shift" in comfy.samplers.SCHEDULER_HANDLERS
+        assert "power_shift" in comfy.samplers.SCHEDULER_NAMES
+
+        # Ensure runtime ComfyUI/Keystone modules resolve inside standalone KEYSTONE_ROOT
+        outside = [
+            (name, str(getattr(mod, "__file__", "")))
+            for name, mod in list(sys.modules.items())
+            if getattr(mod, "__file__", "")
+            and (name.startswith("comfy") or "keystone" in name.lower())
+            and Path(str(getattr(mod, "__file__", ""))).resolve().is_relative_to(KEYSTONE_ROOT.resolve()) is False
+        ]
+        assert not outside, f"Standalone keystone imported modules outside KEYSTONE_ROOT: {outside}"
+
+    asyncio.run(_run())
+
+
+def test_keystone_single_shape_logo_svg_valid():
+    svg_path = KEYSTONE_ROOT / "web" / "assets" / "keystone-logo.svg"
+    assert svg_path.is_file()
+    txt = svg_path.read_text(encoding="utf-8")
+    assert "<svg" in txt and "</svg>" in txt
+    assert txt.count("<path") == 1, "Minimalistic single-shape logo must contain exactly one <path>"
+    assert "currentColor" in txt

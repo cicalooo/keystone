@@ -1,0 +1,20 @@
+Required Notice: Copyright cicalooo (https://github.com/cicalooo/keystone)
+
+Component License Boundaries
+----------------------------
+
+1. Keystone Studio (`pipeline/`, `server/`, `web/`, `scripts/`, `deploy/`, `tests/`, `config.example.json`, `README.md`):
+   Licensed under the PolyForm Noncommercial License 1.0.0 (see `LICENSE`).
+   Commercial use requires a separate written license from cicalooo.
+
+2. Keystone ComfyUI Extension (`keystone_nodes/`):
+   Licensed under the GNU General Public License v3.0 (see `keystone_nodes/LICENSE`),
+   as it executes in-process inside ComfyUI and incorporates GPL-3.0-licensed code.
+
+3. ComfyUI Runtime (`engine/comfyui/`):
+   Not vendored in this repository. Installed separately from
+   https://github.com/comfyanonymous/ComfyUI by `scripts/setup_venv.sh` under
+   ComfyUI's own GPL-3.0 license.
+
+4. Prompt Guides (`prompts/`):
+   Reference prompt-writing guides subject to their original upstream MiniMax H3 terms.

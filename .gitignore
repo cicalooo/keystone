@@ -1,0 +1,25 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# User local runtime config & vault/state data (never commit personal settings or keys)
+config.json
+*.log
+*.db
+*.db-wal
+*.db-shm
+.keystone/
+
+# Temporary / OS files
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+
+# Un-vendored local ComfyUI checkout (cloned via scripts/setup_venv.sh)
+engine/comfyui/

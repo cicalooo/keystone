@@ -1,0 +1,880 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="keystone-stream-token" content="__KEYSTONE_STREAM_TOKEN__" />
+  <title>keystone</title>
+  <link rel="icon" type="image/svg+xml" href="/static/assets/keystone-logo.svg" />
+  <script src="/static/theme_init.js?v=__KEYSTONE_ASSET_V__"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=__KEYSTONE_ASSET_V__" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Navigation & Telemetry Bar -->
+    <header class="topbar">
+      <nav class="topbar-tabs" role="tablist">
+        <button class="tab-btn active" data-tab="chat" role="tab">
+          <span class="dot dot-green" id="dot-chat"></span> Chat
+        </button>
+        <button class="tab-btn" data-tab="comfyui" role="tab">
+          <span class="dot dot-amber" id="dot-comfy"></span> ComfyUI
+        </button>
+        <button class="tab-btn" data-tab="output" role="tab">
+          <span class="icon">▣</span> Output
+        </button>
+        <button class="tab-btn" data-tab="berth" role="tab">
+          <span class="dot dot-amber" id="dot-berth"></span> Berth
+        </button>
+      </nav>
+
+      <div class="topbar-telemetry">
+        <div class="meter-group" id="vram-meter-wrap" title="GPU VRAM & active Berth lease">
+          <span class="meter-label">VRAM</span>
+          <div class="meter-track"><div class="meter-fill meter-vram" id="vram-fill" style="width:0%"></div></div>
+          <span class="meter-value" id="vram-text">-- / 24 GB</span>
+          <span class="lease-pill" id="lease-pill">idle</span>
+        </div>
+
+        <div class="meter-group" title="Host System RAM">
+          <span class="meter-label">RAM</span>
+          <div class="meter-track"><div class="meter-fill meter-ram" id="ram-fill" style="width:0%"></div></div>
+          <span class="meter-value" id="ram-text">-- / 62 GB</span>
+        </div>
+
+        <button type="button" class="theme-trigger-btn" id="btn-flyout-theme" data-flyout="theme" aria-haspopup="dialog" aria-expanded="false" title="Switch Studio Theme">
+          <span class="theme-swatches" id="theme-btn-swatches" aria-hidden="true">
+            <span></span><span></span><span></span>
+          </span>
+          <span id="theme-btn-label">Keystone</span>
+          <span class="pill-caret">▾</span>
+        </button>
+
+        <button class="vault-btn" id="btn-vault-lock" title="Encrypted at rest via Linux Keyring — click to lock vault">
+          <span class="dot dot-green" id="dot-vault"></span>
+          <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
+          <span id="vault-btn-label">Vault</span>
+        </button>
+        <button class="stop-btn" id="btn-global-stop" title="Stop active LLM generation or ComfyUI render">■</button>
+        <button class="queue-btn" id="btn-queue-drawer" title="Show ComfyUI & Berth job queue">
+          <span>≡ Queue</span>
+          <span class="queue-badge" id="queue-count">0</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Global Theme Flyout -->
+    <div class="pipe-flyout theme-flyout hidden" id="flyout-theme" role="dialog" aria-label="Studio Themes"></div>
+
+    <div class="workspace">
+      <!-- Left Collapsible Sidebar -->
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-header">
+          <button class="icon-btn" id="btn-toggle-sidebar" title="Collapse sidebar">◧</button>
+          <div class="brand-lockup" title="keystone standalone studio">
+            <svg class="keystone-mark" width="16" height="16" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path d="M7.2 4h17.6c1.2 0 2.08 1.12 1.8 2.28l-4.56 19.3A3.2 3.2 0 0 1 18.92 28h-5.84a3.2 3.2 0 0 1-3.12-2.42L5.4 6.28C5.12 5.12 6 4 7.2 4Z"/></svg>
+            <span class="brand-wordmark">keystone</span>
+          </div>
+          <button class="icon-btn" id="btn-open-settings" title="Hardware, Reference Media & Live Preview Settings">⚙</button>
+        </div>
+
+        <div class="sidebar-active-badges">
+          <button class="mini-badge mini-badge-llm" id="btn-open-llm-badge" title="Open LLM Engine & Model Folders flyout">llama.cpp</button>
+        </div>
+
+        <div class="sidebar-actions">
+          <button class="sidebar-action-btn" id="btn-new-chat">✎ New chat</button>
+          <div class="search-wrap">
+            <span class="search-icon">⌕</span>
+            <input type="text" id="conv-search" placeholder="Search" autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="sidebar-section-label">Recent conversations</div>
+        <div class="conv-list" id="conv-list"></div>
+      </aside>
+
+      <!-- Main Stage -->
+      <main class="main-stage">
+        <!-- TAB: CHAT -->
+        <section class="tab-panel active" id="panel-chat">
+          <!-- Single-Row Flyout Pill Bar + Floating Flyouts -->
+          <div class="pipeline-dock" id="pipeline-dock">
+            <div class="pipeline-bar">
+              <div class="pipe-pills">
+                <button type="button" class="pipe-toggle-btn" id="btn-flyout-models" data-flyout="models" aria-haspopup="dialog" aria-expanded="false" title="Mode, UNET, CLIP, VAEs, loader precision & ComfyUI model folders">
+                  <span>Models</span>
+                  <span class="pipe-sub-chip" id="summary-models">REF2VA</span>
+                  <span class="pill-caret">▾</span>
+                </button>
+                <button type="button" class="pipe-toggle-btn" id="btn-flyout-attention" data-flyout="attention" aria-haspopup="dialog" aria-expanded="false" title="Keystone Attention Patch & Residual Cache settings">
+                  <span>Attention</span>
+                  <span class="pipe-sub-chip" id="patch-summary">10% · chunked</span>
+                  <span class="pill-caret">▾</span>
+                </button>
+                <button type="button" class="pipe-toggle-btn" id="btn-flyout-sampling" data-flyout="sampling" aria-haspopup="dialog" aria-expanded="false" title="Quick presets, sampler, steps, CFG, MP, seed & H3 snap">
+                  <span>Sampling</span>
+                  <span class="pipe-sub-chip" id="summary-sampling">6st · 0.4MP</span>
+                  <span class="pill-caret">▾</span>
+                </button>
+                <button type="button" class="pipe-toggle-btn" id="btn-flyout-loras" data-flyout="loras" aria-haspopup="dialog" aria-expanded="false" title="Manage stacked Keystone LoRAs">
+                  <span>LoRAs</span>
+                  <span class="lora-count-badge" id="lora-count-badge">0</span>
+                  <span class="pill-caret">▾</span>
+                </button>
+                <button type="button" class="pipe-toggle-btn" id="btn-flyout-llm" data-flyout="llm" aria-haspopup="dialog" aria-expanded="false" title="Switch llama.cpp / ninfer-serve engine, vision & LLM folders">
+                  <span>LLM</span>
+                  <span class="pipe-sub-chip" id="summary-llm">llama.cpp</span>
+                  <span class="pill-caret">▾</span>
+                </button>
+              </div>
+
+              <div class="pipe-actions">
+                <div class="chat-display-seg" id="chat-display-seg" role="group" aria-label="Chat display mode" title="Chat & streaming collapse behavior (Auto / Open / Compact)">
+                  <button type="button" class="chat-display-btn active" data-mode="auto" title="Auto-collapse reasoning when prompt starts & compact older long prompts">Auto</button>
+                  <button type="button" class="chat-display-btn" data-mode="open" title="Keep reasoning and prompts expanded">Open</button>
+                  <button type="button" class="chat-display-btn" data-mode="collapsed" title="Keep reasoning and prompts collapsed">Compact</button>
+                </div>
+                <span class="autosave-badge" id="autosave-badge">✓ Saved</span>
+              </div>
+            </div>
+
+            <!-- Flyout 1: Models, Loader Precision & ComfyUI Folders -->
+            <div class="pipe-flyout hidden" id="flyout-models" role="dialog" aria-label="Model Selections & Folders">
+              <div class="pipe-drawer-head">
+                <strong>Models &amp; Loader</strong>
+                <span class="pipe-drawer-note" id="comfy-store-summary"></span>
+                <button type="button" class="mini-action" id="btn-refresh-models" title="Rescan configured model store folders">↻ Rescan</button>
+              </div>
+
+              <div class="tuning-grid flyout-form-grid">
+                <label class="tune-field">
+                  <span>Mode</span>
+                  <select id="pipe-mode">
+                    <option value="REF2VA">REF2VA</option>
+                    <option value="I2VA">I2VA</option>
+                    <option value="T2VA">T2VA</option>
+                    <option value="V2V_GUIDE">V2V_GUIDE</option>
+                  </select>
+                </label>
+                <label class="tune-field tune-field-wide">
+                  <span>UNET</span>
+                  <select id="pipe-unet"></select>
+                </label>
+                <label class="tune-field tune-field-wide">
+                  <span>CLIP</span>
+                  <select id="pipe-clip"></select>
+                </label>
+                <label class="tune-field tune-field-wide">
+                  <span>Video VAE</span>
+                  <select id="pipe-vvae"></select>
+                </label>
+                <label class="tune-field tune-field-wide">
+                  <span>Audio VAE</span>
+                  <select id="pipe-avae"></select>
+                </label>
+              </div>
+
+              <div class="tuning-grid tuning-sampler-row">
+                <label class="tune-field">
+                  <span>UNET Dtype</span>
+                  <select id="pipe-unet-dtype">
+                    <option value="default">default</option>
+                    <option value="fp8_e4m3fn">fp8_e4m3fn</option>
+                    <option value="fp8_e4m3fn_fast">fp8_e4m3fn_fast</option>
+                    <option value="fp8_e5m2">fp8_e5m2</option>
+                    <option value="fp16">fp16</option>
+                    <option value="bf16">bf16</option>
+                    <option value="fp32">fp32</option>
+                  </select>
+                </label>
+                <label class="tune-field" title="KeystoneDiffusionModelLoader compute_dtype">
+                  <span>Compute Dtype</span>
+                  <select id="pipe-compute-dtype">
+                    <option value="default">default</option>
+                    <option value="fp16">fp16</option>
+                    <option value="bf16">bf16</option>
+                    <option value="fp32">fp32</option>
+                  </select>
+                </label>
+                <label class="tune-field">
+                  <span>CLIP Device</span>
+                  <select id="pipe-clip-device">
+                    <option value="default">default</option>
+                    <option value="cpu">cpu</option>
+                  </select>
+                </label>
+                <label class="tune-check" title="KeystoneDiffusionModelLoader enable_fp16_accumulation (also syncs CurveAttn/SmallBig disable_fp16_accum)">
+                  <input type="checkbox" id="pipe-fp16-accum" />
+                  FP16 Accumulation
+                </label>
+              </div>
+
+              <div class="flyout-subsection">
+                <div class="section-head-row">
+                  <strong>ComfyUI Model Store Folders</strong>
+                  <div class="inline-actions">
+                    <button type="button" class="mini-action" id="btn-add-comfy-dir">Browse &amp; Add Folder…</button>
+                    <button type="button" class="mini-action" id="btn-rescan-stores">↻ Rescan &amp; Hot-Reload</button>
+                  </div>
+                </div>
+                <div class="dir-list" id="comfy-dirs-list"></div>
+              </div>
+            </div>
+
+            <!-- Flyout 2: Attention Patch & Cache -->
+            <div class="pipe-flyout hidden" id="flyout-attention" role="dialog" aria-label="Attention Patch & Cache">
+              <div class="pipe-drawer-head">
+                <strong>Attention Patch &amp; Cache</strong>
+                <span class="pipe-drawer-note" id="pipe-patch-note"></span>
+                <button type="button" class="mini-action" id="btn-reset-patch" title="Reset attention parameters to the selected preset's defaults">↺ Preset Defaults</button>
+              </div>
+
+              <div class="tuning-grid flyout-form-grid">
+                <label class="tune-field tune-field-wide" title="Sparse / Dense attention patch preset">
+                  <span>Attention Preset</span>
+                  <select id="pipe-attn"></select>
+                </label>
+                <label class="tune-field tune-field-wide" title="Keystone Residual Cache preset">
+                  <span>Residual Cache</span>
+                  <select id="pipe-cache"></select>
+                </label>
+              </div>
+
+              <!-- CurveAttn Controls -->
+              <div class="tuning-grid" id="tuning-curveattn">
+                <label class="tune-field" id="wrap-att-keep">
+                  <span>Keep %</span>
+                  <input type="number" step="0.5" min="0.5" max="95" id="att-keep" />
+                </label>
+                <label class="tune-field" id="wrap-att-keep-end">
+                  <span>Keep % End (-1 off)</span>
+                  <input type="number" step="0.5" min="-1" max="95" id="att-keep-end" />
+                </label>
+                <label class="tune-field hidden" id="wrap-att-tau">
+                  <span>Tau</span>
+                  <input type="number" step="0.05" min="0" max="4" id="att-tau" />
+                </label>
+                <label class="tune-field hidden" id="wrap-att-tau-end">
+                  <span>Tau End (-1 off)</span>
+                  <input type="number" step="0.05" min="-1" max="4" id="att-tau-end" />
+                </label>
+                <label class="tune-field">
+                  <span>QKV Mode</span>
+                  <select id="att-qkv">
+                    <option value="chunked">chunked (lowest VRAM)</option>
+                    <option value="native">native</option>
+                    <option value="owned_bf16">owned_bf16</option>
+                  </select>
+                </label>
+                <label class="tune-field">
+                  <span>Dense Steps</span>
+                  <input type="text" id="att-dense-steps" placeholder="1 or 0-1 or blank" />
+                </label>
+                <label class="tune-field">
+                  <span>Dense Last</span>
+                  <input type="number" step="1" min="0" max="16" id="att-dense-last" />
+                </label>
+                <label class="tune-field">
+                  <span>Min Tokens</span>
+                  <input type="number" step="512" min="0" max="1048576" id="att-min-tokens" />
+                </label>
+                <label class="tune-field">
+                  <span>Dense Backend</span>
+                  <select id="att-dense-backend">
+                    <option value="comfy_kitchen_int8">comfy_kitchen_int8</option>
+                    <option value="pytorch">pytorch</option>
+                  </select>
+                </label>
+                <label class="tune-field hidden" id="wrap-reblock-summary">
+                  <span>Reblock Tail</span>
+                  <select id="att-reblock-summary">
+                    <option value="pooled">pooled (fast)</option>
+                    <option value="reweighted">reweighted (slow bf16)</option>
+                    <option value="off">off</option>
+                  </select>
+                </label>
+                <label class="tune-field hidden" id="wrap-reblock-updates">
+                  <span>Center Updates</span>
+                  <input type="number" step="1" min="0" max="4" id="att-reblock-updates" />
+                </label>
+                <label class="tune-field hidden" id="wrap-reblock-refresh">
+                  <span>Plan Refresh</span>
+                  <input type="number" step="1" min="1" max="8" id="att-reblock-refresh" />
+                </label>
+                <label class="tune-check">
+                  <input type="checkbox" id="att-protect-audio" />
+                  Protect Audio
+                </label>
+                <label class="tune-check">
+                  <input type="checkbox" id="att-protect-prefix" />
+                  Protect Prefix
+                </label>
+                <label class="tune-check">
+                  <input type="checkbox" id="att-auto-guard" />
+                  Auto VRAM Guard
+                </label>
+              </div>
+
+              <!-- SmallBig Controls -->
+              <div class="tuning-grid hidden" id="tuning-smallbig">
+                <label class="tune-field">
+                  <span>Profile</span>
+                  <select id="sb-profile">
+                    <option value="Turbo">Turbo</option>
+                    <option value="Protected">Protected</option>
+                  </select>
+                </label>
+                <label class="tune-field">
+                  <span>Sparsity Ratio</span>
+                  <input type="number" step="0.05" min="0" max="0.98" id="sb-sparsity" />
+                </label>
+                <label class="tune-field">
+                  <span>Protect</span>
+                  <select id="sb-protect">
+                    <option value="Off">Off</option>
+                    <option value="Lang + audio">Lang + audio</option>
+                    <option value="Full">Full</option>
+                  </select>
+                </label>
+                <label class="tune-field">
+                  <span>Dense Steps</span>
+                  <input type="text" id="sb-dense-steps" placeholder="blank for turbo" />
+                </label>
+                <label class="tune-field">
+                  <span>Dense Last</span>
+                  <input type="number" step="1" min="0" max="8" id="sb-dense-last" />
+                </label>
+                <label class="tune-check">
+                  <input type="checkbox" id="sb-stream-qkv" />
+                  Stream QKV (sol_attn_chunked)
+                </label>
+              </div>
+
+              <!-- Keystone Residual Cache Controls -->
+              <div class="tuning-grid tuning-sampler-row hidden" id="tuning-cache">
+                <label class="tune-field">
+                  <span>Cache Max MiB</span>
+                  <input type="number" step="64" min="0" max="8192" id="cache-max-mib" />
+                </label>
+                <label class="tune-field hidden" data-cache-manual>
+                  <span>Threshold</span>
+                  <input type="number" step="0.005" min="0" max="0.2" id="cache-threshold" />
+                </label>
+                <label class="tune-field hidden" data-cache-manual>
+                  <span>Span</span>
+                  <select id="cache-span">
+                    <option value="middle">middle (chunked-safe)</option>
+                    <option value="whole">whole (native QKV)</option>
+                  </select>
+                </label>
+                <label class="tune-field hidden" data-cache-manual>
+                  <span>Max Hits</span>
+                  <input type="number" step="1" min="1" max="2" id="cache-max-hits" />
+                </label>
+                <label class="tune-field hidden" data-cache-manual>
+                  <span>Start %</span>
+                  <input type="number" step="0.05" min="0" max="1" id="cache-start" />
+                </label>
+                <label class="tune-field hidden" data-cache-manual>
+                  <span>End %</span>
+                  <input type="number" step="0.05" min="0" max="1" id="cache-end" />
+                </label>
+                <label class="tune-field hidden" data-cache-manual>
+                  <span>Min Steps</span>
+                  <input type="number" step="1" min="2" max="64" id="cache-min-steps" />
+                </label>
+                <label class="tune-field hidden" data-cache-manual>
+                  <span>Mode</span>
+                  <select id="cache-mode">
+                    <option value="fingerprint">fingerprint</option>
+                    <option value="first_block">first_block</option>
+                  </select>
+                </label>
+                <label class="tune-check hidden" data-cache-manual>
+                  <input type="checkbox" id="cache-temporal-guard" />
+                  Temporal Guard
+                </label>
+                <label class="tune-check hidden" data-cache-manual>
+                  <input type="checkbox" id="cache-audio-guard" />
+                  Audio Guard
+                </label>
+              </div>
+            </div>
+
+            <!-- Flyout 3: Sampling & Generation Settings -->
+            <div class="pipe-flyout pipe-flyout-md hidden" id="flyout-sampling" role="dialog" aria-label="Sampling Settings">
+              <div class="pipe-drawer-head">
+                <strong>Sampling &amp; Generation</strong>
+                <span class="pipe-drawer-note">Synced live with composer controls</span>
+              </div>
+              <div class="preset-chips-row" id="gen-preset-chips"></div>
+              <div class="tuning-grid">
+                <label class="tune-field">
+                  <span>Sampler</span>
+                  <select id="pipe-sampler">
+                    <option value="er_sde">SamplerER_SDE (ODE)</option>
+                    <option value="res4com_turbo">RES4COM H3 Turbo</option>
+                    <option value="euler">Euler</option>
+                  </select>
+                </label>
+                <label class="tune-field">
+                  <span>Steps</span>
+                  <input type="number" min="1" max="50" step="1" id="pipe-steps" />
+                </label>
+                <label class="tune-field">
+                  <span>CFG</span>
+                  <input type="number" step="0.5" min="1" max="8" id="pipe-cfg" />
+                </label>
+                <label class="tune-field">
+                  <span>Megapixels</span>
+                  <input type="number" step="0.1" min="0.1" max="2.0" id="pipe-mp" />
+                </label>
+                <div class="tune-field tune-seed-group">
+                  <span>Seed (-1 rand, 0 fixed)</span>
+                  <div class="seed-inline-row">
+                    <input type="number" step="1" min="-1" id="pipe-seed" placeholder="0" />
+                    <button type="button" class="mini-action" id="btn-seed-zero" title="Reset seed to fixed 0">0</button>
+                    <button type="button" class="mini-action" id="btn-seed-rand" title="Switch to random seed (-1)">Rand</button>
+                  </div>
+                </div>
+                <label class="tune-field" title="MiniMax H3 17k+5 frame snap mode">
+                  <span>H3 Length Snap</span>
+                  <select id="pipe-h3-snap">
+                    <option value="nearest">nearest (closest 17k+5)</option>
+                    <option value="down">down (trim, never pad)</option>
+                    <option value="up">up (stock align)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <!-- Flyout 4: Keystone LoRAs Stack -->
+            <div class="pipe-flyout pipe-flyout-md hidden" id="flyout-loras" role="dialog" aria-label="LoRAs Stack">
+              <div class="pipe-drawer-head">
+                <strong>Keystone LoRAs Stack</strong>
+                <span class="pipe-drawer-note">Model path only · runtime branch on quantized H3 layers</span>
+                <label class="lora-quant-label">
+                  <span>Quantized layers</span>
+                  <select id="lora-quant-mode">
+                    <option value="auto">auto (branch quant, merge rest)</option>
+                    <option value="branch">branch (never modify weights)</option>
+                    <option value="merge">merge (stock)</option>
+                  </select>
+                </label>
+                <button type="button" class="create-btn btn-sm inline-ico-btn" id="btn-add-lora"><svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Add LoRA</button>
+              </div>
+              <div class="lora-rows" id="lora-rows"></div>
+            </div>
+
+            <!-- Flyout 5: LLM Engine, Vision & Model Folders -->
+            <div class="pipe-flyout pipe-flyout-lg hidden" id="flyout-llm" role="dialog" aria-label="LLM Settings & Model Folders">
+              <div class="pipe-drawer-head">
+                <strong>LLM Engine &amp; Vision</strong>
+                <span class="pipe-drawer-note" id="llm-bin-status"></span>
+                <button type="button" class="mini-action" id="btn-add-llm-dir">Browse &amp; Add LLM Folder…</button>
+              </div>
+
+              <div class="seg-toggle" role="radiogroup" aria-label="LLM Backend">
+                <button type="button" class="seg-btn active" id="btn-backend-llamacpp" data-backend="llamacpp">
+                  <span class="dot dot-green" id="dot-bin-llamacpp"></span> llama.cpp (GGUF)
+                </button>
+                <button type="button" class="seg-btn" id="btn-backend-ninfer" data-backend="ninfer">
+                  <span class="dot dot-green" id="dot-bin-ninfer"></span> ninfer-serve (.ninfer)
+                </button>
+              </div>
+
+              <!-- llama.cpp Pane -->
+              <div class="form-grid" id="llm-pane-llamacpp">
+                <label class="field-label field-span-2">GGUF Model
+                  <select id="sel-gguf-model"></select>
+                </label>
+                <label class="field-label field-span-2">Vision Projector (mmproj GGUF)
+                  <select id="sel-mmproj-model"></select>
+                </label>
+                <label class="field-label">Context Length
+                  <input type="number" step="4096" min="4096" max="131072" id="llm-ctx-lc" />
+                </label>
+                <label class="field-label">KV Cache Quant
+                  <select id="llm-kv-lc">
+                    <option value="q8_0">q8_0</option>
+                    <option value="f16">f16</option>
+                    <option value="q4_0">q4_0</option>
+                  </select>
+                </label>
+                <label class="field-label">Thinking Strength
+                  <select id="llm-think-lc">
+                    <option value="high">high</option>
+                    <option value="medium">medium</option>
+                    <option value="low">low</option>
+                    <option value="none">none</option>
+                  </select>
+                </label>
+                <label class="field-label checkbox-row">
+                  <input type="checkbox" id="llm-cpu-embed-lc" />
+                  CPU Token Embedding Offload
+                </label>
+                <label class="field-label checkbox-row">
+                  <input type="checkbox" id="llm-cpu-mmproj-lc" />
+                  CPU Vision Encoder (--no-mmproj-offload)
+                </label>
+              </div>
+
+              <!-- ninfer-serve Pane -->
+              <div class="form-grid hidden" id="llm-pane-ninfer">
+                <label class="field-label field-span-2">ninfer Artifact (.ninfer)
+                  <select id="sel-ninfer-model"></select>
+                </label>
+                <label class="field-label">Max Context
+                  <input type="number" step="4096" min="2048" max="131072" id="llm-ctx-nf" />
+                </label>
+                <label class="field-label">KV Dtype
+                  <select id="llm-kv-nf">
+                    <option value="auto">auto</option>
+                    <option value="bf16">bf16</option>
+                    <option value="int8">int8</option>
+                    <option value="fp8">fp8</option>
+                    <option value="rk8v4">rk8v4</option>
+                    <option value="rk4v4">rk4v4</option>
+                  </select>
+                </label>
+                <label class="field-label">Reasoning Effort
+                  <select id="llm-think-nf">
+                    <option value="high">high</option>
+                    <option value="medium">medium</option>
+                    <option value="low">low</option>
+                    <option value="minimal">minimal</option>
+                    <option value="none">none</option>
+                  </select>
+                </label>
+                <label class="field-label">Vision Residency
+                  <select id="llm-vres-nf">
+                    <option value="overlay">overlay (low VRAM)</option>
+                    <option value="resident">resident (fast GPU)</option>
+                    <option value="cpu">cpu (zero VRAM)</option>
+                  </select>
+                </label>
+                <label class="field-label">Vision Max Merged Tokens
+                  <input type="number" step="128" min="64" max="16384" id="llm-vmax-nf" />
+                </label>
+                <label class="field-label checkbox-row">
+                  <input type="checkbox" id="llm-vision-nf" />
+                  Enable Vision (--vision)
+                </label>
+              </div>
+
+              <!-- Shared LLM Output & Video Vision Sampling -->
+              <div class="form-grid flyout-subsection">
+                <label class="field-label">Max Output Tokens
+                  <input type="number" step="512" min="512" max="16384" id="set-llm-max-tokens" />
+                </label>
+                <label class="field-label">Video Vision FPS (28px grid, ≤144 tok/f)
+                  <input type="number" step="0.5" min="0.5" max="4.0" id="set-llm-vfps" />
+                </label>
+              </div>
+
+              <div class="flyout-subsection">
+                <div class="section-head-row">
+                  <strong>LLM Model Folders</strong>
+                </div>
+                <div class="dir-list" id="llm-dirs-list"></div>
+              </div>
+
+              <div class="flyout-footer">
+                <span class="muted" id="llm-apply-status">Select folders or switch LLM engine live</span>
+                <button type="button" class="create-btn btn-sm" id="btn-apply-llm">Apply &amp; Switch LLM</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="chat-scroll" id="chat-scroll">
+            <div class="chat-thread" id="chat-thread">
+              <div class="empty-state" id="empty-state">
+                <div class="empty-title">keystone</div>
+                <div class="empty-sub">
+                  llama.cpp / ninfer-serve ⇄ Berth GPU Broker ⇄ Bundled ComfyUI (Keystone Nodes)
+                </div>
+                <div class="empty-hint">
+                  Attach images, videos, or audio via <b>Media</b> (or drop / paste below). Your active LLM analyzes them in <b>thinking</b> as <code>&lt;Picture i&gt;</code> / <code>&lt;Video k&gt;</code> and crafts MiniMax H3 prompts across multi-turn chat.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Flexible 2-Row Composer Dock -->
+          <div class="composer-wrap" id="drop-zone">
+            <div class="attachment-strip" id="attachment-strip"></div>
+            <div class="aspect-flyout hidden" id="aspect-flyout" role="dialog" aria-label="Aspect Ratio"></div>
+            <div class="composer-bar">
+              <div class="composer-input-row">
+                <textarea id="composer-input" rows="1" placeholder="Describe a scene, request a revision, or drop / paste images, videos, or audio..."></textarea>
+              </div>
+              <div class="composer-controls-row">
+                <div class="composer-left">
+                  <input type="file" id="file-input" multiple accept="image/*,video/*,audio/*" hidden />
+                  <button type="button" class="pill-toggle media-attach-btn" id="btn-attach" title="Attach reference images, videos, or audio">
+                    <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="15" height="14" rx="2"/><circle cx="8.5" cy="9" r="1.4"/><path d="M18 10l4-2.5v9L18 14"/><path d="M3 15l4.5-4.5 5 5"/></svg>
+                    <span>Media</span>
+                  </button>
+                  <select class="preset-select" id="preset-select" title="Prompt enhancement contract"></select>
+                </div>
+
+                <div class="composer-params">
+                  <button type="button" class="pill-toggle aspect-trigger-btn" id="btn-aspect" title="Choose output aspect ratio" aria-haspopup="dialog" aria-expanded="false">9:16 ▾</button>
+                  <label class="composer-num-pill wheel-pill" id="mp-pill-wrap" title="Resolution in megapixels (0.1–2.0 MP · scroll to adjust, Shift for 0.2)">
+                    <input type="number" id="composer-mp" min="0.1" max="2.0" step="0.1" value="0.4" />
+                    <span class="dur-unit">MP</span>
+                  </label>
+                  <label class="composer-num-pill wheel-pill" id="steps-pill-wrap" title="Sampling steps (1–50 · scroll to adjust, Shift for 5)">
+                    <input type="number" id="composer-steps" min="1" max="50" step="1" value="6" />
+                    <span class="dur-unit">st</span>
+                  </label>
+                  <label class="duration-input-pill wheel-pill" id="duration-pill-wrap" title="Video duration in seconds (scroll to adjust, Shift for 2s · snapped to H3 17k+5 @ 24fps)">
+                    <input type="number" id="composer-duration" min="0.5" max="150" step="0.5" value="8" />
+                    <span class="dur-unit">s</span>
+                    <span class="duration-grid-hint" id="duration-grid-hint">192f</span>
+                  </label>
+                  <div class="composer-seed-pill wheel-pill" id="seed-pill-wrap" title="Seed (0 fixed default, -1 = random · scroll to step)">
+                    <button type="button" class="seed-lock-toggle" id="btn-seed-lock" title="Toggle fixed seed / random (-1)">🔒</button>
+                    <input type="number" id="composer-seed" min="-1" step="1" value="0" aria-label="Generation seed" />
+                  </div>
+                </div>
+
+                <div class="composer-actions">
+                  <button type="button" class="create-btn" id="btn-direct-create" title="Form official MiniMax H3 prompt with active LLM and immediately render">✦ Create</button>
+                  <button type="button" class="send-btn" id="btn-send" title="Chat with active LLM to form an official MiniMax H3 prompt">↑</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: COMFYUI -->
+        <section class="tab-panel" id="panel-comfyui">
+          <div class="comfy-toolbar">
+            <span class="section-title">Local ComfyUI &amp; Built Workflow Inspector</span>
+            <div class="toolbar-actions">
+              <button class="pill-btn" id="btn-inspect-workflow">Preview Built H3 Graph JSON</button>
+              <a class="pill-btn" href="http://127.0.0.1:8188" target="_blank" rel="noreferrer">Open :8188 ↗</a>
+            </div>
+          </div>
+          <div class="comfy-split">
+            <iframe id="comfy-iframe" class="comfy-iframe" src="about:blank" title="Local ComfyUI"></iframe>
+            <pre class="workflow-json hidden" id="workflow-json-view"></pre>
+          </div>
+        </section>
+
+        <!-- TAB: OUTPUT -->
+        <section class="tab-panel" id="panel-output">
+          <div class="comfy-toolbar">
+            <span class="section-title">Rendered Outputs</span>
+            <button class="pill-btn" id="btn-refresh-outputs">↻ Refresh</button>
+          </div>
+          <div class="output-grid" id="output-grid"></div>
+        </section>
+
+        <!-- TAB: BERTH -->
+        <section class="tab-panel" id="panel-berth">
+          <div class="berth-dashboard" id="berth-dashboard">
+            <div class="berth-header">
+              <div>
+                <h2 class="section-title">Berth GPU Orchestrator &amp; VRAM Headroom</h2>
+                <p class="muted">Strictly local GPU turn-taking between your active LLM and bundled ComfyUI (Keystone Nodes).</p>
+              </div>
+              <div class="toolbar-actions">
+                <button class="pill-btn" id="btn-berth-park">Park ComfyUI (/free)</button>
+                <button class="pill-btn" id="btn-berth-stop-llm">Unload Active LLM</button>
+                <button class="pill-btn" id="btn-berth-refresh">↻ Refresh</button>
+              </div>
+            </div>
+            <div class="berth-cards" id="berth-cards"></div>
+            <div class="berth-nodes-box">
+              <h3>Installed ComfyUI Pipeline Nodes</h3>
+              <div class="node-chips" id="node-chips"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Queue Side Pane -->
+      <aside class="queue-drawer hidden" id="queue-drawer">
+        <div class="modal-header">
+          <h3>Render Queue &amp; Recent Jobs</h3>
+          <button class="icon-btn" id="btn-close-queue">✕</button>
+        </div>
+        <div class="queue-list" id="queue-list"></div>
+      </aside>
+    </div>
+
+    <!-- Settings Modal (Appearance, Hardware Profile, Reference Budgets, Live Preview) -->
+    <div class="modal-backdrop hidden" id="settings-modal">
+      <div class="modal">
+        <div class="modal-header">
+          <h3>keystone Studio Settings</h3>
+          <button class="icon-btn" id="btn-close-settings">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="settings-section">
+            <h4>Appearance &amp; Display</h4>
+            <div class="form-grid">
+              <label class="field-label">Studio Theme
+                <select id="set-theme"></select>
+              </label>
+              <label class="field-label">Chat &amp; Streaming Display
+                <select id="set-chat-display">
+                  <option value="auto">Auto-collapse (collapse thinking on prompt &amp; older turns)</option>
+                  <option value="open">Keep Open (always expand thinking &amp; prompts)</option>
+                  <option value="collapsed">Keep Collapsed (compact thinking &amp; prompts)</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <h4>Hardware Profile (GPU &amp; VRAM Guard)</h4>
+            <div class="form-grid">
+              <label class="field-label">GPU Profile
+                <select id="set-hw-profile"></select>
+              </label>
+              <label class="field-label">VRAM Capacity (GiB)
+                <input type="number" step="1" min="4" max="256" id="set-hw-vram" />
+              </label>
+              <label class="field-label">VRAM Guard Max MP
+                <input type="number" step="0.1" min="0.1" max="2.0" id="set-hw-guard-mp" />
+              </label>
+              <label class="field-label">VRAM Guard Max Duration (s)
+                <input type="number" step="1" min="1" max="150" id="set-hw-guard-dur" />
+              </label>
+              <label class="field-label checkbox-row">
+                <input type="checkbox" id="set-hw-allow-vae-prev" />
+                Allow VAE live preview (for ≥32 GiB GPUs)
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <h4>Keystone Reference Media Budgets</h4>
+            <div class="form-grid">
+              <label class="field-label">Ref Image Size
+                <select id="set-ref-image-size">
+                  <option value="auto">auto (render match + tile snap)</option>
+                  <option value="0.1MP">0.1MP</option>
+                  <option value="0.2MP">0.2MP</option>
+                  <option value="0.6MP">0.6MP (higher likeness)</option>
+                  <option value="match-output">match-output</option>
+                  <option value="native">native</option>
+                  <option value="max">max</option>
+                </select>
+              </label>
+              <label class="field-label">Ref Video Budget
+                <select id="set-ref-video-size">
+                  <option value="0.1MP">0.1MP (lightest)</option>
+                  <option value="0.15MP">0.15MP (default 24GB)</option>
+                  <option value="0.2MP">0.2MP</option>
+                  <option value="auto">auto</option>
+                  <option value="match-output">match-output</option>
+                </select>
+              </label>
+              <label class="field-label">Qwen Vision Ref Size
+                <select id="set-ref-qwen-size">
+                  <option value="0.1MP">0.1MP (default 24GB)</option>
+                  <option value="auto">auto (0.2MP)</option>
+                  <option value="0.4MP">0.4MP</option>
+                  <option value="follow-video">follow-video</option>
+                  <option value="none">none (VAE only)</option>
+                </select>
+              </label>
+              <label class="field-label checkbox-row">
+                <input type="checkbox" id="set-encode-cache" />
+                Keystone Reference encode_cache (skip VAE on prompt edits)
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <h4>Live Latent Preview (TAEHV 24fps)</h4>
+            <div class="form-grid">
+              <label class="field-label checkbox-row">
+                <input type="checkbox" id="set-lp-enabled" />
+                Enable KeystoneLivePreview (TAEHV fast preview)
+              </label>
+              <label class="field-label">TAE Decoder
+                <select id="set-lp-tae"></select>
+              </label>
+              <label class="field-label">Max Preview Resolution
+                <input type="number" step="64" min="256" max="768" id="set-lp-res" />
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <span class="muted" style="margin-right:auto;font-size:11.5px;">All changes auto-save to config.json</span>
+          <button class="create-btn" id="btn-save-settings">Done</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Server-Side Visual Folder Picker Modal -->
+    <div class="modal-backdrop hidden" id="fs-modal">
+      <div class="modal modal-wide">
+        <div class="modal-header">
+          <h3 id="fs-modal-title">Select Folder</h3>
+          <button class="icon-btn" id="btn-close-fs">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="fs-shortcuts" id="fs-shortcuts"></div>
+          <div class="fs-path-row">
+            <button class="mini-action" id="fs-up-btn" title="Parent directory">↑ Up</button>
+            <input type="text" id="fs-path-input" placeholder="/mnt/..." />
+            <button class="mini-action" id="fs-go-btn">Go</button>
+          </div>
+          <div class="fs-entries" id="fs-entries"></div>
+        </div>
+        <div class="modal-footer">
+          <span class="muted" id="fs-current-label" style="margin-right:auto;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;"></span>
+          <button class="mini-action" id="btn-cancel-fs">Cancel</button>
+          <button class="create-btn" id="fs-select-btn">Use This Folder</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Vault Lock Overlay -->
+    <div class="vault-overlay hidden" id="vault-lock-overlay">
+      <div class="vault-card">
+        <div class="vault-card-icon">
+          <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path d="M7.2 4h17.6c1.2 0 2.08 1.12 1.8 2.28l-4.56 19.3A3.2 3.2 0 0 1 18.92 28h-5.84a3.2 3.2 0 0 1-3.12-2.42L5.4 6.28C5.12 5.12 6 4 7.2 4Z"/></svg>
+        </div>
+        <h3>keystone vault locked</h3>
+        <p class="muted">All chat messages, prompts, reasoning logs, and workflows are AES-256-GCM encrypted at rest and isolated to the active chat stream session.</p>
+        <div class="vault-error hidden" id="vault-error-msg"></div>
+        <button class="create-btn" id="btn-vault-unlock">Unlock via Linux Keyring</button>
+      </div>
+    </div>
+
+    <!-- Floating Draggable Picture-in-Picture (PiP) Live Latent / Render Player -->
+    <div class="pip-window hidden" id="pip-window">
+      <div class="pip-header" id="pip-drag-handle">
+        <span class="pip-title" id="pip-title">Live Latent Preview</span>
+        <div class="pip-controls">
+          <span class="pip-step" id="pip-step">Step 0/6</span>
+          <button class="pip-btn" id="btn-pip-mute" title="Unmute PiP video">🔇</button>
+          <button class="pip-btn" id="btn-pip-native" title="Pop out OS Native Video PiP">⧉</button>
+          <button class="pip-btn" id="btn-pip-close" title="Close PiP">✕</button>
+        </div>
+      </div>
+      <div class="pip-stage" id="pip-stage">
+        <video id="pip-video" class="pip-media hidden" loop playsinline muted controls></video>
+        <img id="pip-img" class="pip-media hidden" alt="Live latent preview" />
+        <div class="pip-placeholder" id="pip-placeholder">Waiting for live latent frames...</div>
+      </div>
+      <div class="pip-footer">
+        <span class="status-dot dot-amber" id="pip-dot"></span>
+        <span class="pip-meta" id="pip-meta">TAEHV 24fps</span>
+        <button class="mini-action inline-ico-btn hidden" id="btn-pip-insert-ref"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Insert as Ref</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js?v=__KEYSTONE_ASSET_V__"></script>
+</body>
+</html>

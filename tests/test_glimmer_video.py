@@ -1,0 +1,156 @@
+"""Tests for Vision-LLM 28-px video vision preprocessing and H3 response parsing."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from PIL import Image
+
+STUDIO_ROOT = Path(__file__).resolve().parent.parent
+if str(STUDIO_ROOT) not in sys.path:
+    sys.path.insert(0, str(STUDIO_ROOT))
+
+from pipeline.berth import BerthClient
+from pipeline.config import LLMConfig, PipelineConfig
+from pipeline.vision_llm import (
+    GLIMMER_GRID,
+    GLIMMER_MAX_FRAME_TOKENS,
+    VID_END,
+    VID_SEP,
+    VID_START,
+    VisionLLMClient,
+    build_glimmer_layout_parts,
+    build_system_prompt,
+    glimmer_frame_size,
+    load_official_guide,
+    parse_h3_response,
+    uniform_indices,
+)
+
+
+def test_glimmer_frame_size_exact_ratios():
+    # 16:9 -> 448x252 (16x9 = 144 tokens)
+    h, w = glimmer_frame_size(1080, 1920)
+    assert (h, w) == (252, 448)
+    assert (h // GLIMMER_GRID) * (w // GLIMMER_GRID) <= GLIMMER_MAX_FRAME_TOKENS
+
+    # 9:16 -> 252x448 (144 tokens)
+    h2, w2 = glimmer_frame_size(1920, 1080)
+    assert (h2, w2) == (448, 252)
+
+    # 1:1 -> 336x336 (12x12 = 144 tokens)
+    h3, w3 = glimmer_frame_size(1024, 1024)
+    assert (h3, w3) == (336, 336)
+
+
+def test_uniform_indices_cap_and_spacing():
+    idx = uniform_indices(total=2400, src_fps=24.0, fps=2.0, max_frames=96)
+    assert len(idx) == 96
+    assert idx[0] == 0
+    assert idx[1] == 12
+    assert idx[-1] < 2400
+
+
+def test_layout_v1_parts_structure():
+    uris = ["data:image/png;base64,AAA", "data:image/png;base64,BBB", "data:image/png;base64,CCC"]
+    parts = build_glimmer_layout_parts(uris, [0.0, 0.5, 1.0], stamp_every=1)
+    assert parts[0] == {"type": "text", "text": f"{VID_START}Time: 0.0s"}
+    assert parts[1]["type"] == "image_url"
+    assert parts[2] == {"type": "text", "text": f"{VID_SEP}Time: 0.5s"}
+    assert parts[-1] == {"type": "text", "text": VID_END}
+
+
+def test_parse_h3_response_extracts_header_and_prompt():
+    sample = (
+        "Mode: I2VA\n"
+        "Duration: 12 seconds | Aspect ratio: 16:9\n\n"
+        "```prompt\n"
+        "A moody handheld shot of <Picture 1> stepping into rain.\n"
+        "[SOUNDS]: Soft thunder and footsteps.\n"
+        "```\n"
+    )
+    parsed = parse_h3_response(sample)
+    assert parsed.mode == "I2VA"
+    assert parsed.duration == 12
+    assert parsed.aspect_ratio == "16:9"
+    assert "<Picture 1>" in parsed.enhanced_prompt
+    assert "```" not in parsed.enhanced_prompt
+
+
+def test_picture_tag_alignment(tmp_path):
+    img1 = tmp_path / "a.png"
+    img2 = tmp_path / "b.png"
+    Image.new("RGB", (128, 128), (200, 40, 40)).save(img1)
+    Image.new("RGB", (128, 128), (40, 200, 40)).save(img2)
+
+    berth = BerthClient(PipelineConfig())
+    client = VisionLLMClient(LLMConfig(), berth)
+    parts, notes = client.build_multimodal_user_content(
+        "Combine these two",
+        [
+            {"kind": "image", "path": str(img1), "filename": "a.png"},
+            {"kind": "image", "path": str(img2), "filename": "b.png"},
+        ],
+    )
+    assert [n["label"] for n in notes] == ["<Picture 1>", "<Picture 2>"]
+    texts = [p["text"] for p in parts if p["type"] == "text"]
+    assert any("<Picture 1>" in t for t in texts)
+    assert any("<Picture 2>" in t for t in texts)
+    assert texts[-1] == "Combine these two"
+
+
+def test_official_guides_loaded_and_auto_selected():
+    base_g = load_official_guide("base")
+    ref_g = load_official_guide("ref")
+    assert "integrated_multimodal_description" in base_g
+    assert "subject_definitions" in ref_g
+
+    sys_t2v, k_t2v = build_system_prompt("auto_official", mode="T2VA", duration=8, aspect_ratio="9:16", attachments=[])
+    assert k_t2v == "base"
+    assert "STRICT OUTPUT CONTRACT" in sys_t2v
+
+    sys_ref, k_ref = build_system_prompt(
+        "auto_official",
+        mode="REF2VA",
+        duration=8,
+        aspect_ratio="9:16",
+        attachments=[{"kind": "image", "path": "x.png"}],
+    )
+    assert k_ref == "ref"
+    assert "subject_definitions" in sys_ref
+
+    unfenced = (
+        "Mode: T2VA\n"
+        "Duration: 8 seconds | Aspect ratio: 9:16\n\n"
+        "integrated_multimodal_description: [Shot 1] Live-action shot...\n\n"
+        "overall_soundscape: Gentle wind.\n\n"
+        "non_diegetic_music: None."
+    )
+    parsed = parse_h3_response(unfenced)
+    assert parsed.mode == "T2VA"
+    assert parsed.enhanced_prompt.startswith("integrated_multimodal_description:")
+
+
+def test_improved_contracts_all_aspect_ratios_and_presets():
+    from pipeline.vision_llm import PROMPT_PRESETS
+
+    assert "dialogue_story" in PROMPT_PRESETS
+    assert "clean_faithful" in PROMPT_PRESETS
+
+    sys_p, kind = build_system_prompt("dialogue_story", mode="T2VA", duration=8, aspect_ratio="21:9", attachments=[])
+    assert kind == "base"
+    assert "Aspect ratio: <W:H>" in sys_p
+    assert "Aspect ratio=21:9" in sys_p
+    assert "snapped S.SS=" in sys_p
+    assert "<d>...</d>" in sys_p
+
+    # Valid non-default ratio is preserved
+    p_valid = parse_h3_response("Mode: REF2VA\nDuration: 8 seconds | Aspect ratio: 21:9\n```prompt\nsubject_definitions: x\n```")
+    assert p_valid.aspect_ratio == "21:9"
+
+    # Unsupported aspect ratio falls back cleanly to default_aspect_ratio
+    p_bad = parse_h3_response(
+        "Mode: REF2VA\nDuration: 8 seconds | Aspect ratio: 99:7\n```prompt\nsubject_definitions: x\n```",
+        default_aspect_ratio="2:3",
+    )
+    assert p_bad.aspect_ratio == "2:3"

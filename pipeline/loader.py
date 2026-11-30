@@ -1,0 +1,171 @@
+"""High-level keystone pipeline facade uniting llama.cpp / ninfer-serve, Berth, and bundled ComfyUI."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from .berth import BerthClient, ensure_berth_stack
+from .comfy_client import ComfyAPIClient, EventHandler
+from .config import (
+    ATTENTION_PRESETS,
+    CACHE_PRESETS,
+    H3GenerationRequest,
+    PipelineConfig,
+    discover_local_models,
+    load_pipeline_config,
+    save_pipeline_config,
+    write_comfy_extra_model_paths,
+)
+from .h3_workflow import build_h3_workflow, validate_workflow_against_object_info
+from .vision_llm import PROMPT_PRESETS, VisionLLMClient, load_vision_llm
+
+
+class KeystonePipeline:
+    """Facade for the standalone keystone multimodal chat-to-video pipeline."""
+
+    def __init__(
+        self,
+        config: PipelineConfig,
+        berth: BerthClient,
+        llm: VisionLLMClient,
+        comfy: ComfyAPIClient,
+    ) -> None:
+        self.config = config
+        self.berth = berth
+        self.llm = llm
+        self.comfy = comfy
+
+    async def start(self) -> None:
+        await self.comfy.start_ws_listener()
+
+    async def close(self) -> None:
+        await self.comfy.close()
+        await self.berth.close()
+
+    def subscribe_events(self, handler: EventHandler) -> None:
+        self.comfy.add_event_handler(handler)
+
+    def refresh_models(self) -> dict[str, Any]:
+        discovered = discover_local_models(
+            Path(self.config.comfy.comfy_root),
+            model_stores=self.config.model_stores,
+            llm_config=self.config.llm,
+        )
+        self.config.discovered_models = discovered
+        return discovered
+
+    def sync_extra_model_paths(self) -> Path:
+        return write_comfy_extra_model_paths(
+            self.config.model_stores.comfy_model_dirs,
+            self.config.comfy.extra_model_paths_file,
+        )
+
+    def save_config(self) -> Path:
+        return save_pipeline_config(self.config)
+
+    async def bootstrap(self) -> dict[str, Any]:
+        berth_status = await self.berth.get_status()
+        comfy_caps = await self.comfy.probe_capabilities()
+        return {
+            "config": self.config.to_dict(),
+            "berth": berth_status,
+            "comfy": comfy_caps,
+            "attention_presets": ATTENTION_PRESETS,
+            "cache_presets": CACHE_PRESETS,
+            "prompt_presets": {
+                k: {"label": v["label"], "system_prompt": v["system_prompt"]}
+                for k, v in PROMPT_PRESETS.items()
+            },
+        }
+
+    def build_workflow(
+        self,
+        req: H3GenerationRequest,
+        *,
+        stage_paths: bool = False,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        if stage_paths:
+            req = H3GenerationRequest(
+                **{
+                    **req.__dict__,
+                    "ref_images": [self.comfy.stage_media(Path(p)) for p in req.ref_images],
+                    "ref_videos": [self.comfy.stage_media(Path(p)) for p in req.ref_videos],
+                    "ref_audios": [self.comfy.stage_media(Path(p)) for p in req.ref_audios],
+                }
+            )
+        return build_h3_workflow(req, self.config)
+
+    async def validate_workflow(self, graph: dict[str, dict[str, Any]]) -> list[str]:
+        node_types = sorted({n["class_type"] for n in graph.values()})
+        obj_info = await self.comfy.get_object_info(node_types)
+        return validate_workflow_against_object_info(graph, obj_info)
+
+    async def enhance_prompt(
+        self,
+        history: list[dict[str, Any]],
+        user_text: str,
+        attachments: list[dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[dict[str, Any]]:
+        async for ev in self.llm.stream_chat(history, user_text, attachments, **kwargs):
+            yield ev
+
+    async def create_video(
+        self,
+        req: H3GenerationRequest,
+        *,
+        stage_paths: bool = True,
+    ) -> dict[str, Any]:
+        """Acquire Berth ComfyUI turn, build Keystone+Core MiniMax H3 graph, and submit."""
+        turn = await self.berth.acquire_comfy_turn()
+        graph, meta = self.build_workflow(req, stage_paths=stage_paths)
+        submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
+        prompt_id = await self.comfy.submit_workflow(graph, submit_url=submit_url)
+        return {
+            "prompt_id": prompt_id,
+            "client_id": self.comfy.client_id,
+            "turn": turn,
+            "meta": meta,
+            "workflow": graph,
+        }
+
+    async def cancel_comfy(self) -> bool:
+        cleared = await self.comfy.clear_queue()
+        interrupted = await self.comfy.interrupt()
+        return bool(interrupted or cleared)
+
+    async def telemetry(self) -> dict[str, Any]:
+        berth_status = await self.berth.get_status()
+        queue = await self.comfy.get_queue()
+        q_running = len(queue.get("queue_running") or [])
+        q_pending = len(queue.get("queue_pending") or [])
+        return {
+            "vram": berth_status["gpu"],
+            "ram": berth_status["ram"],
+            "berth": {
+                "daemon_up": berth_status["berth_daemon_up"],
+                "gateway_up": berth_status["gateway_up"],
+                "mode": berth_status["mode"],
+                "active_backend": berth_status["active_backend"],
+                "active_model": berth_status["active_model"],
+                "holder": berth_status["holder"],
+                "leases": berth_status["leases"],
+                "waiters": berth_status["waiters"],
+                "squatters": berth_status["squatters"],
+                "glimmer_budget": berth_status["glimmer_budget"],
+            },
+            "comfy": {
+                "ws_connected": self.comfy._ws_connected,
+                "queue_running": q_running,
+                "queue_pending": q_pending,
+                "queue_total": q_running + q_pending,
+            },
+        }
+
+
+def load_pipeline(config_path: str | Path | None = None) -> KeystonePipeline:
+    cfg = load_pipeline_config(config_path)
+    berth = ensure_berth_stack(cfg)
+    llm = load_vision_llm(cfg.llm, berth)
+    comfy = ComfyAPIClient(cfg.comfy, base_url=cfg.comfy.direct_url)
+    return KeystonePipeline(config=cfg, berth=berth, llm=llm, comfy=comfy)

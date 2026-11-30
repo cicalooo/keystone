@@ -1,0 +1,373 @@
+"""Validate generated MiniMax H3 graphs against real ComfyUI / CuteAndFunnyNodes / CurveAttn V3 schemas."""
+from __future__ import annotations
+
+import importlib
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+STUDIO_ROOT = Path(__file__).resolve().parent.parent
+COMFY_ROOT = STUDIO_ROOT / "engine" / "comfyui"
+for p in (STUDIO_ROOT, COMFY_ROOT):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from pipeline.config import ATTENTION_PRESETS, H3GenerationRequest, load_pipeline_config
+from pipeline.h3_workflow import build_h3_workflow, validate_workflow_against_object_info
+
+
+def _schema_to_object_info_entry(node_cls: Any) -> tuple[str, dict[str, Any]]:
+    from comfy_api.latest import _io
+
+    schema = node_cls.define_schema()
+    v1_inputs = _io.create_input_dict_v1(schema.inputs)
+    return schema.node_id, {"input": v1_inputs}
+
+
+def _collect_real_v3_schemas() -> dict[str, dict[str, Any]]:
+    """Import real Keystone V3 nodes + bundled ComfyUI core MiniMax H3 nodes."""
+    info: dict[str, dict[str, Any]] = {}
+
+    # 1. All 13 unified Keystone V3 nodes from bundled engine/comfyui/custom_nodes/keystone_nodes
+    kn_mod = importlib.import_module("custom_nodes.keystone_nodes")
+    for cls in kn_mod.KEYSTONE_NODES:
+        nid, entry = _schema_to_object_info_entry(cls)
+        info[nid] = entry
+
+    # 2. Core MiniMax H3 Sigma Shift & ImageToVideo from bundled engine/comfyui/comfy_extras
+    mm_core = importlib.import_module("comfy_extras.nodes_minimax_h3")
+    for cls in (mm_core.MiniMaxH3SigmaShift, mm_core.MiniMaxH3ImageToVideo):
+        nid, entry = _schema_to_object_info_entry(cls)
+        info[nid] = entry
+
+    # Prevent ComfyUI's top-level server.py from shadowing keystone/server package
+    if "server" in sys.modules and not hasattr(sys.modules["server"], "__path__"):
+        del sys.modules["server"]
+    if str(STUDIO_ROOT) in sys.path:
+        sys.path.remove(str(STUDIO_ROOT))
+    sys.path.insert(0, str(STUDIO_ROOT))
+
+    return info
+
+
+REAL_V3_SCHEMAS = _collect_real_v3_schemas()
+
+
+def _validate_subset(graph: dict[str, dict[str, Any]]) -> list[str]:
+    subset = {nid: spec for nid, spec in graph.items() if spec["class_type"] in REAL_V3_SCHEMAS}
+    return validate_workflow_against_object_info(subset, REAL_V3_SCHEMAS)
+
+
+@pytest.mark.parametrize("attn_key", list(ATTENTION_PRESETS.keys()))
+def test_all_attention_presets_schema_valid(attn_key: str):
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    req = H3GenerationRequest(
+        prompt="A cinematic shot of <Picture 1> walking in neon rain.",
+        mode="REF2VA",
+        duration=8,
+        aspect_ratio="9:16",
+        attention_preset=attn_key,
+        cache_preset="turbo_safe",
+        ref_images=["glimmer_studio/ref1.png"],
+        ref_videos=["glimmer_studio/clip1.mp4"],
+    )
+    graph, meta = build_h3_workflow(req, cfg)
+    errors = _validate_subset(graph)
+    assert errors == [], f"Schema errors for {attn_key}: {errors}"
+
+    class_types = {n["class_type"] for n in graph.values()}
+    assert "KeystoneH3Frameset" in class_types
+    assert "KeystoneLoadVideo" in class_types
+    assert "KeystoneReferenceEncodes" in class_types
+    assert "KeystoneReferenceGeneration" in class_types
+    assert "KeystoneSaveVideo" in class_types
+    assert "KeystoneLivePreview" in class_types
+    assert "MiniMaxH3SigmaShift" in class_types
+
+    # Verify LivePreview strictly keeps vae_preview off on RTX 3090
+    lp_node = next(n for n in graph.values() if n["class_type"] == "KeystoneLivePreview")
+    assert lp_node["inputs"]["vae_preview"] == "off"
+
+    # Verify SmallBig Turbo skips KeystoneCurveAttnCache
+    if attn_key == "smallbig_turbo":
+        assert "KeystoneSmallBigAttention" in class_types
+        assert "KeystoneCurveAttnCache" not in class_types
+        assert meta["cache_preset"] == "off"
+    elif attn_key.startswith("curveattn_"):
+        assert "KeystoneCurveAttnSparse" in class_types
+        assert "KeystoneCurveAttnCache" in class_types
+        sparse = next(n for n in graph.values() if n["class_type"] == "KeystoneCurveAttnSparse")
+        # Reblock must ALWAYS use pooled on RTX 3090 (never reweighted)
+        if sparse["inputs"]["selection"] == "reblock":
+            assert sparse["inputs"]["selection.reblock_summary"] == "pooled"
+
+
+def test_auto_vram_guard_steps_reblock_down_to_vsa_chunked():
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    req = H3GenerationRequest(
+        prompt="Long 15 second multi-shot sequence.",
+        mode="REF2VA",
+        duration=15,
+        aspect_ratio="16:9",
+        attention_preset="curveattn_reblock_pooled",
+        auto_vram_guard=True,
+    )
+    graph, meta = build_h3_workflow(req, cfg)
+    assert meta["attention_preset"] == "curveattn_vsa_chunked"
+    sparse = next(n for n in graph.values() if n["class_type"] == "KeystoneCurveAttnSparse")
+    assert sparse["inputs"]["selection"] == "vsa"
+    assert sparse["inputs"]["qkv_mode"] == "chunked"
+    assert any("stepped down" in note for note in meta["notes"])
+    assert _validate_subset(graph) == []
+
+
+def test_v2v_guide_and_t2va_modes_schema_valid():
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    # V2V Guide
+    req_guide = H3GenerationRequest(
+        prompt="Replace subject in <Video 1> with <Picture 1>.",
+        mode="V2V_GUIDE",
+        duration=5,
+        aspect_ratio="9:16",
+        ref_images=["glimmer_studio/p1.png"],
+        ref_videos=["glimmer_studio/v1.mp4"],
+    )
+    g_guide, _ = build_h3_workflow(req_guide, cfg)
+    assert any(n["class_type"] == "KeystoneH3AddGuide" for n in g_guide.values())
+    assert _validate_subset(g_guide) == []
+
+    # T2VA (no refs)
+    req_t2v = H3GenerationRequest(prompt="Ocean waves at dusk.", mode="T2VA", duration=5, aspect_ratio="16:9")
+    g_t2v, _ = build_h3_workflow(req_t2v, cfg)
+    assert not any(n["class_type"] == "KeystoneReferenceEncodes" for n in g_t2v.values())
+    assert any(n["class_type"] == "KeystoneReferenceGeneration" for n in g_t2v.values())
+    assert _validate_subset(g_t2v) == []
+
+
+def test_cf_loras_i2va_explicit_models_and_manual_cache():
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    req = H3GenerationRequest(
+        prompt="Start smoothly from the first frame as she smiles.",
+        mode="I2VA",
+        duration=8,
+        aspect_ratio="9:16",
+        unet_name="minimax_h3_turbo.safetensors",
+        clip_name="qwen3vl_minimax_h3_nvfp4.safetensors",
+        video_vae_name="minimax_h3_sol_vae.safetensors",
+        audio_vae_name="minimax_h3_audio_vae.safetensors",
+        attention_preset="curveattn_vsa_chunked",
+        attention_overrides={"keep_percent": 15.0, "protect_audio": True, "qkv_mode": "chunked"},
+        cache_preset="manual",
+        cache_overrides={"cache_threshold": 0.04, "cache_span": "whole", "cache_max_mib": 1536},
+        ref_images=["sample_media/first.png", "sample_media/last.png"],
+        lora_quantized_layers="auto",
+        loras=[
+            {"on": True, "lora": "minimax_h3_dmd_8step.safetensors", "strength": 0.8},
+            {"on": False, "lora": "ignored_disabled.safetensors", "strength": 1.0},
+            {"enabled": True, "name": "minimax_h3_character_v1.safetensors", "strength": 0.65},
+            {"on": True, "lora": "zero_strength.safetensors", "strength": 0.0},
+        ],
+    )
+    graph, meta = build_h3_workflow(req, cfg)
+    assert _validate_subset(graph) == []
+
+    # CF Loras node used instead of LoraLoaderModelOnly
+    lora_nodes = [n for n in graph.values() if n["class_type"] == "KeystoneLoras"]
+    assert len(lora_nodes) == 1
+    linp = lora_nodes[0]["inputs"]
+    assert linp["quantized_layers"] == "auto"
+    assert linp["lora_1"] == {"on": True, "lora": "minimax_h3_dmd_8step.safetensors", "strength": 0.8}
+    assert linp["lora_2"] == {"on": True, "lora": "minimax_h3_character_v1.safetensors", "strength": 0.65}
+    assert "lora_3" not in linp
+
+    # True I2VA wires MiniMaxH3ImageToVideo with first_frame + last_frame
+    i2v_nodes = [n for n in graph.values() if n["class_type"] == "MiniMaxH3ImageToVideo"]
+    assert len(i2v_nodes) == 1
+    assert "first_frame" in i2v_nodes[0]["inputs"]
+    assert "last_frame" in i2v_nodes[0]["inputs"]
+
+    # KeystoneCurveAttnSparse received custom keep_percent & protect_audio
+    sparse = next(n for n in graph.values() if n["class_type"] == "KeystoneCurveAttnSparse")
+    assert sparse["inputs"]["selection.keep_percent"] == 15.0
+    assert sparse["inputs"]["protect_audio"] is True
+
+    # KeystoneCurveAttnCache manual clamped span='whole' -> 'middle' because qkv_mode='chunked'
+    cache = next(n for n in graph.values() if n["class_type"] == "KeystoneCurveAttnCache")
+    assert cache["inputs"]["preset"] == "manual"
+    assert cache["inputs"]["preset.threshold"] == 0.04
+    assert cache["inputs"]["preset.span"] == "middle"
+    assert cache["inputs"]["max_mib"] == 1536
+    assert any("clamped to 'middle'" in n for n in meta["notes"])
+
+    # Meta records explicit models & LoRAs
+    assert meta["clip"] == "qwen3vl_minimax_h3_nvfp4.safetensors"
+    assert meta["video_vae"] == "minimax_h3_sol_vae.safetensors"
+    assert meta["audio_vae"] == "minimax_h3_audio_vae.safetensors"
+    assert len(meta["loras"]) == 2
+
+
+def test_kj_loader_compute_dtype_fp16_accum_and_custom_duration():
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    # Default KJ loader: compute_dtype=bf16, enable_fp16_accumulation=True -> CurveAttn disable_fp16_accum=False
+    req_on = H3GenerationRequest(
+        prompt="Custom 6.5 second shot.",
+        mode="T2VA",
+        duration=6.5,
+        h3_snap_mode="nearest",
+        aspect_ratio="16:9",
+        compute_dtype="bf16",
+        enable_fp16_accumulation=True,
+        attention_preset="curveattn_vsa_chunked",
+    )
+    g_on, m_on = build_h3_workflow(req_on, cfg)
+    assert _validate_subset(g_on) == []
+    loader = next(n for n in g_on.values() if n["class_type"] == "KeystoneDiffusionModelLoader")
+    assert loader["inputs"]["compute_dtype"] == "bf16"
+    assert loader["inputs"]["enable_fp16_accumulation"] is True
+    assert loader["inputs"]["sage_attention"] == "disabled"
+    sparse = next(n for n in g_on.values() if n["class_type"] == "KeystoneCurveAttnSparse")
+    assert sparse["inputs"]["disable_fp16_accum"] is False
+    # 6.5s * 24 = 156f -> nearest 17k+5 is 158f (6.58s)
+    ref_gen = next(n for n in g_on.values() if n["class_type"] == "KeystoneReferenceGeneration")
+    assert ref_gen["inputs"]["length"] == 158
+    assert m_on["snapped_frames"] == 158
+    assert m_on["actual_duration_s"] == 6.58
+
+    # Turning fp16_accumulation OFF syncs SmallBig disable_fp16_accum=True and snap_mode='down'
+    req_off = H3GenerationRequest(
+        prompt="Custom 5.0 second down-snapped shot.",
+        mode="T2VA",
+        duration=5.0,
+        h3_snap_mode="down",
+        aspect_ratio="9:16",
+        compute_dtype="fp16",
+        enable_fp16_accumulation=False,
+        attention_preset="smallbig_turbo",
+    )
+    g_off, m_off = build_h3_workflow(req_off, cfg)
+    assert _validate_subset(g_off) == []
+    loader2 = next(n for n in g_off.values() if n["class_type"] == "KeystoneDiffusionModelLoader")
+    assert loader2["inputs"]["compute_dtype"] == "fp16"
+    assert loader2["inputs"]["enable_fp16_accumulation"] is False
+    sb = next(n for n in g_off.values() if n["class_type"] == "KeystoneSmallBigAttention")
+    assert sb["inputs"]["disable_fp16_accum"] is True
+    assert m_off["snapped_frames"] == 107
+    assert m_off["actual_duration_s"] == 4.46
+
+
+def test_defaults_steps_megapixels_and_all_19_aspect_ratios():
+    from pipeline.config import H3_ASPECT_RATIOS
+
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    assert cfg.generation.steps == 6
+    assert cfg.cf3090.megapixels == 0.4
+    assert len(H3_ASPECT_RATIOS) == 19
+
+    # Default steps=6 and megapixels=0.4
+    req_def = H3GenerationRequest(prompt="Default settings check.", mode="T2VA")
+    assert req_def.steps == 6
+    g_def, m_def = build_h3_workflow(req_def, cfg)
+    assert _validate_subset(g_def) == []
+    sched_def = next(n for n in g_def.values() if n["class_type"] == "BasicScheduler")
+    fs_def = next(n for n in g_def.values() if n["class_type"] == "KeystoneH3Frameset")
+    assert sched_def["inputs"]["steps"] == 6
+    assert fs_def["inputs"]["size_by.megapixels"] == 0.4
+    assert m_def["megapixels"] == 0.4
+
+    # Steps bounds 1..50 and megapixels bounds 0.1..2.0
+    for st_in, st_exp, mp_in, mp_exp in (
+        (1, 1, 0.1, 0.1),
+        (6, 6, 0.4, 0.4),
+        (50, 50, 2.0, 2.0),
+        (0, 1, 0.01, 0.1),
+        (99, 50, 5.0, 2.0),
+    ):
+        req = H3GenerationRequest(prompt="Bounds check.", mode="T2VA", steps=st_in, megapixels=mp_in)
+        g, m = build_h3_workflow(req, cfg)
+        assert _validate_subset(g) == []
+        sched = next(n for n in g.values() if n["class_type"] == "BasicScheduler")
+        fs = next(n for n in g.values() if n["class_type"] == "KeystoneH3Frameset")
+        assert sched["inputs"]["steps"] == st_exp
+        assert fs["inputs"]["size_by.megapixels"] == mp_exp
+        assert m["megapixels"] == mp_exp
+
+    # All 19 aspect ratios build schema-valid workflows
+    for ar in H3_ASPECT_RATIOS:
+        req = H3GenerationRequest(prompt=f"Aspect {ar}", mode="T2VA", aspect_ratio=ar, steps=6, megapixels=0.4)
+        g, _ = build_h3_workflow(req, cfg)
+        assert _validate_subset(g) == [], f"Schema validation failed for aspect ratio {ar}"
+        fs = next(n for n in g.values() if n["class_type"] == "KeystoneH3Frameset")
+        assert fs["inputs"]["aspect_ratio"] == ar
+
+
+def test_hardware_agnostic_vram_guard_and_seed_lock():
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    # Default profile is auto (hardware-agnostic 24 GiB baseline)
+    assert cfg.hardware.profile == "auto"
+    assert cfg.hardware.vram_gib == 24.0
+    assert cfg.hardware.vram_guard_max_mp == 0.5
+    assert cfg.hardware.allow_vae_preview is False
+    assert cfg.generation.seed == 0
+
+    # Fixed seed 0 produces noise_seed == 0; seed -1 produces non-negative random seed
+    g_zero, m_zero = build_h3_workflow(H3GenerationRequest(prompt="Fixed zero.", mode="T2VA", seed=0), cfg)
+    assert _validate_subset(g_zero) == []
+    noise_zero = next(n for n in g_zero.values() if n["class_type"] == "RandomNoise")
+    assert noise_zero["inputs"]["noise_seed"] == 0
+    assert m_zero["seed"] == 0
+
+    g_rand, m_rand = build_h3_workflow(H3GenerationRequest(prompt="Random seed.", mode="T2VA", seed=-1), cfg)
+    assert _validate_subset(g_rand) == []
+    noise_rand = next(n for n in g_rand.values() if n["class_type"] == "RandomNoise")
+    assert noise_rand["inputs"]["noise_seed"] >= 0
+    assert m_rand["seed"] >= 0
+
+    # On 48 GiB hardware profile, 1.0MP reblock stays reblock without stepping down
+    cfg.hardware.profile = "gpu_48gb"
+    cfg.hardware.gpu_name = "48 GiB GPU"
+    cfg.hardware.vram_gib = 48.0
+    cfg.hardware.vram_guard_max_mp = 1.5
+    cfg.hardware.vram_guard_max_duration = 20.0
+    cfg.hardware.allow_vae_preview = True
+
+    req = H3GenerationRequest(
+        prompt="High VRAM test.",
+        mode="T2VA",
+        duration=10.0,
+        megapixels=1.0,
+        attention_preset="curveattn_reblock_pooled",
+        seed=424242,
+    )
+    g, m = build_h3_workflow(req, cfg)
+    assert _validate_subset(g) == []
+    sparse = next(n for n in g.values() if n["class_type"] == "KeystoneCurveAttnSparse")
+    assert sparse["inputs"]["selection"] == "reblock"
+    assert not any("stepped down" in note for note in m["notes"])
+    noise = next(n for n in g.values() if n["class_type"] == "RandomNoise")
+    assert noise["inputs"]["noise_seed"] == 424242
+    assert m["seed"] == 424242
+
+
+def test_smallbig_ignores_curveattn_overrides_and_clamps_sparsity():
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    req = H3GenerationRequest(
+        prompt="SmallBig override isolation test.",
+        mode="T2VA",
+        attention_preset="smallbig_turbo",
+        attention_overrides={
+            "dense_backend": "comfy_kitchen_int8",
+            "keep_percent": 10.0,
+            "qkv_mode": "chunked",
+            "smallbig_sparsity_ratio": 0.98,
+            "smallbig_profile": "Turbo",
+            "smallbig_protect": "Off",
+            "smallbig_stream_qkv": True,
+        },
+    )
+    g, _ = build_h3_workflow(req, cfg)
+    assert _validate_subset(g) == []
+    sb = next(n for n in g.values() if n["class_type"] == "KeystoneSmallBigAttention")
+    assert sb["inputs"]["dense_backend"] == "comfy_kitchen"
+    assert sb["inputs"]["sparsity_ratio"] <= 0.95

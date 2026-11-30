@@ -1,0 +1,17 @@
+# Reference Berth template for keystone.
+# The active runtime file is generated dynamically at ~/.local/share/keystone/berth.toml
+# via `python -m pipeline.berth --write-config` or whenever you switch LLM backend/models in the UI.
+
+[update]
+check = false
+
+[gateway]
+listen = "127.0.0.1:9799"
+
+[engines]
+discover = false
+
+[park]
+floor_gib = 8.0
+residual_max_gib = 2.0
+ttl = "12h"
