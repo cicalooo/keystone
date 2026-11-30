@@ -365,3 +365,59 @@ def test_comfy_event_terminal_progress_logging(tmp_path):
         pipe.comfy.delete_history.assert_awaited_once_with("pid_log_test_01")
 
     asyncio.run(_run())
+
+
+def test_llm_switch_restarts_daemon_not_just_gateway(tmp_path):
+    """Apply-and-switch must recycle the berth daemon: it caches engine definitions at
+    boot, so a gateway-only restart leaves the old model wired up and the new one can
+    never serve (chat spins until the engine timeout)."""
+    import os
+    import shutil
+    import subprocess
+
+    from pipeline.berth import BerthClient
+
+    state = tmp_path / "state"
+    (state / "pids").mkdir(parents=True)
+    (state / "logs").mkdir(parents=True)
+
+    fake = tmp_path / "fake-berth"
+    fake.write_text('#!/bin/sh\nif [ "$1" = "status" ]; then echo "{}"; fi\nexit 0\n')
+    fake.chmod(0o755)
+
+    sleep_bin = shutil.which("sleep") or "/bin/sleep"
+    sleeper_link = tmp_path / "berth-daemon-sleeper"
+    os.symlink(sleep_bin, sleeper_link)
+    old = subprocess.Popen([str(sleeper_link), "60"])
+    try:
+        (state / "pids" / "berth-daemon.pid").write_text(f"{old.pid}\n")
+
+        cfg = load_pipeline_config(tmp_path / "nonexistent.json")
+        cfg.state_dir = str(state)
+        cfg.berth.berth_bin = str(fake)
+        cfg.berth.config_file = str(tmp_path / "berth.toml")
+        cfg.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        client = BerthClient(cfg)
+
+        assert client._berth_proc_pid("berth-daemon") == old.pid
+        assert client._berth_proc_pid("berth-gateway") is None
+
+        async def _run():
+            try:
+                return await client.reload_llm_engine()
+            finally:
+                await client.close()
+
+        res = asyncio.run(_run())
+        assert res["ok"] is True
+        assert res["daemon_reloaded"] is True
+        assert res["gateway_reloaded"] is False  # no gateway pidfile in this fixture
+        assert old.poll() is not None, "stale daemon must be asked to exit"
+        new_pid = int((state / "pids" / "berth-daemon.pid").read_text().strip())
+        assert new_pid != old.pid
+        assert (tmp_path / "berth.toml").is_file()
+    finally:
+        try:
+            old.kill()
+        except Exception:
+            pass

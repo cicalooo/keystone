@@ -1560,16 +1560,22 @@ class StudioServer:
         reload_res = await self.pipeline.berth.reload_llm_engine()
         model_id = self.pipeline.config.llm.active_model_id()
         model_ready = model_id in await self.pipeline.berth.served_model_ids()
+        reloaded = bool(reload_res.get("daemon_reloaded") or reload_res.get("gateway_reloaded"))
+        if model_ready:
+            note = None
+        elif reloaded:
+            note = "Engine is (re)loading the model in the background; chat waits for it automatically."
+        else:
+            note = (
+                "Berth did not pick up the new model config — run stop_stack.sh --all && "
+                "start_stack.sh, then chat. No background load was started."
+            )
         return web.json_response(
             {
-                "ok": bool(reload_res.get("ok", True)),
+                "ok": bool(reload_res.get("ok", True)) and reloaded,
                 "reload": reload_res,
                 "model_ready": model_ready,
-                "note": (
-                    None
-                    if model_ready
-                    else "Engine is (re)loading the model in the background; chat waits for it automatically."
-                ),
+                "note": note,
                 "config": self.pipeline.config.to_dict(),
                 "discovered_models": self.pipeline.config.discovered_models,
             }

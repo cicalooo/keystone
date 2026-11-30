@@ -635,57 +635,104 @@ class BerthClient:
         min_free = min(18.0, float(self.pipeline_config.hardware.vram_gib) * 0.72)
         return await self.wait_vram_free(min_free_gib=min_free, timeout_s=10.0)
 
-    async def reload_llm_engine(self) -> dict[str, Any]:
-        """Stop existing LLM engines, write updated berth.toml, validate, and recycle keystone's berth-gateway if active."""
-        await self.stop_llm()
-        toml_path = write_berth_toml(self.pipeline_config)
-        ok, msg = validate_berth_toml(self.config.berth_bin, toml_path)
+    def _berth_proc_pid(self, name: str) -> int | None:
+        """pidfile pid, validated to still be our berth proc (guards against pid reuse)."""
+        pid_file = Path(self.pipeline_config.state_dir) / "pids" / f"{name}.pid"
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (ValueError, OSError):
+            return None
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cmdline = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            return None
+        if "berth" not in cmdline or name.split("-", 1)[-1] not in cmdline:
+            return None
+        return pid
 
-        # If keystone's start_stack.sh owns a berth-gateway pidfile, restart it so new berth.toml engines load live
-        gw_reloaded = False
-        pid_file = Path(self.pipeline_config.state_dir) / "pids" / "berth-gateway.pid"
-        log_file = Path(self.pipeline_config.state_dir) / "logs" / "berth-gateway.log"
-        if ok and pid_file.is_file() and Path(self.config.berth_bin).is_file():
+    async def _restart_berth_proc(self, name: str, args: list[str]) -> int | None:
+        """SIGTERM the pidfile-owned berth proc, then spawn a fresh one on the current toml.
+
+        Returns the new pid, or None when there is nothing safe to restart. Never kills
+        by pattern, so another checkout's daemon/gateway is left alone.
+        """
+        berth_bin = resolve_binary(self.config.berth_bin, (str(Path.home() / ".local" / "bin" / "berth"), "berth"))
+        if not berth_bin:
+            return None
+        pid_file = Path(self.pipeline_config.state_dir) / "pids" / f"{name}.pid"
+        log_file = Path(self.pipeline_config.state_dir) / "logs" / f"{name}.log"
+        old_pid = self._berth_proc_pid(name)
+        if old_pid is not None:
             try:
-                old_pid = int(pid_file.read_text(encoding="utf-8").strip())
                 os.kill(old_pid, signal.SIGTERM)
-                for _ in range(15):
-                    await asyncio.sleep(0.15)
+                for _ in range(25):
+                    await asyncio.sleep(0.2)
                     try:
                         os.kill(old_pid, 0)
                     except OSError:
                         break
-            except Exception:
+                else:
+                    try:
+                        os.kill(old_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            except OSError:
                 pass
-            try:
-                gw_listen = self.config.gateway_url.replace("http://", "").replace("https://", "").rstrip("/")
-                comfy_listen = self.config.comfyui_proxy_url.replace("http://", "").replace("https://", "").rstrip("/")
-                log_file.parent.mkdir(parents=True, exist_ok=True)
-                lf = open(log_file, "ab")
-                proc = await asyncio.create_subprocess_exec(
-                    self.config.berth_bin,
-                    "gateway",
-                    "-config",
-                    str(toml_path),
-                    "--listen",
-                    gw_listen,
-                    "--comfyui-listen",
-                    comfy_listen,
-                    stdout=lf,
-                    stderr=lf,
-                    start_new_session=True,
-                )
-                lf.close()
-                pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+        elif not pid_file.is_file():
+            return None
+        try:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            lf = open(log_file, "ab")
+            proc = await asyncio.create_subprocess_exec(
+                berth_bin,
+                *args,
+                stdout=lf,
+                stderr=lf,
+                start_new_session=True,
+            )
+            lf.close()
+            pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+            return proc.pid
+        except Exception as exc:
+            LOGGER.warning("berth %s restart failed: %s", name, exc)
+            return None
+
+    async def reload_llm_engine(self) -> dict[str, Any]:
+        """Stop existing LLM engines, write updated berth.toml, and recycle daemon + gateway.
+
+        The daemon caches engine definitions at boot, so a gateway-only restart leaves the
+        old model wired up and the new one can never serve (chat spins forever). Restarting
+        the daemon too makes the switch take effect live; `berth run` engines re-attach.
+        """
+        await self.stop_llm()
+        toml_path = write_berth_toml(self.pipeline_config)
+        ok, msg = validate_berth_toml(self.config.berth_bin, toml_path)
+
+        daemon_reloaded = False
+        gw_reloaded = False
+        if ok:
+            if await self._restart_berth_proc("berth-daemon", ["daemon", "-config", str(toml_path)]) is not None:
+                for _ in range(10):
+                    if await self.query_berth_cli_status() is not None:
+                        daemon_reloaded = True
+                        break
+                    await asyncio.sleep(0.5)
+            gw_listen = self.config.gateway_url.replace("http://", "").replace("https://", "").rstrip("/")
+            comfy_listen = self.config.comfyui_proxy_url.replace("http://", "").replace("https://", "").rstrip("/")
+            if await self._restart_berth_proc(
+                "berth-gateway",
+                ["gateway", "-config", str(toml_path), "--listen", gw_listen,
+                 "--comfyui-listen", comfy_listen],
+            ) is not None:
                 await asyncio.sleep(0.6)
                 gw_reloaded = await self.is_gateway_reachable()
-            except Exception as exc:
-                LOGGER.warning("berth-gateway reload failed: %s", exc)
 
         return {
             "ok": ok,
             "berth_toml": str(toml_path),
             "validation": msg,
+            "daemon_reloaded": daemon_reloaded,
             "gateway_reloaded": gw_reloaded,
             "backend": self.llm_config.backend,
             "model": self.llm_config.active_model_id(),

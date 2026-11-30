@@ -483,7 +483,7 @@ def test_apply_llm_reports_model_loading_state(tmp_path):
         pipe.comfy.start_ws_listener = AsyncMock()
         pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
         pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
-        pipe.berth.reload_llm_engine = AsyncMock(return_value={"ok": True})
+        pipe.berth.reload_llm_engine = AsyncMock(return_value={"ok": True, "daemon_reloaded": True, "gateway_reloaded": True})
         pipe.berth.served_model_ids = AsyncMock(return_value=set())
         st = _make_store(tmp_path)
         app = create_app(pipeline=pipe, store=st)
