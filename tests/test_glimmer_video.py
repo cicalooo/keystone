@@ -154,3 +154,48 @@ def test_improved_contracts_all_aspect_ratios_and_presets():
         default_aspect_ratio="2:3",
     )
     assert p_bad.aspect_ratio == "2:3"
+
+
+def _write_test_clip(path: Path, *, seconds: float, rate: int = 10) -> None:
+    import av
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = max(1, int(seconds * rate))
+    with av.open(str(path), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=rate)
+        stream.width = 64
+        stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        for i in range(n):
+            arr = np.zeros((64, 64, 3), dtype=np.uint8)
+            arr[:, :] = ((i * 37) % 256, (i * 91) % 256, (i * 53) % 256)
+            for pkt in stream.encode(av.VideoFrame.from_ndarray(arr, format="rgb24")):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+
+def test_long_reference_video_resampled_to_frame_cap(tmp_path):
+    from pipeline.vision_llm import GLIMMER_MAX_REF_FRAMES, extract_glimmer_video_parts
+
+    long_clip = tmp_path / "long_ref.mp4"
+    _write_test_clip(long_clip, seconds=20.0)
+    parts, meta = extract_glimmer_video_parts(long_clip)
+    assert meta["frames"] <= GLIMMER_MAX_REF_FRAMES
+    assert meta["frames"] > 1
+    # Resampled sparsely across the full 20s instead of truncated at full rate
+    assert meta["fps"] < 2.0
+    assert meta["est_vision_tokens"] <= GLIMMER_MAX_REF_FRAMES * 144
+    assert any(p["type"] == "image_url" for p in parts)
+
+
+def test_short_reference_clip_keeps_full_rate(tmp_path):
+    from pipeline.vision_llm import extract_glimmer_video_parts
+
+    short_clip = tmp_path / "short_ref.mp4"
+    _write_test_clip(short_clip, seconds=3.0)
+    parts, meta = extract_glimmer_video_parts(short_clip)
+    assert meta["frames"] == 7  # floor(3*2)+1 at the default 2fps
+    assert meta["fps"] == 2.0
+    assert any(p["type"] == "image_url" for p in parts)

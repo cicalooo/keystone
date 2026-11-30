@@ -31,6 +31,12 @@ GLIMMER_GRID = 28
 GLIMMER_MAX_FRAME_TOKENS = 144
 GLIMMER_DEFAULT_FPS = 2.0
 GLIMMER_MAX_FRAMES = 96
+# Upper bound on frames extracted per reference video. A 46s clip at 2fps is
+# 93 frames (~13k vision tokens) and, stacked on re-injected history media,
+# overflows the LLM context — the engine then answers with an empty
+# completion. Longer clips are resampled sparsely across their full duration
+# instead of truncated; short clips are untouched.
+GLIMMER_MAX_REF_FRAMES = 32
 GLIMMER_SCALE_FLAGS = "lanczos+accurate_rnd+full_chroma_int"
 VID_START = "<|vid_start|>"
 VID_END = "<|vid_end|>"
@@ -337,6 +343,9 @@ def extract_glimmer_video_parts(
     effective_fps = max(0.5, min(4.0, float(fps)))
     cap = max(1, min(int(max_frames), int(round(GLIMMER_MAX_FRAMES * effective_fps / 2.0))))
     est_frames = max(1, min(cap, int(math.floor(duration * effective_fps)) + 1))
+    if est_frames > GLIMMER_MAX_REF_FRAMES:
+        effective_fps = max(0.25, (GLIMMER_MAX_REF_FRAMES - 1) / max(duration, 0.5))
+        est_frames = max(2, min(cap, int(math.floor(duration * effective_fps)) + 1))
 
     with tempfile.TemporaryDirectory(prefix="keystone_vid_") as tmp:
         out_pat = str(Path(tmp) / "f_%03d.png")
@@ -773,6 +782,13 @@ class VisionLLMClient:
         full_reasoning = "".join(reasoning_buf)
         if completion_tokens == 0:
             completion_tokens = max(1, (len(full_content) + len(full_reasoning)) // 4)
+        if not full_content.strip() and not full_reasoning.strip():
+            raise RuntimeError(
+                "LLM returned an empty completion (no content choices). The prompt likely exceeded "
+                "the engine context — e.g. a long reference video expanded to too many vision tokens — "
+                "or the slot was evicted mid-stream. Retry with shorter references or a larger context window."
+            )
+
         parsed = parse_h3_response(
             full_content,
             default_mode=default_mode,

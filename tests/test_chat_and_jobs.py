@@ -404,7 +404,9 @@ def test_stream_chat_waits_for_model_served_then_streams():
             pass
 
         def post(self, *args, **kwargs):
-            return _FakeChatResp([b"data: [DONE]\n"])
+            return _FakeChatResp(
+                [b'data: {"choices": [{"delta": {"content": "Mode: T2VA"}}]}\n', b"data: [DONE]\n"]
+            )
 
         async def __aenter__(self):
             return self
@@ -506,5 +508,61 @@ def test_apply_llm_reports_model_loading_state(tmp_path):
             body2 = await r2.json()
             assert body2["model_ready"] is True
             assert body2["note"] is None
+
+    asyncio.run(_run())
+
+
+def test_stream_chat_empty_completion_raises_instead_of_fake_done():
+    import pipeline.vision_llm as vllm_mod
+
+    class _FakeEmptyContent:
+        async def readline(self):
+            return b""
+
+    class _FakeEmptyResp:
+        status = 200
+        content = _FakeEmptyContent()
+
+        async def text(self):
+            return ""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeEmptySession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def post(self, *args, **kwargs):
+            return _FakeEmptyResp()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def _run():
+        cfg = PipelineConfig()
+        berth = BerthClient(cfg)
+        berth.acquire_llm_turn = AsyncMock(
+            return_value={"mode": "berth_gateway", "base_url": "http://127.0.0.1:9799/v1", "headers": {}}
+        )
+        berth.served_model_ids = AsyncMock(return_value={cfg.llm.active_model_id()})
+        client = VisionLLMClient(cfg.llm, berth)
+        real_session = vllm_mod.aiohttp.ClientSession
+        vllm_mod.aiohttp.ClientSession = _FakeEmptySession
+        try:
+            try:
+                async for _ in client.stream_chat(history=[], user_text="hi"):
+                    pass
+                raise AssertionError("expected RuntimeError for empty completion")
+            except RuntimeError as exc:
+                assert "empty completion" in str(exc)
+        finally:
+            vllm_mod.aiohttp.ClientSession = real_session
 
     asyncio.run(_run())

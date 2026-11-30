@@ -205,7 +205,7 @@ Run the portable unit & integration test suite (no external GPU weights required
 - **No models showing in dropdowns**: Verify filenames use `.safetensors` (ComfyUI) or `.gguf` (LLM), click **Models → Folders** in the Web UI to add external paths, and check the skipped-corrupted notice if a partial download is present.
 - **`sol_attn is not available on this GPU` / renders fall back to dense**: sparse CurveAttn presets need the compiled Comfy Kitchen `sol_attn` kernels — NVIDIA `sm_80+` (Ampere / RTX 30xx or newer) or WMMA HIP, a CUDA PyTorch build, and a visible GPU. When the probe fails, `KeystoneCurveAttnSparse` logs a warning and renders with dense attention instead of erroring, and the pipeline steps `curveattn_*` presets down to `dense_kitchen` (check workflow `notes`). On a supported GPU keep **Attention → Keystone VSA**; on older/iGPU/CPU-only hosts use **Attention → Dense Kitchen**.
 - **Check your backend**: `.venv/bin/python -c "import torch,comfy_kitchen as ck; print(torch.__version__, torch.cuda.is_available(), ck.sol_attn_is_available())"` and `nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv` (needs `8.0+`). Fresh installs must install the CUDA torch first: `TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128 ./scripts/setup_venv.sh` (or `cu130` / `rocm6.3`).
-
+- **Chat answers empty right after swapping in a long video**: reference clips are resampled to at most 32 frames; a 46s+ clip at full rate would overflow the LLM context and the engine replies with an empty completion (now surfaced as an error, not a silent empty turn). Prefer short reference clips and, if the error names context size, raise the LLM context window or drop superseded attachments.
 
 ---
 
