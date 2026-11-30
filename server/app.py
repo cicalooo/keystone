@@ -29,6 +29,7 @@ from pipeline.config import (
     save_pipeline_config,
 )
 from pipeline.berth import write_berth_toml
+from pipeline.vision_llm import apply_attachment_trims
 from pipeline.loader import KeystonePipeline
 from server.store import StudioStore
 from server.vault import VaultError, VaultLockedError
@@ -913,6 +914,9 @@ class StudioServer:
             for a in attachments:
                 a.setdefault("url", f"/api/media/{a['id']}")
                 a.setdefault("thumb_url", f"/api/media/{a['id']}/thumb")
+        trims = body.get("attachment_trims") or {}
+        if trims:
+            attachments = apply_attachment_trims(attachments, trims)
 
         if attachments and mode == "T2VA":
             mode = "REF2VA"

@@ -1258,13 +1258,20 @@ function renderAttachments() {
     const dim = att.width && att.height ? `${att.width}×${att.height}` : "";
     const chip = document.createElement("div");
     chip.className = "att-chip";
+    const trimLabel = att.kind === "video" && att.trim_end != null
+      ? `${fmtTrimSec(att.trim_start || 0)}–${fmtTrimSec(att.trim_end)}s`
+      : "";
     chip.innerHTML = `
       ${att.kind !== "audio" ? `<img src="${escapeHtml(att.thumb_url || att.url)}" alt="" />` : `<span>♪</span>`}
       <span class="att-tag">${escapeHtml(tag)}</span>
       <span>${escapeHtml(att.filename)}</span>
       ${dim ? `<span class="att-dim">${escapeHtml(dim)}</span>` : ""}
+      ${trimLabel ? `<span class="att-trim-badge" title="Trimmed reference range">${escapeHtml(trimLabel)}</span>` : ""}
+      ${att.kind === "video" && Number(att.duration_s) > 0 ? `<button class="composer-att-trim" title="Trim video reference">✂</button>` : ""}
       <button class="composer-att-rm" title="Remove reference">✕</button>
     `;
+    const trimBtn = chip.querySelector(".composer-att-trim");
+    if (trimBtn) trimBtn.addEventListener("click", () => openTrimModal(att.id));
     chip.querySelector(".composer-att-rm").addEventListener("click", () => {
       state.attachments.splice(idx, 1);
       renderAttachments();
@@ -1290,6 +1297,96 @@ function pinAttachmentToTray(att) {
     renderAttachments();
     syncConversationMeta({ ref_attachments: state.attachments, h3_mode: state.mode });
   }
+}
+
+let _trimAttId = null;
+let _trimBound = false;
+function fmtTrimSec(s) { return `${Number(s).toFixed(1)}`; }
+function trimModalEls() {
+  return {
+    modal: $("trim-modal"), vid: $("trim-preview"),
+    sNum: $("trim-start"), eNum: $("trim-end"),
+    sR: $("trim-start-r"), eR: $("trim-end-r"),
+    hint: $("trim-hint"), range: $("trim-range-label"),
+  };
+}
+function updateTrimLabels() {
+  const { sNum, eNum, sR, eR, hint, range } = trimModalEls();
+  const s = Math.max(0, parseFloat(sNum.value) || 0);
+  const e = Math.max(0, parseFloat(eNum.value) || 0);
+  sR.value = s;
+  eR.value = e;
+  const win = Math.max(0, e - s);
+  range.textContent = `${fmtTrimSec(s)}s – ${fmtTrimSec(e)}s (${fmtTrimSec(win)}s selected)`;
+  hint.textContent = `≈${Math.max(0, Math.round(win * 2))} frames at 2fps · capped at 32 frames per reference`;
+}
+function openTrimModal(attId) {
+  const att = state.attachments.find((a) => a.id === attId);
+  if (!att || att.kind !== "video") return;
+  _trimAttId = attId;
+  if (!_trimBound) {
+    _trimBound = true;
+    const close = () => closeTrimModal();
+    $("btn-close-trim").addEventListener("click", close);
+    $("btn-cancel-trim").addEventListener("click", close);
+    $("trim-modal").addEventListener("click", (e) => { if (e.target.id === "trim-modal") close(); });
+    for (const id of ["trim-start", "trim-end"]) {
+      $(id).addEventListener("input", () => {
+        updateTrimLabels();
+        if (id === "trim-start") $("trim-preview").currentTime = parseFloat($("trim-start").value) || 0;
+      });
+    }
+    $("btn-trim-full").addEventListener("click", () => {
+      const att2 = state.attachments.find((a) => a.id === _trimAttId);
+      const dur = Number(att2?.duration_s) || 0;
+      $("trim-start").value = 0;
+      $("trim-end").value = dur.toFixed(1);
+      updateTrimLabels();
+    });
+    $("btn-trim-match-gen").addEventListener("click", () => {
+      const att2 = state.attachments.find((a) => a.id === _trimAttId);
+      const dur = Number(att2?.duration_s) || 0;
+      const s = Math.max(0, parseFloat($("trim-start").value) || 0);
+      $("trim-end").value = Math.min(dur, s + Number(state.duration || 7)).toFixed(1);
+      updateTrimLabels();
+    });
+    $("btn-apply-trim").addEventListener("click", () => {
+      const att2 = state.attachments.find((a) => a.id === _trimAttId);
+      if (!att2) { closeTrimModal(); return; }
+      const dur = Number(att2.duration_s) || 0;
+      const s = Math.max(0, parseFloat($("trim-start").value) || 0);
+      let e = parseFloat($("trim-end").value);
+      if (!isFinite(e)) e = dur;
+      e = Math.min(dur || e, Math.max(e, 0));
+      if (dur > 0 && e > s && (s > 0 || e < dur)) {
+        att2.trim_start = Math.round(s * 10) / 10;
+        att2.trim_end = Math.round(e * 10) / 10;
+      } else {
+        delete att2.trim_start;
+        delete att2.trim_end;
+      }
+      closeTrimModal();
+      renderAttachments();
+      syncConversationMeta({ ref_attachments: state.attachments });
+    });
+  }
+  const dur = Number(att.duration_s) || 0;
+  const { modal, vid, sNum, eNum, sR, eR } = trimModalEls();
+  $("trim-modal-title").textContent = `Trim video reference — ${att.filename}`;
+  vid.src = att.url || `/api/media/${att.id}`;
+  for (const [el, v] of [[sNum, Number(att.trim_start) || 0], [eNum, att.trim_end != null ? Number(att.trim_end) : dur], [sR, Number(att.trim_start) || 0], [eR, att.trim_end != null ? Number(att.trim_end) : dur]]) {
+    el.max = Math.max(dur, 0.1);
+    el.value = v;
+  }
+  vid.currentTime = Number(att.trim_start) || 0;
+  updateTrimLabels();
+  modal.classList.remove("hidden");
+}
+function closeTrimModal() {
+  $("trim-modal").classList.add("hidden");
+  const vid = $("trim-preview");
+  if (vid) vid.removeAttribute("src");
+  _trimAttId = null;
 }
 
 /* ------------------ Preview Cards & Chat Thread ------------------ */
@@ -1871,6 +1968,11 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
     conversation_id: state.activeConvId,
     message: text,
     attachment_ids: attIds,
+    attachment_trims: Object.fromEntries(
+      state.attachments
+        .filter((a) => a.kind === "video" && a.trim_end != null)
+        .map((a) => [a.id, [Number(a.trim_start) || 0, Number(a.trim_end)]])
+    ),
     preset: state.promptPreset || "auto_official",
     mode: effectiveMode,
     duration: state.duration,

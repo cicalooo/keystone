@@ -837,6 +837,35 @@
         </div>
       </div>
     </div>
+    <div class="modal-backdrop hidden" id="trim-modal">
+      <div class="modal">
+        <div class="modal-header">
+          <h3 id="trim-modal-title">Trim video reference</h3>
+          <button class="icon-btn" id="btn-close-trim">✕</button>
+        </div>
+        <div class="modal-body">
+          <video id="trim-preview" controls muted playsinline preload="metadata"></video>
+          <div class="trim-rows">
+            <label>Start (s)<input type="number" id="trim-start" min="0" step="0.1" /></label>
+            <label>End (s)<input type="number" id="trim-end" min="0" step="0.1" /></label>
+          </div>
+          <div class="trim-rows">
+            <label class="trim-slider">Start<input type="range" id="trim-start-r" min="0" step="0.1" /></label>
+          </div>
+          <div class="trim-rows">
+            <label class="trim-slider">End<input type="range" id="trim-end-r" min="0" step="0.1" /></label>
+          </div>
+          <div class="trim-hint muted" id="trim-hint"></div>
+        </div>
+        <div class="modal-footer">
+          <span class="muted" id="trim-range-label" style="margin-right:auto;font-size:11.5px;"></span>
+          <button class="mini-action" id="btn-trim-full">Full length</button>
+          <button class="mini-action" id="btn-trim-match-gen">Match generation</button>
+          <button class="mini-action" id="btn-cancel-trim">Cancel</button>
+          <button class="create-btn" id="btn-apply-trim">Apply Trim</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Vault Lock Overlay -->
     <div class="vault-overlay hidden" id="vault-lock-overlay">

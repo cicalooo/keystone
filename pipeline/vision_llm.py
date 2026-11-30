@@ -330,22 +330,50 @@ def _probe_video(path: Path) -> tuple[int, int, float, float]:
     return w, h, fps, max(dur, 0.5)
 
 
+def apply_attachment_trims(
+    attachments: list[dict[str, Any]] | None,
+    trims: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Overlay per-attachment trim ranges ({id: [start_s, end_s]}) onto attachment dicts."""
+    if not trims:
+        return list(attachments or [])
+    out: list[dict[str, Any]] = []
+    for att in attachments or []:
+        att = dict(att)
+        spec = trims.get(str(att.get("id"))) if isinstance(trims, dict) else None
+        if isinstance(spec, (list, tuple)) and len(spec) == 2:
+            try:
+                start, end = float(spec[0]), float(spec[1])
+            except (TypeError, ValueError):
+                start, end = -1.0, -1.0
+            if end > start >= 0.0:
+                att["trim_start"], att["trim_end"] = start, end
+        out.append(att)
+    return out
+
 def extract_glimmer_video_parts(
     path: Path,
     fps: float = GLIMMER_DEFAULT_FPS,
     max_frames: int = GLIMMER_MAX_FRAMES,
     stamp_every: int = 1,
+    start_s: float = 0.0,
+    end_s: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Extract 28-px grid <=144-tok/frame PNGs via ffmpeg into Layout v1 parts."""
+    """Extract 28-px grid <=144-tok/frame PNGs via ffmpeg into Layout v1 parts, optionally trimmed to [start_s, end_s)."""
     ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
     src_w, src_h, src_fps, duration = _probe_video(path)
+    trim_start = max(0.0, float(start_s or 0.0))
+    trim_end = min(float(end_s), duration) if end_s else duration
+    if not trim_end > trim_start:
+        trim_start, trim_end = 0.0, duration
+    window = max(0.5, trim_end - trim_start)
     out_h, out_w = glimmer_frame_size(src_h, src_w)
     effective_fps = max(0.5, min(4.0, float(fps)))
     cap = max(1, min(int(max_frames), int(round(GLIMMER_MAX_FRAMES * effective_fps / 2.0))))
-    est_frames = max(1, min(cap, int(math.floor(duration * effective_fps)) + 1))
+    est_frames = max(1, min(cap, int(math.floor(window * effective_fps)) + 1))
     if est_frames > GLIMMER_MAX_REF_FRAMES:
-        effective_fps = max(0.25, (GLIMMER_MAX_REF_FRAMES - 1) / max(duration, 0.5))
-        est_frames = max(2, min(cap, int(math.floor(duration * effective_fps)) + 1))
+        effective_fps = max(0.25, (GLIMMER_MAX_REF_FRAMES - 1) / window)
+        est_frames = max(2, min(cap, int(math.floor(window * effective_fps)) + 1))
 
     with tempfile.TemporaryDirectory(prefix="keystone_vid_") as tmp:
         out_pat = str(Path(tmp) / "f_%03d.png")
@@ -357,6 +385,10 @@ def extract_glimmer_video_parts(
             "-loglevel",
             "error",
             "-y",
+            "-ss",
+            f"{trim_start:.3f}",
+            "-t",
+            f"{window:.3f}",
             "-i",
             str(path),
             "-an",
@@ -368,11 +400,16 @@ def extract_glimmer_video_parts(
         ]
         subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True)
         frame_files = sorted(Path(tmp).glob("f_*.png"))
+        if not frame_files:
+            raise RuntimeError(
+                f"No frames extracted from {path.name} [{trim_start:.1f}-{trim_end:.1f}s]; "
+                "the trim range may lie past the end of the video."
+            )
         uris = [
             "data:image/png;base64," + base64.b64encode(fp.read_bytes()).decode("ascii")
             for fp in frame_files
         ]
-        times = [i / effective_fps for i in range(len(uris))]
+        times = [trim_start + i / effective_fps for i in range(len(uris))]
 
     parts = build_glimmer_layout_parts(uris, times, stamp_every=stamp_every)
     tok_per_frame = (out_h // GLIMMER_GRID) * (out_w // GLIMMER_GRID)
@@ -383,6 +420,10 @@ def extract_glimmer_video_parts(
         "fps": effective_fps,
         "tokens_per_frame": tok_per_frame,
         "est_vision_tokens": len(uris) * tok_per_frame,
+        "src_duration": duration,
+        "trim_start": trim_start,
+        "trim_end": trim_start + len(uris) / effective_fps,
+        "trimmed": bool(trim_start > 0.0 or trim_end < duration),
     }
     return parts, meta
 
@@ -495,7 +536,12 @@ class VisionLLMClient:
             elif kind == "video":
                 vid_idx += 1
                 label = f"<Video {vid_idx}>"
-                parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}):"})
+                trim_start, trim_end = self._attachment_trim(att)
+                native_inline = use_ninfer and path.stat().st_size <= _NINFER_INLINE_VIDEO_MAX_BYTES
+                range_note = ""
+                if trim_end is not None and not native_inline:
+                    range_note = f" [reference trimmed to {trim_start or 0.0:.1f}-{trim_end:.1f}s]"
+                parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}):{range_note}"})
                 if use_ninfer and path.stat().st_size <= _NINFER_INLINE_VIDEO_MAX_BYTES:
                     v_uri = _encode_video_data_uri(path)
                     parts.append({"type": "video_url", "video_url": {"url": v_uri}})
@@ -513,6 +559,8 @@ class VisionLLMClient:
                         fps=self.config.video_fps,
                         max_frames=self.config.video_max_frames,
                         stamp_every=self.config.glimmer_stamp_every,
+                        start_s=trim_start or 0.0,
+                        end_s=trim_end,
                     )
                     parts.extend(v_parts)
                     media_notes.append({"label": label, "kind": "video", "filename": path.name, **v_meta})
@@ -522,12 +570,33 @@ class VisionLLMClient:
         return parts, media_notes
 
     @staticmethod
+    def _attachment_trim(att: dict[str, Any]) -> tuple[float | None, float | None]:
+        """Validated (start_s, end_s) trim from an attachment dict, else (None, None)."""
+        try:
+            start = float(att.get("trim_start", 0.0) or 0.0)
+            end = att.get("trim_end")
+            end = float(end) if end is not None else None
+        except (TypeError, ValueError):
+            return None, None
+        if end is not None and end > max(0.0, start):
+            return max(0.0, start), end
+        return None, None
+
+    @staticmethod
     def _attachment_sig(attachments: list[dict[str, Any]] | None) -> tuple[str, ...]:
         sig: list[str] = []
         for a in attachments or []:
             p = a.get("path")
             if p and Path(p).is_file():
-                sig.append(str(a.get("id") or p))
+                key = str(a.get("id") or p)
+                try:
+                    ts = float(a.get("trim_start", 0.0) or 0.0)
+                    te = a.get("trim_end")
+                    if te is not None and float(te) > max(0.0, ts):
+                        key += f"@{max(0.0, ts):.3f}-{float(te):.3f}"
+                except (TypeError, ValueError):
+                    pass
+                sig.append(key)
         return tuple(sig)
 
     def build_messages_with_history(

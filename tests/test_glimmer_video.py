@@ -199,3 +199,60 @@ def test_short_reference_clip_keeps_full_rate(tmp_path):
     assert 1 < meta["frames"] <= 7  # ~3s at the default 2fps, no resampling
     assert meta["fps"] == 2.0
     assert any(p["type"] == "image_url" for p in parts)
+
+
+def test_extract_honors_trim_window(tmp_path):
+    from pipeline.vision_llm import GLIMMER_MAX_REF_FRAMES, extract_glimmer_video_parts
+
+    clip = tmp_path / "trim_ref.mp4"
+    _write_test_clip(clip, seconds=20.0)
+    parts, meta = extract_glimmer_video_parts(clip, start_s=5.0, end_s=12.0)
+    assert meta["trimmed"] is True
+    assert meta["trim_start"] == 5.0
+    assert meta["frames"] <= 17  # 7s at full 2fps, no resampling needed
+    assert meta["fps"] == 2.0
+    assert meta["est_vision_tokens"] <= GLIMMER_MAX_REF_FRAMES * 144
+    assert parts[0] == {"type": "text", "text": f"{VID_START}Time: 5.0s"}
+    assert any(p["type"] == "image_url" for p in parts)
+
+
+def test_extract_trim_past_end_falls_back_to_full_range(tmp_path):
+    from pipeline.vision_llm import extract_glimmer_video_parts
+
+    clip = tmp_path / "trim_oob.mp4"
+    _write_test_clip(clip, seconds=20.0)
+    _, meta = extract_glimmer_video_parts(clip, start_s=100.0, end_s=200.0)
+    assert meta["trimmed"] is False
+    assert meta["trim_start"] == 0.0
+    assert meta["frames"] <= 32
+
+
+def test_attachment_trim_validation_and_overlay():
+    from pipeline.vision_llm import VisionLLMClient, apply_attachment_trims
+
+    assert VisionLLMClient._attachment_trim({"trim_start": 1.5, "trim_end": 7.0}) == (1.5, 7.0)
+    assert VisionLLMClient._attachment_trim({}) == (None, None)
+    assert VisionLLMClient._attachment_trim({"trim_start": 9.0, "trim_end": 7.0}) == (None, None)
+    assert VisionLLMClient._attachment_trim({"trim_start": "x", "trim_end": 7.0}) == (None, None)
+
+    atts = [{"id": "a1", "kind": "video", "path": "v.mp4"}, {"id": "a2", "kind": "image", "path": "i.png"}]
+    out = apply_attachment_trims(atts, {"a1": [1.0, 7.5], "a2": [0.0, -1.0], "a9": [0.0, 5.0]})
+    assert out[0]["trim_start"] == 1.0 and out[0]["trim_end"] == 7.5
+    assert "trim_start" not in out[1]
+    assert atts[0].get("trim_start") is None  # input copies, never mutated
+
+
+def test_multimodal_labels_trimmed_range(tmp_path):
+    from pipeline.config import LLMConfig
+    from pipeline.vision_llm import VisionLLMClient
+
+    clip = tmp_path / "label_ref.mp4"
+    _write_test_clip(clip, seconds=6.0)
+    att = {"id": "v1", "kind": "video", "filename": "label_ref.mp4",
+           "path": str(clip), "trim_start": 0.5, "trim_end": 2.5}
+    client = VisionLLMClient(LLMConfig(), berth=None)  # type: ignore[arg-type]
+    parts, notes = client.build_multimodal_user_content("Describe this.", [att])
+    assert parts[0]["text"].startswith("<Video 1> (label_ref.mp4):")
+    assert "[reference trimmed to 0.5-2.5s]" in parts[0]["text"]
+    assert notes and notes[0]["trimmed"] is True
+    assert notes[0]["trim_start"] == 0.5
