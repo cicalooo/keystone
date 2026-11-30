@@ -453,6 +453,29 @@ class BerthClient:
                 return resp.status in (200, 401, 503)
         except Exception:
             return False
+    async def served_model_ids(self) -> set[str]:
+        """Model ids the berth gateway currently routes (OpenAI ``GET /v1/models``)."""
+        try:
+            sess = await self._get_session()
+            async with sess.get(
+                f"{self.config.gateway_url}/v1/models",
+                headers=self.gateway_headers(),
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                if resp.status != 200:
+                    return set()
+                body = await resp.json()
+        except Exception:
+            return set()
+        ids: set[str] = set()
+        data = body.get("data") if isinstance(body, dict) else None
+        for entry in data if isinstance(data, list) else []:
+            if isinstance(entry, dict) and entry.get("id"):
+                ids.add(str(entry["id"]))
+            elif isinstance(entry, str):
+                ids.add(entry)
+        return ids
+
 
     async def query_berth_cli_status(self) -> dict[str, Any] | None:
         if not Path(self.config.berth_bin).is_file():

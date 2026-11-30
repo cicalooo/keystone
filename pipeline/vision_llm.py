@@ -444,6 +444,14 @@ def parse_h3_response(
     )
 
 
+# How long stream_chat waits for berth to serve the active model after a
+# switch/apply (engine still loading weights) before failing with a clear
+# error instead of a raw 404. 30B-class GGUF loads take ~1-2 min on a 3090.
+MODEL_SERVED_TIMEOUT_S = 180.0
+MODEL_SERVED_POLL_S = 2.0
+MODEL_SERVED_STATUS_EVERY_S = 10
+
+
 class VisionLLMClient:
     """Streams multimodal chat & prompt enhancement through Berth -> llama-server or ninfer-serve."""
 
@@ -612,6 +620,26 @@ class VisionLLMClient:
         backend_label = "ninfer-serve" if self.config.backend == "ninfer" else "llama.cpp"
         yield {"type": "status", "message": f"Acquiring Berth GPU lease for {backend_label} ({self.config.active_model_id()})..."}
         turn = await self.berth.acquire_llm_turn()
+        model_id = self.config.active_model_id()
+        if turn.get("mode") == "berth_gateway" and model_id not in await self.berth.served_model_ids():
+            yield {"type": "status", "message": f"Engine starting, loading {model_id} into VRAM..."}
+            waited = 0.0
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    yield {"type": "cancelled"}
+                    return
+                await asyncio.sleep(MODEL_SERVED_POLL_S)
+                waited += MODEL_SERVED_POLL_S
+                if model_id in await self.berth.served_model_ids():
+                    break
+                if waited >= MODEL_SERVED_TIMEOUT_S:
+                    raise RuntimeError(
+                        f"LLM engine is not serving {model_id!r} after {int(MODEL_SERVED_TIMEOUT_S)}s. "
+                        "The engine may have failed to load (wrong model path, OOM) or berth.toml "
+                        "registers a different model id; berth GET /v1/models lists what is served."
+                    )
+                if int(waited) % MODEL_SERVED_STATUS_EVERY_S == 0:
+                    yield {"type": "status", "message": f"Loading {model_id} into VRAM... ({int(waited)}s)"}
         if cancel_event and cancel_event.is_set():
             yield {"type": "cancelled"}
             return

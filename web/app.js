@@ -3401,8 +3401,11 @@ function bindKeystoneStoresUI() {
       state.bootstrap.config.discovered_models = res.discovered_models;
       renderModelStoresModal();
       if (statusEl) {
+        const label = `${_selectedBackend} · ${shortLlmName(_selectedBackend === "ninfer" ? payload.ninfer_model_path : payload.model_path)}`;
         statusEl.textContent = res.ok
-          ? `Active: ${_selectedBackend} · ${shortLlmName(_selectedBackend === "ninfer" ? payload.ninfer_model_path : payload.model_path)}`
+          ? (res.model_ready === false
+              ? `Active (loading in background — chat starts when ready): ${label}`
+              : `Active: ${label}`)
           : `Berth config warning: ${res.reload?.validation || "check config"}`;
       }
     } catch (err) {

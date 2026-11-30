@@ -1554,10 +1554,18 @@ class StudioServer:
         self.pipeline.refresh_models()
         self.pipeline.save_config()
         reload_res = await self.pipeline.berth.reload_llm_engine()
+        model_id = self.pipeline.config.llm.active_model_id()
+        model_ready = model_id in await self.pipeline.berth.served_model_ids()
         return web.json_response(
             {
                 "ok": bool(reload_res.get("ok", True)),
                 "reload": reload_res,
+                "model_ready": model_ready,
+                "note": (
+                    None
+                    if model_ready
+                    else "Engine is (re)loading the model in the background; chat waits for it automatically."
+                ),
                 "config": self.pipeline.config.to_dict(),
                 "discovered_models": self.pipeline.config.discovered_models,
             }

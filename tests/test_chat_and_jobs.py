@@ -372,3 +372,139 @@ def test_berth_stop_llm_ignores_409_and_skips_vram_wait_when_idle():
         assert berth.wait_vram_free.call_count == 0
 
     asyncio.run(_run())
+
+
+def test_stream_chat_waits_for_model_served_then_streams():
+    import pipeline.vision_llm as vllm_mod
+
+    class _FakeContent:
+        def __init__(self, lines):
+            self._lines = list(lines)
+
+        async def readline(self):
+            return self._lines.pop(0) if self._lines else b""
+
+    class _FakeChatResp:
+        status = 200
+
+        def __init__(self, lines):
+            self.content = _FakeContent(lines)
+
+        async def text(self):
+            return ""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeChatSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def post(self, *args, **kwargs):
+            return _FakeChatResp([b"data: [DONE]\n"])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def _run():
+        cfg = PipelineConfig()
+        berth = BerthClient(cfg)
+        berth.acquire_llm_turn = AsyncMock(
+            return_value={"mode": "berth_gateway", "base_url": "http://127.0.0.1:9799/v1", "headers": {}}
+        )
+        model = cfg.llm.active_model_id()
+        berth.served_model_ids = AsyncMock(side_effect=[set(), set(), {model}])
+        client = VisionLLMClient(cfg.llm, berth)
+        real_session, real_poll = vllm_mod.aiohttp.ClientSession, vllm_mod.MODEL_SERVED_POLL_S
+        vllm_mod.aiohttp.ClientSession = _FakeChatSession
+        vllm_mod.MODEL_SERVED_POLL_S = 0.01
+        try:
+            events = [ev async for ev in client.stream_chat(history=[], user_text="hi")]
+        finally:
+            vllm_mod.aiohttp.ClientSession = real_session
+            vllm_mod.MODEL_SERVED_POLL_S = real_poll
+        kinds = [e["type"] for e in events]
+        assert any(e.get("type") == "status" and "Loading" in (e.get("message") or "") for e in events)
+        assert kinds[-1] == "done"
+        assert berth.served_model_ids.call_count >= 3
+
+    asyncio.run(_run())
+
+
+def test_stream_chat_model_never_served_raises_clear_error():
+    import pipeline.vision_llm as vllm_mod
+
+    async def _run():
+        cfg = PipelineConfig()
+        berth = BerthClient(cfg)
+        berth.acquire_llm_turn = AsyncMock(
+            return_value={"mode": "berth_gateway", "base_url": "http://127.0.0.1:9799/v1", "headers": {}}
+        )
+        berth.served_model_ids = AsyncMock(return_value=set())
+        client = VisionLLMClient(cfg.llm, berth)
+        real_timeout, real_poll = vllm_mod.MODEL_SERVED_TIMEOUT_S, vllm_mod.MODEL_SERVED_POLL_S
+        vllm_mod.MODEL_SERVED_TIMEOUT_S = 0.05
+        vllm_mod.MODEL_SERVED_POLL_S = 0.01
+        try:
+            statuses = []
+            try:
+                async for ev in client.stream_chat(history=[], user_text="hi"):
+                    if ev["type"] == "status":
+                        statuses.append(ev["message"])
+                raise AssertionError("expected RuntimeError for unserved model")
+            except RuntimeError as exc:
+                assert cfg.llm.active_model_id() in str(exc)
+                assert "not serving" in str(exc)
+            assert any("Engine starting" in m for m in statuses)
+        finally:
+            vllm_mod.MODEL_SERVED_TIMEOUT_S = real_timeout
+            vllm_mod.MODEL_SERVED_POLL_S = real_poll
+
+    asyncio.run(_run())
+
+
+def test_apply_llm_reports_model_loading_state(tmp_path):
+    import re
+
+    from server.app import STREAM_TOKEN_HEADER
+
+    async def _run():
+        cfg_file = tmp_path / "config.json"
+        pipe = load_pipeline(cfg_file)
+        pipe.config.state_dir = str(tmp_path)
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
+        pipe.berth.reload_llm_engine = AsyncMock(return_value={"ok": True})
+        pipe.berth.served_model_ids = AsyncMock(return_value=set())
+        st = _make_store(tmp_path)
+        app = create_app(pipeline=pipe, store=st)
+        async with TestClient(TestServer(app)) as client:
+            idx = await client.get("/")
+            m = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', await idx.text())
+            assert m
+            headers = {STREAM_TOKEN_HEADER: m.group(1)}
+            r = await client.post(
+                "/api/llm/apply", headers=headers, json={"backend": "llamacpp", "model_path": "/models/qwen-test.gguf"}
+            )
+            assert r.status == 200
+            body = await r.json()
+            assert body["ok"] is True
+            assert body["model_ready"] is False
+            assert body["note"]
+            assert body["config"]["llm"]["model_alias"] == "qwen-test"
+            pipe.berth.served_model_ids = AsyncMock(return_value={"qwen-test"})
+            r2 = await client.post(
+                "/api/llm/apply", headers=headers, json={"backend": "llamacpp", "model_path": "/models/qwen-test.gguf"}
+            )
+            body2 = await r2.json()
+            assert body2["model_ready"] is True
+            assert body2["note"] is None
+
+    asyncio.run(_run())
