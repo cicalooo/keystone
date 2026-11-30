@@ -36,21 +36,65 @@ stop_pidfile() {
   fi
 }
 
+# Belt-and-braces: `berth stop --wait` can miss its window (short `timeout`
+# vs long queue drain + engine grace), leaving a stale worker serving :8188
+# with old code while start_stack.sh silently reuses the port. Sweep anything
+# still matching our supervised engines and report.
+ensure_dead() {
+    local pattern="$1" label="$2" pids=""
+    pids="$(pgrep -u "$USER" -f "$pattern" 2>/dev/null || true)"
+    if [ -z "$pids" ]; then
+        return 0
+    fi
+    echo "[keystone] Stopping leftover $label (pids: $pids)..."
+    # shellcheck disable=SC2086
+    kill -TERM $pids 2>/dev/null || true
+    local _i
+    for _i in $(seq 1 25); do
+        pids="$(pgrep -u "$USER" -f "$pattern" 2>/dev/null || true)"
+        if [ -z "$pids" ]; then
+            echo "[keystone] $label stopped."
+            return 0
+        fi
+        sleep 0.2
+    done
+    # shellcheck disable=SC2086
+    kill -KILL $pids 2>/dev/null || true
+    sleep 0.5
+    pids="$(pgrep -u "$USER" -f "$pattern" 2>/dev/null || true)"
+    if [ -n "$pids" ]; then
+        echo "[keystone] WARNING: $label still alive after KILL (pids: $pids)." >&2
+    else
+        echo "[keystone] $label stopped."
+    fi
+    return 0
+}
+
 stop_pidfile "studio"
 stop_pidfile "comfyui-log"
 
 if [ -x "$BERTH_BIN" ]; then
-  timeout 5 "$BERTH_BIN" stop keystone-llamacpp --wait >/dev/null 2>&1 || true
-  timeout 5 "$BERTH_BIN" stop keystone-ninfer --wait >/dev/null 2>&1 || true
+    timeout 30 "$BERTH_BIN" stop keystone-llamacpp --wait >/dev/null 2>&1 || true
+    timeout 30 "$BERTH_BIN" stop keystone-ninfer --wait >/dev/null 2>&1 || true
 fi
 
 if [ "$STOP_ALL" = "--all" ]; then
-  if [ -x "$BERTH_BIN" ]; then
-    timeout 5 "$BERTH_BIN" stop keystone-comfyui --wait >/dev/null 2>&1 || true
-  fi
-  stop_pidfile "comfyui"
-  stop_pidfile "berth-gateway"
-  stop_pidfile "berth-daemon"
+    if [ -x "$BERTH_BIN" ]; then
+        # Draining a busy queue plus engine grace can take a while; a short
+        # timeout orphans the worker and start_stack.sh then reuses :8188.
+        timeout 90 "$BERTH_BIN" stop keystone-comfyui --wait >/dev/null 2>&1 || true
+    fi
+    stop_pidfile "comfyui"
+    stop_pidfile "berth-gateway"
+    stop_pidfile "berth-daemon"
+    ensure_dead "berth run.*keystone-comfyui" "stale ComfyUI supervisor"
+    ensure_dead "comfyui/main\.py.*keystone" "stale ComfyUI worker"
+    ensure_dead "berth gateway" "stale berth gateway"
+    ensure_dead "berth daemon" "stale berth daemon"
+    if ss -tln 2>/dev/null | grep -q ":8188 "; then
+        echo "[keystone] WARNING: port 8188 still busy after stop:" >&2
+        ss -tlnp 2>/dev/null | grep ":8188 " >&2 || true
+    fi
 fi
 
 echo "[keystone] Stopped."

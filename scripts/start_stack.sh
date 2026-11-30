@@ -133,6 +133,14 @@ fi
 touch "$LOG_DIR/comfyui.log"
 if ss -tln 2>/dev/null | grep -q ":8188 "; then
   COMFY_STATE="running"
+  # A stale worker from another checkout (or pre-fix code) may own the port
+  # while this stack believes ComfyUI is up. Flag it instead of silently
+  # attaching to it.
+  if ! pgrep -u "$USER" -f "base-directory $COMFY_DIR" >/dev/null 2>&1; then
+    echo "[keystone] WARNING: :8188 is busy but no ComfyUI worker for $COMFY_DIR owns it (stale worker with old code?)." >&2
+    echo "[keystone] Run ./scripts/stop_stack.sh --all from the checkout that owns it, then start again." >&2
+    ss -tlnp 2>/dev/null | grep ":8188 " >&2 || true
+  fi
 else
   (
     cd "$COMFY_DIR"
