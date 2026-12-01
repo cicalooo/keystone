@@ -1,4 +1,4 @@
-"""Configuration, multi-folder ComfyUI & LLM/ninfer model discovery, and RTX 3090 VRAM headroom math."""
+"""Configuration, multi-folder ComfyUI & LLM GGUF model discovery, and RTX 3090 VRAM headroom math."""
 from __future__ import annotations
 
 import json
@@ -380,7 +380,6 @@ def _default_llm_model_dirs() -> list[str]:
     candidates.extend([
         COMFY_ROOT_DEFAULT / "models" / "llm",
         COMFY_ROOT_DEFAULT / "models" / "llm_gguf",
-        COMFY_ROOT_DEFAULT / "models" / "ninfer",
         Path.home() / "models",
     ])
     for cand in candidates:
@@ -407,7 +406,6 @@ class BerthConfig:
     api_key_file: str = str(Path.home() / ".config" / "berth" / "api.key")
     config_file: str = str(BERTH_CONFIG_DEFAULT)
     llamacpp_engine_name: str = "keystone-llamacpp"
-    ninfer_engine_name: str = "keystone-ninfer"
     comfy_engine_name: str = "keystone-comfyui"
     min_free_gib_for_llm: float = 17.5
     vram_wait_timeout_s: float = 15.0
@@ -419,7 +417,7 @@ class BerthConfig:
 
 @dataclass
 class LLMConfig:
-    backend: str = "llamacpp"  # "llamacpp" | "ninfer"
+    backend: str = "llamacpp"
     llama_server_bin: str = "llama-server"
     direct_url: str = "http://127.0.0.1:8081"
     model_alias: str = ""
@@ -438,18 +436,6 @@ class LLMConfig:
     temperature: float = 0.6
     top_p: float = 0.9
     max_tokens: int = 8192
-    # ninfer-serve settings (discovered on PATH)
-    ninfer_serve_bin: str = "ninfer-serve"
-    ninfer_direct_url: str = "http://127.0.0.1:8082"
-    ninfer_model_path: str = ""
-    ninfer_model_id: str = ""
-    ninfer_context_length: int = 32768
-    ninfer_kv_dtype: str = "auto"  # auto | bf16 | int8 | fp8 | rk8v4 | rk4v4
-    ninfer_vision: bool = True
-    ninfer_vision_residency: str = "overlay"  # resident | overlay | cpu
-    ninfer_vision_max_merged: int = 768
-    ninfer_kv_headroom_mib: int = 1024
-    ninfer_host_cache_mib: int = 4096
 
     def effective_llamacpp_alias(self) -> str:
         if self.model_alias and self.model_alias.strip():
@@ -458,24 +444,17 @@ class LLMConfig:
             return Path(self.model_path).stem.lower().replace(" ", "-")
         return "keystone-llamacpp"
 
-    def effective_ninfer_model_id(self) -> str:
-        if self.ninfer_model_id and self.ninfer_model_id.strip():
-            return self.ninfer_model_id.strip()
-        if self.ninfer_model_path:
-            return Path(self.ninfer_model_path).stem.lower().replace(" ", "-")
-        return "keystone-ninfer"
-
     def active_model_id(self) -> str:
-        return self.effective_ninfer_model_id() if self.backend == "ninfer" else self.effective_llamacpp_alias()
+        return self.effective_llamacpp_alias()
 
     def active_model_path(self) -> str:
-        return self.ninfer_model_path if self.backend == "ninfer" else self.model_path
+        return self.model_path
 
     def active_direct_url(self) -> str:
-        return self.ninfer_direct_url if self.backend == "ninfer" else self.direct_url
+        return self.direct_url
 
     def active_context_length(self) -> int:
-        return int(self.ninfer_context_length) if self.backend == "ninfer" else int(self.context_length)
+        return int(self.context_length)
 
 
 @dataclass
@@ -677,6 +656,8 @@ class H3GenerationRequest:
     ref_audios: list[str] = field(default_factory=list)
     use_video_audio: bool = True
     guide_audio: bool = False
+    guide_mode: str | None = None
+    guide_stride: int | None = None
     video_trims: dict[str, list[float]] | None = None
     loras: list[dict[str, Any]] = field(default_factory=list)
     lora_quantized_layers: str | None = None
@@ -719,21 +700,6 @@ def _normalize_dir_list(paths: list[str] | None) -> list[str]:
             seen.add(key)
             out.append(key)
     return out
-
-
-def _detect_ninfer_vision(path: Path) -> bool:
-    low = path.name.lower()
-    if any(k in low for k in ("vision", "-vl", "_vl", "vlm")):
-        return True
-    conv_json = Path(str(path) + ".conversion.json")
-    if conv_json.is_file():
-        try:
-            txt = conv_json.read_text(encoding="utf-8", errors="ignore")[:8192].lower()
-            if '"vision"' in txt:
-                return True
-        except OSError:
-            pass
-    return False
 
 
 def write_comfy_extra_model_paths(
@@ -785,7 +751,7 @@ def discover_local_models(
     model_stores: ModelStoreConfig | None = None,
     llm_config: LLMConfig | None = None,
 ) -> dict[str, Any]:
-    """Scan all configured ComfyUI model stores and LLM GGUF/ninfer directories."""
+    """Scan all configured ComfyUI model stores and LLM GGUF directories."""
     comfy_roots: list[Path] = []
     if model_stores is not None:
         for d in _normalize_dir_list(model_stores.comfy_model_dirs):
@@ -806,12 +772,11 @@ def discover_local_models(
             p = Path(d)
             if p.is_dir() and p not in llm_roots:
                 llm_roots.append(p)
-    # Also scan llm_gguf / ninfer inside ComfyUI model roots if not explicitly added
+    # Also scan llm_gguf inside ComfyUI model roots if not explicitly added
     for cr in comfy_roots:
-        for sub in ("llm_gguf", "ninfer"):
-            p = cr / sub
-            if p.is_dir() and p not in llm_roots:
-                llm_roots.append(p)
+        p = cr / "llm_gguf"
+        if p.is_dir() and p not in llm_roots:
+            llm_roots.append(p)
 
     corrupted: list[str] = []
 
@@ -883,10 +848,9 @@ def discover_local_models(
     h3_loras = [l for l in raw_loras if _is_h3_lora(l)]
     loras = h3_loras + [l for l in raw_loras if not _is_h3_lora(l)]
 
-    # Scan LLM directories recursively for .gguf, mmproj, and .ninfer
+    # Scan LLM directories recursively for .gguf and mmproj
     llm_gguf_items: list[dict[str, Any]] = []
     mmproj_items: list[dict[str, Any]] = []
-    ninfer_items: list[dict[str, Any]] = []
     seen_abs: set[str] = set()
 
     for root in llm_roots:
@@ -896,7 +860,7 @@ def discover_local_models(
             if not p.is_file():
                 continue
             suf = p.suffix.lower()
-            if suf not in (".gguf", ".ninfer"):
+            if suf != ".gguf":
                 continue
             try:
                 abs_p = str(p.resolve())
@@ -914,11 +878,7 @@ def discover_local_models(
                 "dir": str(root),
                 "size_gib": size_gib,
             }
-            if suf == ".ninfer":
-                item["kind"] = "ninfer"
-                item["has_vision"] = _detect_ninfer_vision(p)
-                ninfer_items.append(item)
-            elif "mmproj" in p.name.lower():
+            if "mmproj" in p.name.lower():
                 item["kind"] = "mmproj"
                 mmproj_items.append(item)
             else:
@@ -928,10 +888,6 @@ def discover_local_models(
     llama_bin = resolve_binary(
         llm_config.llama_server_bin if llm_config else "llama-server",
         (str(Path.home() / ".local" / "bin" / "llama-server"), "llama-server"),
-    )
-    ninfer_bin = resolve_binary(
-        llm_config.ninfer_serve_bin if llm_config else "ninfer-serve",
-        ("ninfer-serve", "/usr/local/bin/ninfer-serve"),
     )
 
     return {
@@ -946,14 +902,11 @@ def discover_local_models(
         "h3_loras": h3_loras,
         "llms_gguf": [i["rel"] for i in llm_gguf_items],
         "mmprojs": [i["rel"] for i in mmproj_items],
-        "ninfer_artifacts": [i["rel"] for i in ninfer_items],
         "llm_gguf_items": llm_gguf_items,
         "mmproj_items": mmproj_items,
-        "ninfer_items": ninfer_items,
         "corrupted_models": corrupted,
         "backends": {
             "llamacpp": {"available": bool(llama_bin), "binary": llama_bin or ""},
-            "ninfer": {"available": bool(ninfer_bin), "binary": ninfer_bin or ""},
         },
     }
 
@@ -1085,17 +1038,15 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
         )
     cfg.live_preview.tae_decoder = cfg.comfy.default_tae_decoder
 
-    # Auto-pick LLM GGUF / mmproj / ninfer if configured path is empty or missing
+    # Auto-pick LLM GGUF / mmproj if configured path is empty or missing
     cfg.llm.model_path = _pick_existing_path(cfg.llm.model_path, discovered["llm_gguf_items"])
     if cfg.llm.model_path and not (cfg.llm.mmproj_path and Path(cfg.llm.mmproj_path).is_file()):
         # Prefer mmproj in same directory as selected GGUF
         m_dir = str(Path(cfg.llm.model_path).parent)
         same_dir = [it for it in discovered["mmproj_items"] if str(Path(it["path"]).parent) == m_dir]
         cfg.llm.mmproj_path = _pick_existing_path(cfg.llm.mmproj_path, same_dir or discovered["mmproj_items"])
-    cfg.llm.ninfer_model_path = _pick_existing_path(cfg.llm.ninfer_model_path, discovered["ninfer_items"], "vision")
 
-    if cfg.llm.backend not in ("llamacpp", "ninfer"):
-        cfg.llm.backend = "llamacpp"
+    cfg.llm.backend = "llamacpp"
 
     mmproj = Path(cfg.llm.mmproj_path) if cfg.llm.mmproj_path else Path("")
     if cfg.llm.mmproj_path and mmproj.is_file() and mmproj.stat().st_size > 2.5 * GIB:

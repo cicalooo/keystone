@@ -118,7 +118,7 @@
                   <span class="lora-count-badge" id="lora-count-badge">0</span>
                   <span class="pill-caret">▾</span>
                 </button>
-                <button type="button" class="pipe-toggle-btn" id="btn-flyout-llm" data-flyout="llm" aria-haspopup="dialog" aria-expanded="false" title="Switch llama.cpp / ninfer-serve engine, vision & LLM folders">
+                <button type="button" class="pipe-toggle-btn" id="btn-flyout-llm" data-flyout="llm" aria-haspopup="dialog" aria-expanded="false" title="Configure llama.cpp GGUF model, vision projector & LLM folders">
                   <span>LLM</span>
                   <span class="pipe-sub-chip" id="summary-llm">llama.cpp</span>
                   <span class="pill-caret">▾</span>
@@ -471,13 +471,10 @@
                 <button type="button" class="mini-action" id="btn-add-llm-dir">Browse &amp; Add LLM Folder…</button>
               </div>
 
-              <div class="seg-toggle" role="radiogroup" aria-label="LLM Backend">
-                <button type="button" class="seg-btn active" id="btn-backend-llamacpp" data-backend="llamacpp">
+              <div class="seg-toggle" role="status" aria-label="LLM Backend">
+                <div class="seg-btn active" id="btn-backend-llamacpp">
                   <span class="dot dot-green" id="dot-bin-llamacpp"></span> llama.cpp (GGUF)
-                </button>
-                <button type="button" class="seg-btn" id="btn-backend-ninfer" data-backend="ninfer">
-                  <span class="dot dot-green" id="dot-bin-ninfer"></span> ninfer-serve (.ninfer)
-                </button>
+                </div>
               </div>
 
               <!-- llama.cpp Pane -->
@@ -516,49 +513,6 @@
                 </label>
               </div>
 
-              <!-- ninfer-serve Pane -->
-              <div class="form-grid hidden" id="llm-pane-ninfer">
-                <label class="field-label field-span-2">ninfer Artifact (.ninfer)
-                  <select id="sel-ninfer-model"></select>
-                </label>
-                <label class="field-label">Max Context
-                  <input type="number" step="4096" min="2048" max="131072" id="llm-ctx-nf" />
-                </label>
-                <label class="field-label">KV Dtype
-                  <select id="llm-kv-nf">
-                    <option value="auto">auto</option>
-                    <option value="bf16">bf16</option>
-                    <option value="int8">int8</option>
-                    <option value="fp8">fp8</option>
-                    <option value="rk8v4">rk8v4</option>
-                    <option value="rk4v4">rk4v4</option>
-                  </select>
-                </label>
-                <label class="field-label">Reasoning Effort
-                  <select id="llm-think-nf">
-                    <option value="high">high</option>
-                    <option value="medium">medium</option>
-                    <option value="low">low</option>
-                    <option value="minimal">minimal</option>
-                    <option value="none">none</option>
-                  </select>
-                </label>
-                <label class="field-label">Vision Residency
-                  <select id="llm-vres-nf">
-                    <option value="overlay">overlay (low VRAM)</option>
-                    <option value="resident">resident (fast GPU)</option>
-                    <option value="cpu">cpu (zero VRAM)</option>
-                  </select>
-                </label>
-                <label class="field-label">Vision Max Merged Tokens
-                  <input type="number" step="128" min="64" max="16384" id="llm-vmax-nf" />
-                </label>
-                <label class="field-label checkbox-row">
-                  <input type="checkbox" id="llm-vision-nf" />
-                  Enable Vision (--vision)
-                </label>
-              </div>
-
               <!-- Shared LLM Output & Video Vision Sampling -->
               <div class="form-grid flyout-subsection">
                 <label class="field-label">Max Output Tokens
@@ -588,7 +542,7 @@
               <div class="empty-state" id="empty-state">
                 <div class="empty-title">keystone</div>
                 <div class="empty-sub">
-                  llama.cpp / ninfer-serve ⇄ Berth GPU Broker ⇄ Bundled ComfyUI (Keystone Nodes)
+                  llama.cpp ⇄ Berth GPU Broker ⇄ Bundled ComfyUI (Keystone Nodes)
                 </div>
                 <div class="empty-hint">
                   Attach images, videos, or audio via <b>Media</b> (or drop / paste below). Your active LLM analyzes them in <b>thinking</b> as <code>&lt;Picture i&gt;</code> / <code>&lt;Video k&gt;</code> and crafts MiniMax H3 prompts across multi-turn chat.
@@ -804,6 +758,16 @@
               <label class="field-label">Max Preview Resolution
                 <input type="number" step="64" min="256" max="768" id="set-lp-res" />
               </label>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <h4>Vault Security</h4>
+            <div class="form-grid">
+              <div class="field-label field-span-2" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <button type="button" class="mini-action" id="btn-vault-rotate" title="Generate a fresh AES-256-GCM DEK and re-encrypt the local database">Rotate Vault Key (Re-encrypt DB)</button>
+                <span class="muted" id="vault-rotate-status" style="font-size:11.5px;">Keys stored exclusively in Linux Secret Service keyring</span>
+              </div>
             </div>
           </div>
         </div>

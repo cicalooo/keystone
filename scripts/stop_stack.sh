@@ -3,7 +3,21 @@ set -euo pipefail
 
 BERTH_BIN="${BERTH_BIN:-$(command -v berth 2>/dev/null || echo "$HOME/.local/bin/berth")}"
 PID_DIR="$HOME/.local/share/keystone/pids"
-STOP_ALL="${1:-}"
+STOP_ALL=0
+FAST=0
+for arg in "$@"; do
+  case "$arg" in
+    --all) STOP_ALL=1 ;;
+    --fast) FAST=1 ;;
+  esac
+done
+
+LLM_WAIT=15
+COMFY_WAIT=30
+if [ "$FAST" -eq 1 ]; then
+  LLM_WAIT=3
+  COMFY_WAIT=4
+fi
 
 stop_pid_tree() {
   local pid="$1"
@@ -27,12 +41,14 @@ stop_pidfile() {
   local file="$PID_DIR/$name.pid"
   if [ -f "$file" ]; then
     local pid
-    pid="$(cat "$file")"
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    pid="$(cat "$file" 2>/dev/null || true)"
+    if [ -n "$pid" ] && [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && kill -0 "$pid" 2>/dev/null; then
       echo "[keystone] Stopping $name (pid=$pid)..."
       stop_pid_tree "$pid"
     fi
-    rm -f "$file"
+    if [ "$pid" != "$PPID" ]; then
+      rm -f "$file"
+    fi
   fi
 }
 
@@ -72,21 +88,22 @@ ensure_dead() {
 
 stop_pidfile "studio"
 stop_pidfile "comfyui-log"
+stop_pidfile "watchdog"
 
 if [ -x "$BERTH_BIN" ]; then
-    timeout 30 "$BERTH_BIN" stop keystone-llamacpp --wait >/dev/null 2>&1 || true
-    timeout 30 "$BERTH_BIN" stop keystone-ninfer --wait >/dev/null 2>&1 || true
+    timeout "$LLM_WAIT" "$BERTH_BIN" stop keystone-llamacpp --wait >/dev/null 2>&1 || true
 fi
 
-if [ "$STOP_ALL" = "--all" ]; then
+if [ "$STOP_ALL" -eq 1 ]; then
     if [ -x "$BERTH_BIN" ]; then
-        # Draining a busy queue plus engine grace can take a while; a short
-        # timeout orphans the worker and start_stack.sh then reuses :8188.
-        timeout 90 "$BERTH_BIN" stop keystone-comfyui --wait >/dev/null 2>&1 || true
+        # Draining a busy queue plus engine grace can take a while; --fast caps it
+        # for terminal-close teardown before a terminal escalates to SIGKILL.
+        timeout "$COMFY_WAIT" "$BERTH_BIN" stop keystone-comfyui --wait >/dev/null 2>&1 || true
     fi
     stop_pidfile "comfyui"
     stop_pidfile "berth-gateway"
     stop_pidfile "berth-daemon"
+    ensure_dead "llama-server.*(keystone-llamacpp|--port 8081)" "stale llama-server"
     ensure_dead "berth run.*keystone-comfyui" "stale ComfyUI supervisor"
     ensure_dead "comfyui/main\.py.*keystone" "stale ComfyUI worker"
     ensure_dead "berth gateway" "stale berth gateway"

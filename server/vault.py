@@ -189,6 +189,9 @@ class VaultManager:
         self.keyring: KeyringBackend = keyring or SecretToolKeyring()
         self._dek_buf: bytearray | None = None
         self._aead: AESGCM | None = None
+        self._prev_dek_bufs: list[bytearray] = []
+        self._prev_aeads: list[AESGCM] = []
+        self._prev_wrapped: list[dict[str, str]] = []
         self.last_error: str = ""
         self.dek_id: str | None = None
         self.key_version: int = 1
@@ -223,10 +226,26 @@ class VaultManager:
         self._touch()
 
     def lock(self) -> None:
-        """Zero the in-memory DEK and immediately lock the vault."""
+        """Zero the in-memory DEK (and any previous DEKs) and immediately lock the vault."""
         _zero_bytearray(self._dek_buf)
         self._dek_buf = None
         self._aead = None
+        for buf in self._prev_dek_bufs:
+            _zero_bytearray(buf)
+        self._prev_dek_bufs.clear()
+        self._prev_aeads.clear()
+        self._prev_wrapped.clear()
+
+    @staticmethod
+    def _unwrap_dek(kek: bytes, wrapped_b64: str) -> bytes:
+        blob = base64.urlsafe_b64decode(wrapped_b64.encode("ascii"))
+        if len(blob) <= _NONCE_LEN + 16:
+            raise VaultLockedError("Corrupted wrapped_dek in vault.json.")
+        nonce, ct = blob[:_NONCE_LEN], blob[_NONCE_LEN:]
+        try:
+            return AESGCM(kek).decrypt(nonce, ct, _DEK_AAD)
+        except InvalidTag as exc:
+            raise VaultLockedError("Linux keyring master key failed to unwrap vault DEK.") from exc
 
     def unlock_or_init(self) -> None:
         """Unlock existing vault via Linux keyring, or initialize a new wrapped DEK on first run."""
@@ -252,6 +271,9 @@ class VaultManager:
                     "created_at": time.time(),
                 }
                 _write_private_json(self.vault_path, meta)
+                self._prev_dek_bufs.clear()
+                self._prev_aeads.clear()
+                self._prev_wrapped.clear()
                 self._set_dek(dek, dek_id=dek_id, version=2)
                 return
 
@@ -262,14 +284,30 @@ class VaultManager:
             kek = self.keyring.lookup()
             if kek is None:
                 raise VaultLockedError("Master key not found in Linux keyring.")
-            blob = base64.urlsafe_b64decode(wrapped_b64.encode("ascii"))
-            if len(blob) <= _NONCE_LEN + 16:
-                raise VaultLockedError("Corrupted wrapped_dek in vault.json.")
-            nonce, ct = blob[:_NONCE_LEN], blob[_NONCE_LEN:]
-            try:
-                dek = AESGCM(kek).decrypt(nonce, ct, _DEK_AAD)
-            except InvalidTag as exc:
-                raise VaultLockedError("Linux keyring master key failed to unwrap vault DEK.") from exc
+            dek = self._unwrap_dek(kek, wrapped_b64)
+            prev_bufs: list[bytearray] = []
+            prev_aeads: list[AESGCM] = []
+            prev_wrapped: list[dict[str, str]] = []
+            for entry in meta.get("previous_deks") or []:
+                if not isinstance(entry, dict):
+                    continue
+                pw_b64 = str(entry.get("wrapped_dek") or "")
+                if not pw_b64:
+                    continue
+                try:
+                    pdek = self._unwrap_dek(kek, pw_b64)
+                except VaultLockedError:
+                    continue
+                pbuf = bytearray(pdek)
+                prev_bufs.append(pbuf)
+                prev_aeads.append(AESGCM(bytes(pbuf)))
+                prev_wrapped.append({
+                    "dek_id": str(entry.get("dek_id") or ""),
+                    "wrapped_dek": pw_b64,
+                })
+            self._prev_dek_bufs = prev_bufs
+            self._prev_aeads = prev_aeads
+            self._prev_wrapped = prev_wrapped
             self._set_dek(dek, dek_id=str(meta.get("dek_id") or "v1-legacy"), version=int(meta.get("version") or 1))
         except VaultLockedError as exc:
             self.last_error = str(exc)
@@ -281,13 +319,41 @@ class VaultManager:
             raise VaultLockedError("Vault unlock failed.") from exc
 
     def rotate_dek(self, keyring: KeyringBackend | None = None) -> str:
-        """Generate a fresh DEK, re-wrap via the Linux keyring, zero the old DEK. Requires unlocked vault."""
-        if self._aead is None:
+        """Generate a fresh DEK, re-wrap via the Linux keyring, retain previous DEKs for decryption."""
+        if self._aead is None or self._dek_buf is None:
             raise VaultLockedError("Vault is locked.")
         kr = keyring or self.keyring
         kek = kr.lookup()
         if kek is None:
             raise VaultLockedError("Master key not found in Linux keyring.")
+        old_dek_id = self.dek_id
+        prev_wrapped: list[dict[str, str]] = list(self._prev_wrapped)
+        if self.vault_path.is_file():
+            try:
+                old_meta = json.loads(self.vault_path.read_text(encoding="utf-8"))
+                old_wb64 = str(old_meta.get("wrapped_dek") or "")
+                if old_wb64:
+                    prev_wrapped.insert(0, {
+                        "dek_id": str(old_meta.get("dek_id") or old_dek_id or ""),
+                        "wrapped_dek": old_wb64,
+                    })
+                for entry in old_meta.get("previous_deks") or []:
+                    if isinstance(entry, dict) and entry.get("wrapped_dek"):
+                        item = {
+                            "dek_id": str(entry.get("dek_id") or ""),
+                            "wrapped_dek": str(entry["wrapped_dek"]),
+                        }
+                        if item not in prev_wrapped:
+                            prev_wrapped.append(item)
+            except Exception:
+                pass
+        prev_wrapped = prev_wrapped[:16]
+
+        old_buf = bytearray(bytes(self._dek_buf))
+        self._prev_dek_bufs.insert(0, old_buf)
+        self._prev_aeads.insert(0, self._aead)
+        self._prev_wrapped = prev_wrapped
+
         new_dek = os.urandom(_KEY_LEN)
         nonce = os.urandom(_NONCE_LEN)
         wrapped = AESGCM(kek).encrypt(nonce, new_dek, _DEK_AAD)
@@ -299,7 +365,8 @@ class VaultManager:
             "dek_id": new_id,
             "wrapped_dek": base64.urlsafe_b64encode(nonce + wrapped).decode("ascii"),
             "created_at": time.time(),
-            "rotated_from": self.dek_id,
+            "rotated_from": old_dek_id,
+            "previous_deks": prev_wrapped,
         }
         _write_private_json(self.vault_path, meta)
         self._set_dek(new_dek, dek_id=new_id, version=2)
@@ -336,10 +403,18 @@ class VaultManager:
             if len(blob) <= _NONCE_LEN + 16:
                 raise VaultError("Truncated ciphertext.")
             nonce, ct = blob[:_NONCE_LEN], blob[_NONCE_LEN:]
-            pt = self._aead.decrypt(nonce, ct, aad.encode("utf-8"))
-            return pt.decode("utf-8")
-        except InvalidTag as exc:
-            raise VaultError("Ciphertext authentication failed.") from exc
+            aad_bytes = aad.encode("utf-8")
+            try:
+                pt = self._aead.decrypt(nonce, ct, aad_bytes)
+                return pt.decode("utf-8")
+            except InvalidTag:
+                for prev_aead in self._prev_aeads:
+                    try:
+                        pt = prev_aead.decrypt(nonce, ct, aad_bytes)
+                        return pt.decode("utf-8")
+                    except InvalidTag:
+                        continue
+                raise VaultError("Ciphertext authentication failed.")
         except VaultError:
             raise
         except Exception as exc:

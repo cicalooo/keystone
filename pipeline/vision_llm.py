@@ -1,4 +1,4 @@
-"""Unified multimodal LLM client supporting llama.cpp (GGUF + mmproj) and ninfer-serve (on PATH)."""
+"""Unified multimodal LLM client supporting llama.cpp (GGUF + mmproj)."""
 from __future__ import annotations
 
 import asyncio
@@ -41,7 +41,6 @@ GLIMMER_SCALE_FLAGS = "lanczos+accurate_rnd+full_chroma_int"
 VID_START = "<|vid_start|>"
 VID_END = "<|vid_end|>"
 VID_SEP = "<|vid_frame_separator|>"
-_NINFER_INLINE_VIDEO_MAX_BYTES = 24 * 1024 * 1024
 
 _OUTPUT_CONTRACT = """
 ## STRICT OUTPUT CONTRACT (MANDATORY)
@@ -51,12 +50,18 @@ Thinking & Reference Analysis (inside your reasoning channel):
 - Carefully inspect every attached <Picture i>, <Video k>, and <Audio j> in your reasoning: subject identity, face, hair, expression, wardrobe, props, pose, camera lens/framing, lighting direction, color palette, background geometry, motion trajectory, and continuity cues.
 - Integrate all user instructions, revisions, camera notes, mood changes, and dialogue from the chat conversation before writing the final prompt.
 - On multi-turn revisions: preserve established subject definitions, wardrobe, setting, and continuity from prior turns while applying the user's targeted edits.
-- Match the mode cleanly to how attached media are used:
-  - When `Mode=I2VA` (1 image): `<Picture 1>` is the anchored first frame. Follow the Base guide's I2VA format starting with:
-    `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.` followed by one blank line.
-  - When `Mode=I2VA` (2 images = first + last frame FL2VA): use:
+- Match the mode and prompt contract cleanly to the scenario and attached media:
+  - Pure Text-to-Video (`Mode=T2VA`, 0 attached media): Follow the Base guide (`integrated_multimodal_description:`, `overall_soundscape:`, `non_diegetic_music:`). Describe everything concretely; NEVER fabricate `<Picture i>`, `<Video k>`, `<Audio j>`, or `<Subject N>` tags.
+  - First-Frame / Keyframe Anchor (`Mode=I2VA`, 1 image): `<Picture 1>` is the anchored first frame. Follow the Base guide's I2VA format starting with:
+    `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.` followed by one blank line. Also use this when continuing from an extracted last-frame `<Picture 1>`.
+  - First + Last Frame (`Mode=I2VA`, 2 images = FL2VA): Follow the Base guide's FL2VA format starting with:
     `How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the S.SS-second mark of the target video.` (where `S.SS` matches the snapped effective duration) followed by one blank line.
-  - When `Mode=REF2VA` or `Mode=V2V_GUIDE`: follow the Ref guide's exact 6-section layout (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`). Use `<Subject N>` for reusable subjects/scenes/props/styles, standalone `<Picture N>` only for concrete keyframe/storyboard anchors, `<Video N>` only for whole-video edits/continuations/rhythm, and `<Audio N>` only for referenced audio.
+  - Reference / Video Continuation / Editing / Swaps (`Mode=REF2VA` or `Mode=V2V_GUIDE`): Follow the Ref guide's exact 6-section layout (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`). Use `<Subject N>` for reusable subjects/scenes/props/styles, standalone `<Picture N>` only for concrete keyframe/storyboard anchors, `<Video N>` only for whole-video edits/continuations/rhythm, and `<Audio N>` only for referenced audio.
+    - Video Keyframe Extension / Continuation: When continuing or extending `<Video k>`, state exact visual, motion, camera, and audio continuity carried from `<Video k>` into the extended timeline inside `retention_analysis:`, and set `Mode=REF2VA` (or `Mode=V2V_GUIDE` if pinning opening frames).
+    - Video Editing: When changing lighting, weather, style, color grade, or environment of `<Video k>`, explicitly separate preserved motion/framing/subjects from the edited elements inside `retention_analysis:`.
+    - Object Swap: When replacing an object/prop/item in `<Video k>` (using `<Picture i>` or a text description) while preserving scene, camera, and motion, use `Mode=V2V_GUIDE` when motion/layout is pinned, define the replacement object as `<Subject N>` in `subject_definitions:`, and state the exact swap plus retained camera/motion/setting in `retention_analysis:`.
+    - Person Swap: When replacing a person/character/face/wardrobe in `<Video k>` with `<Picture i>` while preserving `<Video k>`'s motion, pose, camera, and setting, use `Mode=V2V_GUIDE`, define the replacement person as `<Subject 1>` (linked to `<Picture i>`) in `subject_definitions:`, and state in `retention_analysis:` that the original person's identity is replaced by `<Subject 1>` while retaining `<Video k>`'s motion/choreography/framing.
+    - Audio References (`<Audio j>` & `Keep ref audio`): When `<Audio j>` is attached, explicitly bind `<Audio j>` in `subject_definitions:` and reference it in `retention_analysis:`, `overall_soundscape:`, and/or `non_diegetic_music:` (voice timbre, ambience, or score). When `Keep ref audio=on` with `<Video k>`, state in `retention_analysis:` and `overall_soundscape:` that `<Video k>`'s soundtrack is preserved; when `Keep ref audio=off`, design fresh audio.
 
 Follow this exact output format in your final user-facing response (keep all planning/thinking strictly inside your reasoning channel):
 
@@ -68,8 +73,8 @@ Duration: <N> seconds | Aspect ratio: <W:H>
 ```
 
 Rules:
-- Adopt the active Target Defaults (`Mode`, `Duration`, `Aspect ratio`, `Resolution`, `Steps`) silently and echo them verbatim on the two header lines every turn, overriding any earlier turn's header values in conversation history. Toggles arrive as updated Target Defaults, not user text: never ask to confirm settings, never describe the change, never revert to history values, never add a confirmation sentence before `Mode:`. All 19 official ratios (portrait, landscape, and square) are valid for `<W:H>`.
-- When 1+ `<Video N>` is attached and the user asks to swap, replace, change, or edit the subject, person, face, wardrobe, or character while keeping, retaining, or preserving the same motion, action, pose, camera, rhythm, or sound/audio, emit `Mode: V2V_GUIDE` with the Ref guide's 6-section layout and describe the retained motion in `retention_analysis:`. Use `REF2VA` only for subject, scene, style, or keyframe refs without motion pinning.
+- Live UI toggles arrive in the `Current Target Defaults` block and in the `[Studio Settings ...]` prefix on the current user turn (NOT user conversation text). Adopt them silently and echo `Mode`, `Duration`, and `Aspect ratio` verbatim on the two header lines every turn, overriding any earlier turn's header values in conversation history. When Duration or Aspect ratio changed mid-turn, recalibrate shot cut timestamps strictly below the new snapped `S.SS` and adapt framing/composition to the new `<W:H>`. Never ask to confirm settings, never describe or acknowledge the setting change, never revert to history values, and never add a confirmation sentence before `Mode:`. All 19 official ratios (portrait, landscape, and square) are valid for `<W:H>`.
+- When 1+ `<Video N>` is attached and the user asks to swap/replace a person, face, wardrobe, character, or object/prop, or edit the video while keeping/retaining/preserving motion, action, pose, camera, rhythm, or sound/audio, emit `Mode: V2V_GUIDE` with the Ref guide's 6-section layout and describe the retained motion in `retention_analysis:`. Use `REF2VA` for subject, scene, style, keyframe refs, or open video continuations without motion pinning.
 - Put NO conversational filler, greetings, or explanations before the `Mode:` line or after the closing ``` fence. Always emit the complete, standalone ready-to-render prompt inside the ```prompt block.
 - Never invent `<Picture i>`, `<Video k>`, or `<Audio j>` indices beyond the attached media counts.
 - `[Shot 1]` has NO timestamp; subsequent shots use strictly increasing `[Shot N] At MM:SS.mmm, ...` cut times strictly within the effective duration.
@@ -158,6 +163,7 @@ def build_system_prompt(
     megapixels: float | None = None,
     steps: int | None = None,
     h3_snap_mode: str | None = None,
+    use_video_audio: bool = True,
 ) -> tuple[str, str]:
     """Assemble the full system prompt from the official MiniMax H3 Base or Ref guide."""
     if custom_system_prompt:
@@ -185,9 +191,11 @@ def build_system_prompt(
 
     guide_text = load_official_guide(guide_kind)
     extra = pinfo.get("extra", "").strip()
-    snapped_frames, actual_s = snap_h3_duration(duration)
+    snap_mode = str(h3_snap_mode or "nearest").lower()
+    snapped_frames, actual_s = snap_h3_duration(duration, snap_mode)
     dur_str = f"{float(duration):g}"
     safe_ar = aspect_ratio if aspect_ratio in H3_ASPECT_RATIOS else "9:16"
+    audio_hint = f", Keep ref audio={'on' if use_video_audio else 'off'}" if n_vid > 0 else ""
     parts = [
         guide_text,
         _OUTPUT_CONTRACT,
@@ -199,9 +207,9 @@ def build_system_prompt(
             f"Render hints (not prompt body content): "
             f"Resolution={(f'{float(megapixels):g}MP' if megapixels is not None else 'default')}, "
             f"Steps={(int(steps) if steps is not None else 'default')}, "
-            f"Snap={str(h3_snap_mode or 'nearest').lower()}. "
+            f"Snap={snap_mode}{audio_hint}. "
             f"Attached media counts: {n_img} image(s), {n_vid} video(s), {n_aud} audio(s). "
-            f"When video attached and user keeps motion/action/camera/sound while swapping the subject/person, prefer Mode V2V_GUIDE."
+            f"When video attached and user swaps a person or object, or edits while keeping motion/action/camera/sound, prefer Mode V2V_GUIDE."
         ),
     ]
     if extra:
@@ -287,14 +295,6 @@ def _encode_image_data_uri(path: Path, max_side: int = 1024) -> str:
         im.save(buf, format="JPEG", quality=90)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         return f"data:image/jpeg;base64,{b64}"
-
-
-def _encode_video_data_uri(path: Path) -> str:
-    mime = mimetypes.guess_type(path.name)[0] or "video/mp4"
-    if not mime.startswith("video/"):
-        mime = "video/mp4"
-    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{b64}"
 
 
 def _probe_video(path: Path) -> tuple[int, int, float, float]:
@@ -512,7 +512,7 @@ MODEL_SERVED_STATUS_EVERY_S = 10
 
 
 class VisionLLMClient:
-    """Streams multimodal chat & prompt enhancement through Berth -> llama-server or ninfer-serve."""
+    """Streams multimodal chat & prompt enhancement through Berth -> llama-server."""
 
     def __init__(self, config: LLMConfig, berth: BerthClient) -> None:
         self.config = config
@@ -529,7 +529,6 @@ class VisionLLMClient:
         pic_idx = 0
         vid_idx = 0
         aud_idx = 0
-        use_ninfer = self.config.backend == "ninfer"
 
         for att in attachments:
             kind = att.get("kind", "image")
@@ -546,39 +545,34 @@ class VisionLLMClient:
             elif kind == "audio":
                 aud_idx += 1
                 label = f"<Audio {aud_idx}>"
-                parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}):"})
-                media_notes.append({"label": label, "kind": "audio", "filename": path.name})
+                try:
+                    aud_dur = float(att.get("duration_s") or 0.0)
+                except (TypeError, ValueError):
+                    aud_dur = 0.0
+                dur_tag = f", {aud_dur:.1f}s" if aud_dur > 0 else ""
+                parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}{dur_tag}):"})
+                note: dict[str, Any] = {"label": label, "kind": "audio", "filename": path.name}
+                if aud_dur > 0:
+                    note["duration_s"] = round(aud_dur, 2)
+                media_notes.append(note)
             elif kind == "video":
                 vid_idx += 1
                 label = f"<Video {vid_idx}>"
                 trim_start, trim_end = self._attachment_trim(att)
-                native_inline = use_ninfer and path.stat().st_size <= _NINFER_INLINE_VIDEO_MAX_BYTES
                 range_note = ""
-                if trim_end is not None and not native_inline:
+                if trim_end is not None:
                     range_note = f" [reference trimmed to {trim_start or 0.0:.1f}-{trim_end:.1f}s]"
                 parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}):{range_note}"})
-                if use_ninfer and path.stat().st_size <= _NINFER_INLINE_VIDEO_MAX_BYTES:
-                    v_uri = _encode_video_data_uri(path)
-                    parts.append({"type": "video_url", "video_url": {"url": v_uri}})
-                    media_notes.append(
-                        {
-                            "label": label,
-                            "kind": "video",
-                            "filename": path.name,
-                            "transport": "ninfer_native_video_url",
-                        }
-                    )
-                else:
-                    v_parts, v_meta = extract_glimmer_video_parts(
-                        path,
-                        fps=self.config.video_fps,
-                        max_frames=self.config.video_max_frames,
-                        stamp_every=self.config.glimmer_stamp_every,
-                        start_s=trim_start or 0.0,
-                        end_s=trim_end,
-                    )
-                    parts.extend(v_parts)
-                    media_notes.append({"label": label, "kind": "video", "filename": path.name, **v_meta})
+                v_parts, v_meta = extract_glimmer_video_parts(
+                    path,
+                    fps=self.config.video_fps,
+                    max_frames=self.config.video_max_frames,
+                    stamp_every=self.config.glimmer_stamp_every,
+                    start_s=trim_start or 0.0,
+                    end_s=trim_end,
+                )
+                parts.extend(v_parts)
+                media_notes.append({"label": label, "kind": "video", "filename": path.name, **v_meta})
 
         if text.strip():
             parts.append({"type": "text", "text": text.strip()})
@@ -614,12 +608,55 @@ class VisionLLMClient:
                 sig.append(key)
         return tuple(sig)
 
+    @staticmethod
+    def _format_turn_settings_banner(
+        history: list[dict[str, Any]],
+        turn_settings: dict[str, Any] | None,
+    ) -> str:
+        """Build an authoritative per-turn control header noting any mid-turn UI changes."""
+        if not turn_settings:
+            return ""
+        prev_meta: dict[str, Any] = {}
+        for m in reversed(history):
+            if m.get("role") == "assistant" and isinstance(m.get("h3_meta"), dict) and m["h3_meta"]:
+                prev_meta = m["h3_meta"]
+                break
+
+        def _fmt_change(label: str, cur_val: str, prev_val: Any) -> str:
+            if prev_val is not None and str(prev_val).strip() and str(prev_val).strip() != cur_val:
+                return f"{label}={cur_val} (changed from {prev_val})"
+            return f"{label}={cur_val}"
+
+        mode_s = str(turn_settings.get("mode") or "REF2VA").upper()
+        dur_val = float(turn_settings.get("duration") or 8.0)
+        dur_s = f"{dur_val:g}"
+        prev_dur = prev_meta.get("duration")
+        prev_dur_s = f"{float(prev_dur):g}" if prev_dur is not None else None
+        snapped_s = float(turn_settings.get("snapped_s") or dur_val)
+        snapped_f = int(turn_settings.get("snapped_frames") or 0)
+        ar_s = str(turn_settings.get("aspect_ratio") or "9:16")
+
+        fields = [
+            _fmt_change("Mode", mode_s, prev_meta.get("mode").upper() if prev_meta.get("mode") else None),
+            f"{_fmt_change('Duration', dur_s + 's', (prev_dur_s + 's') if prev_dur_s else None)} (snapped {snapped_s:.2f}s / {snapped_f}f @ 24fps)",
+            _fmt_change("Aspect ratio", ar_s, prev_meta.get("aspect_ratio")),
+        ]
+        if int(turn_settings.get("n_vid") or 0) > 0:
+            fields.append(f"Keep ref audio={'on' if turn_settings.get('use_video_audio', True) else 'off'}")
+        return (
+            "[Studio Settings — authoritative for this turn; apply silently without commenting: "
+            + " | ".join(fields)
+            + "]"
+        )
+
     def build_messages_with_history(
         self,
         sys_prompt: str,
         history: list[dict[str, Any]],
         user_text: str,
         attachments: list[dict[str, Any]] | None = None,
+        *,
+        turn_settings: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Build multi-turn chat messages preserving visual references with stable KV prefixes."""
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
@@ -653,6 +690,7 @@ class VisionLLMClient:
                 "ready-to-render MiniMax H3 prompt strictly following the official guide."
             )
 
+        settings_banner = self._format_turn_settings_banner(history, turn_settings)
         media_notes: list[dict[str, Any]] = []
         if cur_sig and cur_sig != last_injected_sig:
             prompt_text = (
@@ -660,20 +698,22 @@ class VisionLLMClient:
                 if last_injected_sig and effective_text
                 else effective_text
             )
+            if settings_banner:
+                prompt_text = f"{settings_banner}\n{prompt_text}" if prompt_text else settings_banner
             parts, media_notes = self.build_multimodal_user_content(prompt_text, att_list)
             messages.append({"role": "user", "content": parts})
         else:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": effective_text
-                    or "Refine the MiniMax H3 prompt based on the attached reference media and conversation above.",
-                }
+            body_text = (
+                effective_text
+                or "Refine the MiniMax H3 prompt based on the attached reference media and conversation above."
             )
+            if settings_banner:
+                body_text = f"{settings_banner}\n{body_text}"
+            messages.append({"role": "user", "content": body_text})
         return messages, media_notes
 
     def build_chat_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        """Construct OpenAI-compatible Chat Completions payload tailored for llama.cpp or ninfer-serve."""
+        """Construct OpenAI-compatible Chat Completions payload tailored for llama.cpp."""
         effort = (self.config.reasoning_strength or "high").strip().lower()
         payload: dict[str, Any] = {
             "model": self.config.active_model_id(),
@@ -683,14 +723,8 @@ class VisionLLMClient:
             "top_p": self.config.top_p,
             "max_tokens": int(self.config.max_tokens),
             "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"reasoning_strength": effort},
         }
-        if self.config.backend == "ninfer":
-            # ninfer-serve accepts reasoning_effort natively and rejects conflicting enable_thinking
-            if effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
-                effort = "high"
-            payload["reasoning_effort"] = effort
-        else:
-            payload["chat_template_kwargs"] = {"reasoning_strength": effort}
         return payload
 
     async def stream_chat(
@@ -707,13 +741,14 @@ class VisionLLMClient:
         default_megapixels: float | None = None,
         default_steps: int | None = None,
         default_snap: str | None = None,
+        use_video_audio: bool = True,
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Acquire Berth LLM turn and stream reasoning + content deltas as dicts."""
         if cancel_event and cancel_event.is_set():
             yield {"type": "cancelled"}
             return
-        backend_label = "ninfer-serve" if self.config.backend == "ninfer" else "llama.cpp"
+        backend_label = "llama.cpp"
         yield {"type": "status", "message": f"Acquiring Berth GPU lease for {backend_label} ({self.config.active_model_id()})..."}
         turn = await self.berth.acquire_llm_turn()
         model_id = self.config.active_model_id()
@@ -741,6 +776,8 @@ class VisionLLMClient:
             return
 
         att_list = attachments or []
+        snap_mode = str(default_snap or "nearest").lower()
+        snapped_frames, actual_s = snap_h3_duration(default_duration, snap_mode)
         sys_prompt, guide_kind = build_system_prompt(
             preset,
             mode=default_mode,
@@ -750,16 +787,33 @@ class VisionLLMClient:
             custom_system_prompt=custom_system_prompt,
             megapixels=default_megapixels,
             steps=default_steps,
-            h3_snap_mode=default_snap,
+            h3_snap_mode=snap_mode,
+            use_video_audio=use_video_audio,
         )
         yield {
             "type": "status",
             "message": f"Lease active ({turn['mode']} · {backend_label}); guide={guide_kind}, thinking={self.config.reasoning_strength}...",
         }
 
+        turn_settings = {
+            "mode": default_mode,
+            "duration": default_duration,
+            "snapped_s": actual_s,
+            "snapped_frames": snapped_frames,
+            "aspect_ratio": default_aspect_ratio,
+            "use_video_audio": bool(use_video_audio),
+            "n_vid": sum(1 for a in att_list if a.get("kind") == "video"),
+        }
         loop = asyncio.get_running_loop()
         messages, media_notes = await loop.run_in_executor(
-            None, self.build_messages_with_history, sys_prompt, history, user_text, att_list
+            None,
+            lambda: self.build_messages_with_history(
+                sys_prompt,
+                history,
+                user_text,
+                att_list,
+                turn_settings=turn_settings,
+            ),
         )
         if cancel_event and cancel_event.is_set():
             yield {"type": "cancelled"}

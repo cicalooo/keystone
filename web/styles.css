@@ -3015,7 +3015,6 @@ html, body {
   border: 1px solid var(--accent-border);
 }
 .fs-badge.gguf { background: var(--info-soft); color: var(--info-text); border-color: var(--info-border); }
-.fs-badge.ninfer { background: var(--green-soft); color: var(--green-text); border-color: var(--green-border); }
 
 /* Chat Display Segmented Control (Auto / Open / Compact) */
 .chat-display-seg {

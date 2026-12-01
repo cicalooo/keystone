@@ -1,4 +1,4 @@
-"""Berth GPU lease orchestration, dynamic berth.toml generation (llama.cpp + ninfer + ComfyUI), and NVML/RAM telemetry."""
+"""Berth GPU lease orchestration, dynamic berth.toml generation (llama.cpp + ComfyUI), and NVML/RAM telemetry."""
 from __future__ import annotations
 
 import asyncio
@@ -173,54 +173,6 @@ def build_llama_server_command(llm: LLMConfig) -> list[str]:
     return cmd
 
 
-def build_ninfer_serve_command(llm: LLMConfig) -> list[str]:
-    """Build ninfer-serve command line (never passes --request-log-jsonl so prompts stay encrypted)."""
-    ninfer_bin = (
-        resolve_binary(llm.ninfer_serve_bin, ("ninfer-serve", "/usr/local/bin/ninfer-serve"))
-        or llm.ninfer_serve_bin
-        or "ninfer-serve"
-    )
-    cmd = [
-        ninfer_bin,
-        llm.ninfer_model_path,
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(_port_from_url(llm.ninfer_direct_url, 8082)),
-        "--max-context",
-        str(max(2048, int(llm.ninfer_context_length))),
-        "--max-concurrency",
-        "1",
-        "--model-id",
-        llm.effective_ninfer_model_id(),
-        "--kv-headroom-mib",
-        str(max(256, int(llm.ninfer_kv_headroom_mib))),
-        "--host-cache-mib",
-        str(max(0, int(llm.ninfer_host_cache_mib))),
-    ]
-    effort = (llm.reasoning_strength or "high").strip().lower()
-    if effort == "none":
-        cmd.append("--no-thinking")
-    else:
-        if effort not in ("minimal", "low", "medium", "high", "xhigh", "max"):
-            effort = "high"
-        cmd += ["--default-reasoning-effort", effort]
-
-    kv_dt = (llm.ninfer_kv_dtype or "auto").strip().lower()
-    if kv_dt and kv_dt != "auto":
-        cmd += ["--kv-dtype", kv_dt]
-
-    if llm.ninfer_vision:
-        cmd.append("--vision")
-        res = (llm.ninfer_vision_residency or "overlay").strip().lower()
-        if res not in ("resident", "overlay", "cpu"):
-            res = "overlay"
-        cmd += ["--vision-residency", res]
-        if int(llm.ninfer_vision_max_merged) >= 64:
-            cmd += ["--vision-max-merged", str(int(llm.ninfer_vision_max_merged))]
-    return cmd
-
-
 def build_comfyui_command(config: PipelineConfig) -> list[str]:
     comfy_root = Path(config.comfy.comfy_root)
     venv_py = KEYSTONE_ROOT_DEFAULT / ".venv" / "bin" / "python"
@@ -253,7 +205,7 @@ def build_comfyui_command(config: PipelineConfig) -> list[str]:
 
 
 def generate_berth_toml(config: PipelineConfig) -> str:
-    """Render keystone's managed Berth configuration covering llama.cpp, ninfer-serve, and ComfyUI."""
+    """Render keystone's managed Berth configuration covering llama.cpp and ComfyUI."""
     llm = config.llm
     berth = config.berth
     gw_listen = berth.gateway_url.replace("http://", "").replace("https://", "").rstrip("/")
@@ -307,26 +259,7 @@ def generate_berth_toml(config: PipelineConfig) -> str:
             ]
         lines += [f"drain_slots = {_toml_str(llm.direct_url)}", ""]
 
-    # 2. ninfer-serve engine (when ninfer-serve is on PATH and a valid .ninfer artifact is configured)
-    ninfer_bin = resolve_binary(llm.ninfer_serve_bin, ("ninfer-serve", "/usr/local/bin/ninfer-serve"))
-    if ninfer_bin and llm.ninfer_model_path and Path(llm.ninfer_model_path).is_file():
-        ncmd = build_ninfer_serve_command(llm)
-        nid = llm.effective_ninfer_model_id()
-        n_mib = max(2048, int((Path(llm.ninfer_model_path).stat().st_size / (1024 ** 2)) + 2600))
-        lines += [
-            "[[engine]]",
-            f"name = {_toml_str(berth.ninfer_engine_name)}",
-            'type = "ninfer"',
-            f"url = {_toml_str(llm.ninfer_direct_url)}",
-            f"start = {_toml_str_list(ncmd)}",
-            f"serves = [{_toml_str(nid)}]",
-            'priority = "foreground"',
-            f"needs_mib = {min(22000, n_mib)}",
-            f"prefetch = [{_toml_str(str(Path(llm.ninfer_model_path).parent))}]",
-            "",
-        ]
-
-    # 3. Bundled keystone ComfyUI engine
+    # 2. Bundled keystone ComfyUI engine
     comfy_cmd = build_comfyui_command(config)
     lines += [
         "[[engine]]",
@@ -388,7 +321,7 @@ def validate_berth_toml(berth_bin: str, toml_path: str | Path) -> tuple[bool, st
 
 
 class BerthClient:
-    """Coordinates GPU leasing between llama.cpp, ninfer-serve, and ComfyUI via Berth (with local fallback)."""
+    """Coordinates GPU leasing between llama.cpp and ComfyUI via Berth (with local fallback)."""
 
     def __init__(self, pipeline_config: PipelineConfig) -> None:
         self.pipeline_config = pipeline_config
@@ -402,8 +335,6 @@ class BerthClient:
         self._session: aiohttp.ClientSession | None = None
 
     def active_llm_engine_name(self) -> str:
-        if self.llm_config.backend == "ninfer":
-            return self.config.ninfer_engine_name
         return self.config.llamacpp_engine_name
 
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -519,11 +450,7 @@ class BerthClient:
         active_path = Path(self.llm_config.active_model_path()) if self.llm_config.active_model_path() else Path("")
         mmproj_path = Path(self.llm_config.mmproj_path) if self.llm_config.mmproj_path else Path("")
         w_gib = (active_path.stat().st_size / GIB) if (str(active_path) and active_path.is_file()) else 11.94
-        m_gib = (
-            0.0
-            if self.llm_config.backend == "ninfer"
-            else ((mmproj_path.stat().st_size / GIB) if (str(mmproj_path) and mmproj_path.is_file()) else 0.0)
-        )
+        m_gib = (mmproj_path.stat().st_size / GIB) if (str(mmproj_path) and mmproj_path.is_file()) else 0.0
         eff_card_gib = (
             float(gpu["total_gb"])
             if hw.profile == "auto" and gpu.get("available") and float(gpu.get("total_gb") or 0) > 0
@@ -533,9 +460,9 @@ class BerthClient:
             weights_gib=w_gib,
             mmproj_gib=m_gib,
             context_len=self.llm_config.active_context_length(),
-            kv_type=self.llm_config.kv_cache_type if self.llm_config.backend == "llamacpp" else "q8_0",
-            cpu_embed=self.llm_config.cpu_embed if self.llm_config.backend == "llamacpp" else False,
-            cpu_mmproj=self.llm_config.cpu_mmproj if self.llm_config.backend == "llamacpp" else False,
+            kv_type=self.llm_config.kv_cache_type,
+            cpu_embed=self.llm_config.cpu_embed,
+            cpu_mmproj=self.llm_config.cpu_mmproj,
             card_gib=eff_card_gib,
         )
 
@@ -589,9 +516,6 @@ class BerthClient:
     def build_llama_server_command(self) -> list[str]:
         return build_llama_server_command(self.llm_config)
 
-    def build_ninfer_serve_command(self) -> list[str]:
-        return build_ninfer_serve_command(self.llm_config)
-
     async def _is_direct_llm_healthy(self, url: str | None = None) -> bool:
         base = (url or self.llm_config.active_direct_url()).rstrip("/")
         try:
@@ -603,7 +527,7 @@ class BerthClient:
 
     async def stop_llm(self, engine_name: str | None = None) -> dict[str, Any]:
         """Stop/drain active LLM engine(s) via Berth gateway or managed fallback process."""
-        targets = [engine_name] if engine_name else [self.config.llamacpp_engine_name, self.config.ninfer_engine_name]
+        targets = [engine_name] if engine_name else [self.config.llamacpp_engine_name]
         stopped_any = False
         if await self.is_gateway_reachable():
             sess = await self._get_session()
@@ -778,10 +702,10 @@ class BerthClient:
         return False
 
     async def acquire_llm_turn(self) -> dict[str, Any]:
-        """Ensure ComfyUI is parked and active LLM backend (llama.cpp or ninfer) is ready."""
+        """Ensure ComfyUI is parked and llama.cpp is ready."""
         async with self._turn_lock:
             engine_name = self.active_llm_engine_name()
-            backend = self.llm_config.backend
+            backend = "llamacpp"
 
             if await self.is_gateway_reachable():
                 if not await self._engine_holds_active_lease(engine_name):
@@ -818,14 +742,14 @@ class BerthClient:
                         f"Selected {backend} model file does not exist: {model_path!r}. "
                         "Open Folders / Model Stores to pick a valid model."
                     )
-                min_free = 10.0 if backend == "ninfer" else self.config.min_free_gib_for_llm
+                min_free = self.config.min_free_gib_for_llm
                 vram_check = await self.wait_vram_free(min_free)
                 if not vram_check["ok"]:
                     raise RuntimeError(
                         f"Insufficient free VRAM for {backend}: "
                         f"{vram_check['free_gb']:.2f} GiB free < {min_free:.2f} GiB required."
                     )
-                cmd = self.build_ninfer_serve_command() if backend == "ninfer" else self.build_llama_server_command()
+                cmd = self.build_llama_server_command()
                 LOGGER.info("Starting fallback %s server: %s", backend, " ".join(cmd))
                 self._managed_llm_proc = await asyncio.create_subprocess_exec(
                     *cmd,

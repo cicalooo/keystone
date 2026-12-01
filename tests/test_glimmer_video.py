@@ -256,3 +256,70 @@ def test_multimodal_labels_trimmed_range(tmp_path):
     assert "[reference trimmed to 0.5-2.5s]" in parts[0]["text"]
     assert notes and notes[0]["trimmed"] is True
     assert notes[0]["trim_start"] == 0.5
+
+
+def test_h3_contracts_cover_all_scenarios_and_midturn_settings(tmp_path):
+    from pipeline.config import LLMConfig
+    from pipeline.vision_llm import VisionLLMClient, build_system_prompt
+
+    sys_p, kind = build_system_prompt(
+        "auto_official",
+        mode="V2V_GUIDE",
+        duration=10.0,
+        aspect_ratio="16:9",
+        attachments=[{"kind": "video", "path": "clip.mp4"}, {"kind": "audio", "path": "bgm.wav"}],
+        h3_snap_mode="down",
+        use_video_audio=False,
+    )
+    assert kind == "ref"
+    for marker in (
+        "Pure Text-to-Video",
+        "First-Frame / Keyframe Anchor",
+        "Video Keyframe Extension / Continuation",
+        "Video Editing",
+        "Object Swap",
+        "Person Swap",
+        "Audio References",
+        "Keep ref audio=off",
+    ):
+        assert marker in sys_p
+
+    # Mid-turn setting change banner injects authoritative changes without altering static guide prefix
+    client = VisionLLMClient(LLMConfig(), berth=None)  # type: ignore[arg-type]
+    history = [
+        {"role": "user", "content": "Make a desert sunset"},
+        {
+            "role": "assistant",
+            "content": "Mode: T2VA\nDuration: 5 seconds | Aspect ratio: 16:9\n```prompt\n...\n```",
+            "h3_meta": {"mode": "T2VA", "duration": 5, "aspect_ratio": "16:9"},
+        },
+    ]
+    msgs, _ = client.build_messages_with_history(
+        sys_p,
+        history,
+        "Now add rain.",
+        turn_settings={
+            "mode": "T2VA",
+            "duration": 10.0,
+            "snapped_s": 9.83,
+            "snapped_frames": 236,
+            "aspect_ratio": "9:16",
+            "use_video_audio": True,
+            "n_vid": 0,
+        },
+    )
+    last_user = msgs[-1]["content"]
+    assert "[Studio Settings — authoritative for this turn; apply silently without commenting:" in last_user
+    assert "Duration=10s (changed from 5s)" in last_user
+    assert "Aspect ratio=9:16 (changed from 16:9)" in last_user
+    assert "Now add rain." in last_user
+
+    # Audio attachment carries duration_s when available
+    wav = tmp_path / "voice.wav"
+    wav.write_bytes(b"RIFF....WAVE")
+    aparts, anotes = client.build_multimodal_user_content(
+        "Use this voice",
+        [{"id": "a1", "kind": "audio", "filename": "voice.wav", "path": str(wav), "duration_s": 4.2}],
+    )
+    assert aparts[0] == {"type": "text", "text": "<Audio 1> (voice.wav, 4.2s):"}
+    assert anotes[0]["duration_s"] == 4.2

@@ -168,6 +168,39 @@ class StudioStore:
             self._enforce_file_perms()
         return migrated_fields
 
+    def reencrypt_all(self) -> int:
+        """Decrypt and re-encrypt all protected fields under the current active DEK, then VACUUM."""
+        if not self.vault.is_unlocked:
+            raise VaultLockedError("Cannot re-encrypt rows while vault is locked.")
+        specs = (
+            ("conversations", ("title", "ref_attachments_json")),
+            ("messages", ("content", "reasoning", "h3_meta_json", "attachments_json", "metrics_json")),
+            ("jobs", ("workflow_json", "meta_json", "outputs_json", "error")),
+            ("attachments", ("filename",)),
+        )
+        reencrypted = 0
+        for table, columns in specs:
+            col_sql = ", ".join(columns)
+            rows = self._conn.execute(f"SELECT id, {col_sql} FROM {table}").fetchall()
+            for r in rows:
+                row_id = str(r["id"])
+                updates: dict[str, str] = {}
+                for col in columns:
+                    val = r[col]
+                    if isinstance(val, str) and val:
+                        pt = self._dec(table, row_id, col, val, allow_plaintext=True)
+                        updates[col] = self._enc(table, row_id, col, pt)
+                        reencrypted += 1
+                if updates:
+                    set_sql = ", ".join(f"{k} = ?" for k in updates)
+                    self._conn.execute(f"UPDATE {table} SET {set_sql} WHERE id = ?", (*updates.values(), row_id))
+        if reencrypted > 0:
+            self._conn.commit()
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._conn.execute("VACUUM")
+            self._enforce_file_perms()
+        return reencrypted
+
     # ---------- Conversations ----------
 
     def _hydrate_conversation(self, row: sqlite3.Row) -> dict[str, Any]:

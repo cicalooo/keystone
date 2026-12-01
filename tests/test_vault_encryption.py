@@ -323,14 +323,74 @@ def test_metrics_and_outputs_encrypted_at_rest(tmp_path):
         assert msg["metrics"] == {"tok": "SECRET_METRICS_123"}
         raw = (tmp_path / "studio.db").read_bytes()
         assert b"SECRET_METRICS_123" not in raw
-        jid = st.create_job(
+        created_job = st.create_job(
             prompt_id="p9", conversation_id=conv["id"], message_id=msg["id"],
             aspect_ratio="9:16", duration=5.0, mode="T2VA",
             attention_preset="curveattn_vsa_chunked", cache_preset="off",
         )
         st.update_job_by_prompt_id("p9", outputs=[{"kind": "video", "tag": "SECRET_OUTPUT_456"}])
-        job = st.get_job(jid)
-        assert job["outputs"] == [{"kind": "video", "tag": "SECRET_OUTPUT_456"}]
+        job = st.get_job(created_job["id"])
+        assert job is not None and job["outputs"] == [{"kind": "video", "tag": "SECRET_OUTPUT_456"}]
         assert b"SECRET_OUTPUT_456" not in (tmp_path / "studio.db").read_bytes()
     finally:
         st.close()
+
+
+def test_vault_rotate_reencrypts_store_and_survives_relock(tmp_path):
+    kr = MemoryKeyring()
+    vault_file = tmp_path / "vault.json"
+    db_file = tmp_path / "studio.db"
+    vault = VaultManager(vault_file, keyring=kr)
+    st = StudioStore(db_file, vault=vault)
+    try:
+        conv = st.create_conversation(title="ROTATE_TITLE_XYZ")
+        msg = st.add_message(
+            conv["id"],
+            "assistant",
+            "ROTATE_PROMPT_XYZ",
+            reasoning="ROTATE_THINK_XYZ",
+            metrics={"tok": 42},
+        )
+        att = st.save_attachment(
+            {
+                "filename": "ROTATE_ATT_XYZ.png",
+                "kind": "image",
+                "mime": "image/png",
+                "path": "/tmp/fake.png",
+            }
+        )
+        job = st.create_job(
+            prompt_id="p_rot",
+            conversation_id=conv["id"],
+            message_id=msg["id"],
+            aspect_ratio="16:9",
+            duration=5.0,
+            mode="T2VA",
+            attention_preset="curveattn_vsa_chunked",
+            cache_preset="off",
+            workflow={"prompt": "ROTATE_WF_XYZ"},
+        )
+        old_dek_id = vault.dek_id
+        new_dek_id = vault.rotate_dek()
+        assert new_dek_id != old_dek_id
+        count = st.reencrypt_all()
+        assert count >= 8
+    finally:
+        st.close()
+
+    # Fresh VaultManager + StudioStore after lock/unlock must read everything cleanly
+    vault2 = VaultManager(vault_file, keyring=kr)
+    st2 = StudioStore(db_file, vault=vault2)
+    try:
+        assert vault2.dek_id == new_dek_id
+        assert st2.get_conversation(conv["id"])["title"] == "ROTATE_TITLE_XYZ"
+        msgs = st2.list_messages(conv["id"])
+        assert msgs[0]["content"] == "ROTATE_PROMPT_XYZ"
+        assert msgs[0]["reasoning"] == "ROTATE_THINK_XYZ"
+        assert st2.get_attachment(att["id"])["filename"] == "ROTATE_ATT_XYZ.png"
+        assert st2.get_job(job["id"])["workflow"]["prompt"] == "ROTATE_WF_XYZ"
+        raw = db_file.read_bytes()
+        for needle in (b"ROTATE_TITLE_XYZ", b"ROTATE_PROMPT_XYZ", b"ROTATE_THINK_XYZ", b"ROTATE_ATT_XYZ.png", b"ROTATE_WF_XYZ"):
+            assert needle not in raw
+    finally:
+        st2.close()

@@ -125,6 +125,30 @@ def _make_media_thumbnail(src: Path, thumb_dest: Path, kind: str) -> tuple[int, 
             )
         except Exception:
             pass
+    elif kind == "audio":
+        ffprobe = shutil.which("ffprobe") or "/usr/bin/ffprobe"
+        try:
+            res = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "json",
+                    str(src),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                info = json.loads(res.stdout)
+                dur = float((info.get("format") or {}).get("duration") or 0.0)
+        except Exception:
+            pass
     return w, h, dur
 
 
@@ -642,10 +666,16 @@ class StudioServer:
             return denied
         try:
             new_id = self.vault.rotate_dek()
+            reencrypted = self.store.reencrypt_all()
         except VaultError as exc:
             return web.json_response({"ok": False, "error": str(exc), "vault": self.vault.status()}, status=503)
-        LOGGER.info("[vault] DEK rotated (dek_id=%s)", new_id)
-        return web.json_response({"ok": True, "dek_id": new_id, "vault": self.vault.status()})
+        LOGGER.info("[vault] DEK rotated (dek_id=%s, reencrypted_fields=%d)", new_id, reencrypted)
+        return web.json_response({
+            "ok": True,
+            "dek_id": new_id,
+            "reencrypted_fields": reencrypted,
+            "vault": self.vault.status(),
+        })
 
     async def handle_bootstrap(self, request: web.Request) -> web.Response:
         denied = self._check_stream_access(request, require_token_header=True, require_unlocked=False)
@@ -964,9 +994,21 @@ class StudioServer:
             mode = "REF2VA"
         elif not attachments and mode in ("REF2VA", "I2VA", "V2V_GUIDE"):
             mode = "T2VA"
+        use_video_audio = bool(body.get("use_video_audio", cfg.generation.use_video_audio))
         has_video_ref = any(a.get("kind") == "video" for a in attachments)
         if mode == "REF2VA" and has_video_ref:
-            if re.search(r"(same|keep|retain|preserve).{0,40}(motion|action|camera|pose|move|rhythm|sound|audio)|swap|replace|change .{0,20}(subject|person|face|man|woman|character|outfit|clothes)", user_text.lower()):
+            low_txt = user_text.lower()
+            wants_swap_or_pin = bool(
+                re.search(
+                    r"(same|keep|retain|preserve).{0,40}(motion|action|camera|pose|move|rhythm|sound|audio)"
+                    r"|(swap|replace|change)\b.{0,28}\b(subject|person|face|man|woman|character|outfit|clothes|object|item|prop|product|car|vehicle|bottle|phone|bag|weapon|animal|pet)",
+                    low_txt,
+                )
+            )
+            pure_extend = bool(
+                re.search(r"\b(extend|continue|continuation|after this clip)\b", low_txt)
+            ) and not wants_swap_or_pin
+            if wants_swap_or_pin and not pure_extend:
                 mode = "V2V_GUIDE"
 
         self.store.update_conversation(cid, h3_mode=mode, preset=preset)
@@ -1000,7 +1042,10 @@ class StudioServer:
             self._active_chat_cancel = None
             return resp
 
-        LOGGER.info("[llm] Chat | mode=%s preset=%s refs=%d dur=%gs ar=%s mp=%s steps=%s snap=%s", mode, preset, len(attachments), duration, aspect_ratio, megapixels, steps, h3_snap)
+        LOGGER.info(
+            "[llm] Chat | mode=%s preset=%s refs=%d dur=%gs ar=%s mp=%s steps=%s snap=%s keep_audio=%s",
+            mode, preset, len(attachments), duration, aspect_ratio, megapixels, steps, h3_snap, use_video_audio,
+        )
         try:
             async for ev in self.pipeline.enhance_prompt(
                 history=history,
@@ -1013,6 +1058,7 @@ class StudioServer:
                 default_megapixels=megapixels,
                 default_steps=steps,
                 default_snap=h3_snap,
+                use_video_audio=use_video_audio,
                 cancel_event=cancel_ev,
             ):
                 if ev["type"] == "done":
@@ -1099,7 +1145,7 @@ class StudioServer:
                         video_trims[str(a["path"])] = [max(0.0, ws), we]
         req = H3GenerationRequest(
             prompt=str(body.get("prompt") or "").strip(),
-            mode=str(body.get("mode") or ("REF2VA" if (ref_images or ref_videos) else "T2VA")),
+            mode=str(body.get("mode") or ("REF2VA" if (ref_images or ref_videos or ref_audios) else "T2VA")),
             duration=round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2),
             h3_snap_mode=body.get("h3_snap_mode") or cfg.generation.h3_snap_mode,
             aspect_ratio=raw_ar,
@@ -1520,7 +1566,6 @@ class StudioServer:
                     continue
                 sub_names: set[str] = set()
                 gguf_cnt = 0
-                ninfer_cnt = 0
                 try:
                     for idx, item in enumerate(child.iterdir()):
                         if idx >= 80:
@@ -1528,11 +1573,8 @@ class StudioServer:
                         if item.is_dir():
                             sub_names.add(item.name.lower())
                         else:
-                            suf = item.suffix.lower()
-                            if suf == ".gguf":
+                            if item.suffix.lower() == ".gguf":
                                 gguf_cnt += 1
-                            elif suf == ".ninfer":
-                                ninfer_cnt += 1
                 except OSError:
                     pass
                 entries.append(
@@ -1542,7 +1584,6 @@ class StudioServer:
                         "is_dir": True,
                         "comfy_hint": bool(sub_names & comfy_markers),
                         "gguf_count": gguf_cnt,
-                        "ninfer_count": ninfer_cnt,
                     }
                 )
             except OSError:
@@ -1605,10 +1646,13 @@ class StudioServer:
             return deny
         body = await request.json()
         llm = self.pipeline.config.llm
-        backend = str(body.get("backend") or llm.backend).strip().lower()
-        if backend not in ("llamacpp", "ninfer"):
-            return web.json_response({"error": f"Unsupported LLM backend: {backend}"}, status=400)
-        llm.backend = backend
+        backend = str(body.get("backend") or "llamacpp").strip().lower()
+        if backend != "llamacpp":
+            return web.json_response(
+                {"error": f"Unsupported LLM backend: {backend}. Only 'llamacpp' is supported."},
+                status=400,
+            )
+        llm.backend = "llamacpp"
 
         for key in (
             "model_path",
@@ -1616,34 +1660,20 @@ class StudioServer:
             "model_alias",
             "kv_cache_type",
             "reasoning_strength",
-            "ninfer_serve_bin",
-            "ninfer_model_path",
-            "ninfer_model_id",
-            "ninfer_kv_dtype",
-            "ninfer_vision_residency",
         ):
             if key in body and body[key] is not None:
                 setattr(llm, key, str(body[key]))
-        for key in (
-            "context_length",
-            "max_tokens",
-            "ninfer_context_length",
-            "ninfer_vision_max_merged",
-            "ninfer_kv_headroom_mib",
-            "ninfer_host_cache_mib",
-        ):
+        for key in ("context_length", "max_tokens"):
             if key in body and body[key] is not None:
                 setattr(llm, key, int(body[key]))
-        for key in ("cpu_embed", "cpu_mmproj", "ninfer_vision"):
+        for key in ("cpu_embed", "cpu_mmproj"):
             if key in body and body[key] is not None:
                 setattr(llm, key, bool(body[key]))
         if "video_fps" in body and body["video_fps"] is not None:
             llm.video_fps = float(body["video_fps"])
 
-        if backend == "llamacpp" and body.get("model_path") and not body.get("model_alias"):
+        if body.get("model_path") and not body.get("model_alias"):
             llm.model_alias = Path(llm.model_path).stem.lower().replace(" ", "-")
-        if backend == "ninfer" and body.get("ninfer_model_path") and not body.get("ninfer_model_id"):
-            llm.ninfer_model_id = Path(llm.ninfer_model_path).stem.lower().replace(" ", "-")
 
         self.pipeline.refresh_models()
         self.pipeline.save_config()
@@ -1737,6 +1767,7 @@ def create_app(
     app.router.add_get("/api/models", srv.handle_refresh_models)
     app.router.add_get("/api/fs/browse", srv.handle_fs_browse)
     app.router.add_post("/api/model-stores", srv.handle_update_model_stores)
+    app.router.add_post("/api/llm/apply", srv.handle_apply_llm)
     app.router.add_post("/api/settings", srv.handle_update_settings)
     app.router.add_get("/api/settings", srv.handle_get_settings)
     app.router.add_post("/api/vault/rotate", srv.handle_vault_rotate)

@@ -467,7 +467,23 @@ def test_keep_reference_audio_and_audio_refs_wire_into_graph():
         aspect_ratio="16:9",
         attention_preset="dense_kitchen",
         ref_videos=["glimmer_studio/clip1.mp4"],
+        use_video_audio=False,
     )
     graph_off, _ = build_h3_workflow(req_off, cfg)
     enc_off = next(n for n in graph_off.values() if n["class_type"] == "KeystoneReferenceEncodes")
     assert enc_off["inputs"]["ref_video_use_own_audio"] is False
+
+    # Audio-only REF2VA wires LoadAudio cleanly and does not claim video-own-audio
+    req_aud_only = H3GenerationRequest(
+        prompt="Narrate to <Audio 1>.",
+        mode="REF2VA",
+        duration=5.0,
+        aspect_ratio="16:9",
+        attention_preset="dense_kitchen",
+        ref_audios=["glimmer_studio/voice.wav"],
+    )
+    graph_aud, _ = build_h3_workflow(req_aud_only, cfg)
+    assert _validate_subset(graph_aud) == []
+    enc_aud = next(n for n in graph_aud.values() if n["class_type"] == "KeystoneReferenceEncodes")
+    assert enc_aud["inputs"]["ref_video_use_own_audio"] is False
+    assert "ref_audios.ref_audio_1" in enc_aud["inputs"]

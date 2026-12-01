@@ -157,7 +157,7 @@ const state = {
 const $ = (id) => document.getElementById(id);
 
 let streamToken = document.querySelector('meta[name="keystone-stream-token"]')?.getAttribute("content") || "";
-if (streamToken === "__GLIMMER_STREAM_TOKEN__") streamToken = "";
+if (streamToken === "__KEYSTONE_STREAM_TOKEN__") streamToken = "";
 let vaultUnlocked = true;
 
 function authHeaders(extra = {}) {
@@ -1237,15 +1237,17 @@ function renderAttachments() {
   const hasVid = state.attachments.some((a) => a.kind === "video");
   const header = document.createElement("div");
   header.className = "ref-tray-header";
-  const roleLabel = state.mode === "I2VA"
-    ? "I2VA: First / Last Frame Anchor (click to switch)"
-    : (state.mode === "V2V_GUIDE"
-      ? "V2V_GUIDE: Motion Guide + Refs (click for REF2VA)"
+  const roleLabel = hasVid
+    ? (state.mode === "V2V_GUIDE"
+      ? "V2V_GUIDE: Motion/Camera Guide (click for REF2VA)"
+      : "REF2VA: Video/Subject Ref (click for V2V_GUIDE)")
+    : (state.mode === "I2VA"
+      ? "I2VA: First / Last Frame Anchor (click for REF2VA)"
       : "REF2VA: <Picture i> Subject/Scene Refs (click for I2VA)");
   header.innerHTML = `
     <span>Pinned references (${state.attachments.length}) · kept across chat turns</span>
-    ${hasImg && !hasVid ? `<button class="ref-role-pill" id="btn-toggle-ref-role" title="Switch how attached reference images are used">${escapeHtml(roleLabel)}</button>` : ""}
-    ${state.attachments.some((a) => a.kind === "video") ? `<button class="ref-role-pill" id="btn-toggle-ref-audio" title="Keep the original reference video audio instead of generating new audio · on by default for video">${state.useVideoAudio ? "✓ Keep ref audio" : "Keep ref audio"}</button>` : ""}
+    ${hasVid || hasImg ? `<button class="ref-role-pill" id="btn-toggle-ref-role" title="Switch how attached references are used">${escapeHtml(roleLabel)}</button>` : ""}
+    ${hasVid ? `<button class="ref-role-pill" id="btn-toggle-ref-audio" title="Keep the original reference video audio instead of generating new audio · on by default for video">${state.useVideoAudio ? "✓ Keep ref audio" : "Keep ref audio"}</button>` : ""}
     <button class="ref-clear-btn" id="btn-clear-refs" title="Remove all pinned references">Clear refs</button>
   `;
   strip.appendChild(header);
@@ -1260,17 +1262,28 @@ function renderAttachments() {
   const roleBtn = header.querySelector("#btn-toggle-ref-role");
   if (roleBtn) {
     roleBtn.addEventListener("click", () => {
-      state.mode = state.mode === "I2VA" ? "REF2VA" : "I2VA";
+      if (hasVid) {
+        state.mode = state.mode === "V2V_GUIDE" ? "REF2VA" : "V2V_GUIDE";
+      } else {
+        state.mode = state.mode === "I2VA" ? "REF2VA" : "I2VA";
+      }
       $("pipe-mode").value = state.mode;
       renderAttachments();
+      updatePipelineSummaries();
       syncConversationMeta({ h3_mode: state.mode });
       scheduleAutoSave(true);
     });
   }
   header.querySelector("#btn-clear-refs").addEventListener("click", () => {
     state.attachments = [];
+    if (state.mode !== "T2VA") {
+      state.mode = "T2VA";
+      $("pipe-mode").value = "T2VA";
+    }
     renderAttachments();
-    syncConversationMeta({ ref_attachments: [] });
+    updatePipelineSummaries();
+    syncConversationMeta({ ref_attachments: [], h3_mode: state.mode });
+    scheduleAutoSave(true);
   });
 
   let picN = 0;
@@ -1306,8 +1319,14 @@ function renderAttachments() {
     if (trimBtn) trimBtn.addEventListener("click", () => openTrimModal(att.id));
     chip.querySelector(".composer-att-rm").addEventListener("click", () => {
       state.attachments.splice(idx, 1);
+      if (!state.attachments.length && state.mode !== "T2VA") {
+        state.mode = "T2VA";
+        $("pipe-mode").value = "T2VA";
+        scheduleAutoSave(true);
+      }
       renderAttachments();
-      syncConversationMeta({ ref_attachments: state.attachments });
+      updatePipelineSummaries();
+      syncConversationMeta({ ref_attachments: state.attachments, h3_mode: state.mode });
     });
     strip.appendChild(chip);
   });
@@ -1330,6 +1349,7 @@ function pinAttachmentToTray(att) {
       scheduleAutoSave(true);
     }
     renderAttachments();
+    updatePipelineSummaries();
     syncConversationMeta({ ref_attachments: state.attachments, h3_mode: state.mode });
   }
 }
@@ -1802,7 +1822,7 @@ function renderChat() {
     thread.innerHTML = `
       <div class="empty-state">
         <div class="empty-title">keystone</div>
-        <div class="empty-sub">llama.cpp / ninfer-serve ⇄ Berth GPU Broker ⇄ Bundled ComfyUI (Keystone Nodes)</div>
+        <div class="empty-sub">llama.cpp ⇄ Berth GPU Broker ⇄ Bundled ComfyUI (Keystone Nodes)</div>
         <div class="empty-hint">
           Attach images, videos, or audio via <b>Media</b> (or drop / paste below). Your active LLM analyzes them in <b>thinking</b> as <code>&lt;Picture i&gt;</code> / <code>&lt;Video k&gt;</code> and crafts MiniMax H3 prompts across multi-turn chat.
         </div>
@@ -2172,6 +2192,7 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
     megapixels: state.megapixels,
     steps: state.steps,
     h3_snap_mode: state.h3SnapMode || "nearest",
+    use_video_audio: !!state.useVideoAudio,
   };
 
   const thread = $("chat-thread");
@@ -2346,6 +2367,13 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
   }
 
   if (state.activeConvId && !streamError && !streamCancelled) {
+    const resolvedMode = assistantEvent?.parsed?.mode;
+    if (resolvedMode && resolvedMode !== state.mode) {
+      state.mode = resolvedMode;
+      if ($("pipe-mode")) $("pipe-mode").value = resolvedMode;
+      renderAttachments();
+      updatePipelineSummaries();
+    }
     await refreshConversations();
     await selectConversation(state.activeConvId);
     if (autoGenerate && assistantEvent?.message) {
@@ -3259,6 +3287,22 @@ function wireUI() {
       btn.disabled = false;
     }
   });
+  $("btn-vault-rotate")?.addEventListener("click", async () => {
+    const btn = $("btn-vault-rotate");
+    const statusEl = $("vault-rotate-status");
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = "Rotating DEK & re-encrypting database…";
+    try {
+      const res = await api("/api/vault/rotate", { method: "POST" });
+      if (statusEl) {
+        statusEl.textContent = `Rotated (key ${res.dek_id || "ok"} · ${res.reencrypted_fields ?? 0} fields re-encrypted)`;
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Rotation failed: ${err.message}`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
 
   // Composer controls
   $("preset-select").addEventListener("change", (e) => {
@@ -3497,32 +3541,21 @@ init().catch((err) => console.error("keystone init failed:", err));
 // ==================== keystone Model Stores, LLM Switcher & Folder Picker ====================
 let _fsCurrentPath = "";
 let _fsTargetKind = "comfy"; // "comfy" | "llm"
-let _selectedBackend = "llamacpp";
 
 function shortLlmName(p) {
   if (!p) return "none";
   const base = String(p).split("/").pop() || p;
-  return base.replace(/\.(gguf|ninfer)$/i, "");
+  return base.replace(/\.gguf$/i, "");
 }
 
 function updateSidebarLlmBadge() {
   if (!state.bootstrap?.config?.llm) return;
   const llm = state.bootstrap.config.llm;
-  const be = llm.backend === "ninfer" ? "ninfer" : "llama.cpp";
-  const mPath = llm.backend === "ninfer" ? llm.ninfer_model_path : llm.model_path;
-  const shortText = `${be} · ${shortLlmName(mPath)}`;
+  const shortText = `llama.cpp · ${shortLlmName(llm.model_path)}`;
   const sum = $("summary-llm");
   if (sum) {
     sum.textContent = shortText;
   }
-}
-
-function setLlmBackendTab(backend) {
-  _selectedBackend = backend === "ninfer" ? "ninfer" : "llamacpp";
-  $("btn-backend-llamacpp")?.classList.toggle("active", _selectedBackend === "llamacpp");
-  $("btn-backend-ninfer")?.classList.toggle("active", _selectedBackend === "ninfer");
-  $("llm-pane-llamacpp")?.classList.toggle("hidden", _selectedBackend !== "llamacpp");
-  $("llm-pane-ninfer")?.classList.toggle("hidden", _selectedBackend !== "ninfer");
 }
 
 function renderDirList(elId, dirs, kind) {
@@ -3592,30 +3625,19 @@ function renderModelStoresModal() {
 
   const be = disc.backends || {};
   const lcOk = Boolean(be.llamacpp?.available);
-  const nfOk = Boolean(be.ninfer?.available);
   if ($("dot-bin-llamacpp")) $("dot-bin-llamacpp").className = `dot ${lcOk ? "dot-green" : "dot-amber"}`;
-  if ($("dot-bin-ninfer")) $("dot-bin-ninfer").className = `dot ${nfOk ? "dot-green" : "dot-amber"}`;
   if ($("llm-bin-status")) {
-    $("llm-bin-status").textContent = `llama-server: ${be.llamacpp?.binary || "not found"} | ninfer-serve: ${be.ninfer?.binary || "not found on PATH"}`;
+    $("llm-bin-status").textContent = `llama-server: ${be.llamacpp?.binary || "not found"}`;
   }
 
-  setLlmBackendTab(llm.backend || "llamacpp");
   fillSelectWithItems("sel-gguf-model", disc.llm_gguf_items || [], llm.model_path || "");
   fillSelectWithItems("sel-mmproj-model", disc.mmproj_items || [], llm.mmproj_path || "", "None (text-only)");
-  fillSelectWithItems("sel-ninfer-model", disc.ninfer_items || [], llm.ninfer_model_path || "");
 
-  if ($("llm-ctx-lc")) $("llm-ctx-lc").value = llm.context_length ?? 65536;
+  if ($("llm-ctx-lc")) $("llm-ctx-lc").value = llm.context_length ?? 32768;
   if ($("llm-kv-lc")) $("llm-kv-lc").value = llm.kv_cache_type || "q8_0";
   if ($("llm-think-lc")) $("llm-think-lc").value = llm.reasoning_strength || "high";
   if ($("llm-cpu-embed-lc")) $("llm-cpu-embed-lc").checked = Boolean(llm.cpu_embed);
   if ($("llm-cpu-mmproj-lc")) $("llm-cpu-mmproj-lc").checked = Boolean(llm.cpu_mmproj);
-
-  if ($("llm-ctx-nf")) $("llm-ctx-nf").value = llm.ninfer_context_length ?? 32768;
-  if ($("llm-kv-nf")) $("llm-kv-nf").value = llm.ninfer_kv_dtype || "auto";
-  if ($("llm-think-nf")) $("llm-think-nf").value = llm.reasoning_strength || "high";
-  if ($("llm-vres-nf")) $("llm-vres-nf").value = llm.ninfer_vision_residency || "overlay";
-  if ($("llm-vmax-nf")) $("llm-vmax-nf").value = llm.ninfer_vision_max_merged ?? 768;
-  if ($("llm-vision-nf")) $("llm-vision-nf").checked = Boolean(llm.ninfer_vision ?? true);
 
   updateSidebarLlmBadge();
 }
@@ -3637,7 +3659,7 @@ async function saveModelStores(patch) {
 
 async function openFolderPicker(kind, initialPath = "") {
   _fsTargetKind = kind;
-  $("fs-modal-title").textContent = kind === "comfy" ? "Select ComfyUI Model Store Folder" : "Select LLM (GGUF / ninfer) Folder";
+  $("fs-modal-title").textContent = kind === "comfy" ? "Select ComfyUI Model Store Folder" : "Select LLM (GGUF) Folder";
   $("fs-modal").classList.remove("hidden");
   await browseFs(initialPath || "");
 }
@@ -3673,7 +3695,6 @@ async function browseFs(pathStr) {
     const badges = [];
     if (ent.comfy_hint) badges.push(`<span class="fs-badge">ComfyUI</span>`);
     if (ent.gguf_count > 0) badges.push(`<span class="fs-badge gguf">${ent.gguf_count} GGUF</span>`);
-    if (ent.ninfer_count > 0) badges.push(`<span class="fs-badge ninfer">${ent.ninfer_count} ninfer</span>`);
     row.innerHTML = `<span class="fs-entry-name">📁 ${escapeHtml(ent.name)}</span><div class="fs-badges">${badges.join("")}</div>`;
     row.addEventListener("click", () => browseFs(ent.path));
     list.appendChild(row);
@@ -3681,9 +3702,6 @@ async function browseFs(pathStr) {
 }
 
 function bindKeystoneStoresUI() {
-  $("btn-backend-llamacpp")?.addEventListener("click", () => setLlmBackendTab("llamacpp"));
-  $("btn-backend-ninfer")?.addEventListener("click", () => setLlmBackendTab("ninfer"));
-
   $("btn-add-comfy-dir")?.addEventListener("click", () => {
     const cur = state.bootstrap?.config?.model_stores?.comfy_model_dirs?.[0] || "/mnt";
     openFolderPicker("comfy", cur);
@@ -3704,41 +3722,29 @@ function bindKeystoneStoresUI() {
     const btn = $("btn-apply-llm");
     const statusEl = $("llm-apply-status");
     btn.disabled = true;
-    if (statusEl) statusEl.textContent = "Applying LLM backend & syncing Berth…";
+    if (statusEl) statusEl.textContent = "Applying llama.cpp config & syncing Berth…";
     try {
-      const payload =
-        _selectedBackend === "ninfer"
-          ? {
-              backend: "ninfer",
-              ninfer_model_path: $("sel-ninfer-model").value,
-              ninfer_context_length: parseInt($("llm-ctx-nf").value || "32768", 10),
-              ninfer_kv_dtype: $("llm-kv-nf").value,
-              reasoning_strength: $("llm-think-nf").value,
-              ninfer_vision: $("llm-vision-nf").checked,
-              ninfer_vision_residency: $("llm-vres-nf").value,
-              ninfer_vision_max_merged: parseInt($("llm-vmax-nf").value || "768", 10),
-            }
-          : {
-              backend: "llamacpp",
-              model_path: $("sel-gguf-model").value,
-              mmproj_path: $("sel-mmproj-model").value,
-              context_length: parseInt($("llm-ctx-lc").value || "65536", 10),
-              kv_cache_type: $("llm-kv-lc").value,
-              reasoning_strength: $("llm-think-lc").value,
-              cpu_embed: $("llm-cpu-embed-lc").checked,
-              cpu_mmproj: $("llm-cpu-mmproj-lc").checked,
-            };
+      const payload = {
+        backend: "llamacpp",
+        model_path: $("sel-gguf-model").value,
+        mmproj_path: $("sel-mmproj-model").value,
+        context_length: parseInt($("llm-ctx-lc").value || "32768", 10),
+        kv_cache_type: $("llm-kv-lc").value,
+        reasoning_strength: $("llm-think-lc").value,
+        cpu_embed: $("llm-cpu-embed-lc").checked,
+        cpu_mmproj: $("llm-cpu-mmproj-lc").checked,
+      };
       const res = await api("/api/llm/apply", { method: "POST", body: JSON.stringify(payload) });
       state.bootstrap.config = res.config;
       state.bootstrap.config.discovered_models = res.discovered_models;
       renderModelStoresModal();
       if (statusEl) {
-        const label = `${_selectedBackend} · ${shortLlmName(_selectedBackend === "ninfer" ? payload.ninfer_model_path : payload.model_path)}`;
+        const label = `llama.cpp · ${shortLlmName(payload.model_path)}`;
         statusEl.textContent = res.ok
           ? (res.model_ready === false
               ? `Active (loading in background — chat starts when ready): ${label}`
               : `Active: ${label}`)
-          : `Berth config warning: ${res.reload?.validation || "check config"}`;
+          : (res.note || `Berth config warning: ${res.reload?.validation || "check config"}`);
       }
     } catch (err) {
       if (statusEl) statusEl.textContent = `Error: ${err.message}`;

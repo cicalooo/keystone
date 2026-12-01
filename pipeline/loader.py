@@ -1,4 +1,4 @@
-"""High-level keystone pipeline facade uniting llama.cpp / ninfer-serve, Berth, and bundled ComfyUI."""
+"""High-level keystone pipeline facade uniting llama.cpp, Berth, and bundled ComfyUI."""
 from __future__ import annotations
 
 from pathlib import Path

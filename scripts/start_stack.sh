@@ -73,9 +73,21 @@ cleanup() {
     return
   fi
   CLEANED_UP=1
-  trap - EXIT INT TERM HUP
-  echo
-  echo "[keystone] Terminal closed / shutting down full stack..."
+  set +e
+  trap '' EXIT INT TERM HUP PIPE
+  echo 2>/dev/null || true
+  echo "[keystone] Terminal closed / shutting down full stack..." 2>/dev/null || true
+
+  # Disarm detached watchdog first so normal cleanup handles teardown directly
+  if [ -f "$PID_DIR/watchdog.pid" ]; then
+    local wd_pid
+    wd_pid="$(cat "$PID_DIR/watchdog.pid" 2>/dev/null || true)"
+    rm -f "$PID_DIR/watchdog.pid"
+    if [ -n "$wd_pid" ] && kill -0 "$wd_pid" 2>/dev/null; then
+      kill -TERM "$wd_pid" 2>/dev/null || true
+    fi
+  fi
+  exec 9>&- 2>/dev/null || true
 
   local i
   for (( i=${#STARTED_PIDS[@]}-1; i>=0; i-- )); do
@@ -85,11 +97,9 @@ cleanup() {
     rm -f "$PID_DIR/$name.pid"
   done
 
-  "$KEYSTONE_DIR/scripts/stop_stack.sh" --all || true
-  echo "[keystone] Stopped."
+  "$KEYSTONE_DIR/scripts/stop_stack.sh" --all --fast >/dev/null 2>&1 || true
+  echo "[keystone] Stopped." 2>/dev/null || true
 }
-
-trap cleanup EXIT INT TERM HUP
 
 if [ -x "$BERTH_BIN" ]; then
   if ! CHECK_OUT="$("$BERTH_BIN" config check --strict --config "$BERTH_CFG" 2>&1)"; then
@@ -104,11 +114,61 @@ if ss -tln 2>/dev/null | grep -q ":8190 "; then
   exit 1
 fi
 
+trap cleanup EXIT INT TERM HUP
+
+# Detached pipe-backed watchdog: if start_stack.sh is force-killed (SIGKILL on
+# abrupt terminal close) and cleanup() never runs, pipe EOF / parent death
+# triggers stop_stack.sh --all --fast automatically.
+exec 9> >("$VENV_PY" -u - "$KEYSTONE_DIR/scripts/stop_stack.sh" "$PID_DIR/watchdog.pid" "$$" "$LOG_DIR/watchdog.log" <<'WD_PY'
+import os, selectors, signal, subprocess, sys, time
+
+os.setsid()
+for sig in (signal.SIGHUP, signal.SIGPIPE, signal.SIGINT):
+    signal.signal(sig, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+stop_script, pid_file, parent_pid_s, log_path = sys.argv[1:5]
+parent_pid = int(parent_pid_s)
+with open(pid_file, "w", encoding="utf-8") as fh:
+    fh.write(f"{os.getpid()}\n")
+
+def parent_alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            rest = fh.read().rsplit(")", 1)[-1].lstrip()
+            return not rest.startswith("Z")
+    except OSError:
+        return False
+
+sel = selectors.DefaultSelector()
+sel.register(0, selectors.EVENT_READ)
+try:
+    while True:
+        events = sel.select(timeout=0.5)
+        if events:
+            data = os.read(0, 64)
+            if not data:
+                break
+        if not parent_alive(parent_pid):
+            break
+    time.sleep(0.8)
+    if os.path.isfile(pid_file):
+        try:
+            os.remove(pid_file)
+        except OSError:
+            pass
+        with open(log_path, "ab") as lf:
+            subprocess.run([stop_script, "--all", "--fast"], stdout=lf, stderr=lf, check=False)
+finally:
+    sel.close()
+WD_PY
+)
+
 if [ -x "$BERTH_BIN" ]; then
   if pgrep -u "$USER" -f "berth daemon" >/dev/null 2>&1; then
     BERTH_D_STATE="running"
   else
-    "$BERTH_BIN" daemon -config "$BERTH_CFG" >"$LOG_DIR/berth-daemon.log" 2>&1 &
+    "$BERTH_BIN" daemon -config "$BERTH_CFG" 9>&- >"$LOG_DIR/berth-daemon.log" 2>&1 &
     register_pid "berth-daemon" "$!"
     sleep 0.8
     BERTH_D_STATE="started"
@@ -117,7 +177,7 @@ if [ -x "$BERTH_BIN" ]; then
   if pgrep -u "$USER" -f "berth gateway" >/dev/null 2>&1; then
     BERTH_GW_STATE="running"
   else
-    "$BERTH_BIN" gateway -config "$BERTH_CFG" --listen 127.0.0.1:9799 --comfyui-listen 127.0.0.1:8189 >"$LOG_DIR/berth-gateway.log" 2>&1 &
+    "$BERTH_BIN" gateway -config "$BERTH_CFG" --listen 127.0.0.1:9799 --comfyui-listen 127.0.0.1:8189 9>&- >"$LOG_DIR/berth-gateway.log" 2>&1 &
     register_pid "berth-gateway" "$!"
     sleep 0.8
     BERTH_GW_STATE="started"
@@ -140,6 +200,7 @@ if ss -tln 2>/dev/null | grep -q ":8188 "; then
   fi
 else
   (
+    exec 9>&-
     cd "$COMFY_DIR"
     if [ -x "$BERTH_BIN" ]; then
       exec "$BERTH_BIN" run --as keystone-comfyui --priority foreground --drain-comfyui http://127.0.0.1:8188 --keep-comfyui-up -- \
@@ -176,7 +237,7 @@ echo "Services: berthd=${BERTH_D_STATE} gateway=${BERTH_GW_STATE} comfyui=${COMF
 echo "Live ComfyUI generation, Keystone node status & progress below (Ctrl+C or close terminal to stop; -v for verbose)."
 echo "--------------------------------------------------------------------------------"
 
-"$VENV_PY" -u - "$LOG_DIR/comfyui.log" "$VERBOSE" <<'PY' &
+"$VENV_PY" -u - "$LOG_DIR/comfyui.log" "$VERBOSE" 9>&- <<'PY' &
 import ctypes, os, re, signal, sys, time
 
 try:
@@ -253,7 +314,7 @@ try:
 except Exception:
     pass
 runpy.run_module("server.app", run_name="__main__")
-' > >(tee -a "$LOG_DIR/studio.log") 2>&1 &
+' 9>&- > >(tee -a "$LOG_DIR/studio.log") 2>&1 &
 STUDIO_PID=$!
 register_pid "studio" "$STUDIO_PID"
 

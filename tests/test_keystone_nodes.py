@@ -46,13 +46,19 @@ def test_keystone_nodes_register_all_13_and_power_shift():
         assert "power_shift" in comfy.samplers.SCHEDULER_NAMES
 
         # Ensure runtime ComfyUI/Keystone modules resolve inside standalone KEYSTONE_ROOT
-        outside = [
-            (name, str(getattr(mod, "__file__", "")))
-            for name, mod in list(sys.modules.items())
-            if getattr(mod, "__file__", "")
-            and (name.startswith("comfy") or "keystone" in name.lower())
-            and Path(str(getattr(mod, "__file__", ""))).resolve().is_relative_to(KEYSTONE_ROOT.resolve()) is False
-        ]
+        # (pip-installed wheel dependencies in sys.prefix site-packages like comfy_kitchen/comfy_aimdo are allowed)
+        prefix_root = Path(sys.prefix).resolve()
+        outside = []
+        for name, mod in list(sys.modules.items()):
+            mod_file = getattr(mod, "__file__", "")
+            if not mod_file or not (name.startswith("comfy") or "keystone" in name.lower()):
+                continue
+            resolved = Path(str(mod_file)).resolve()
+            if resolved.is_relative_to(KEYSTONE_ROOT.resolve()):
+                continue
+            if resolved.is_relative_to(prefix_root) and "site-packages" in resolved.parts:
+                continue
+            outside.append((name, str(mod_file)))
         assert not outside, f"Standalone keystone imported modules outside KEYSTONE_ROOT: {outside}"
 
     asyncio.run(_run())

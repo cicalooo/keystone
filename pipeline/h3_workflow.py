@@ -517,6 +517,7 @@ def build_h3_workflow(
             title="MiniMax H3 I2VA (First/Last Frame)",
         )
     elif has_refs:
+        use_vid_own_audio = bool(req.use_video_audio) if vid_node_refs else False
         enc_inputs: dict[str, Any] = {
             "vae": [v_vae_id, 0],
             "audio_vae": [a_vae_id, 0],
@@ -524,7 +525,7 @@ def build_h3_workflow(
             "height": height_ref,
             "length": length_val,
             "ref_image_size": cf.ref_image_size,
-            "ref_video_use_own_audio": bool(req.use_video_audio),
+            "ref_video_use_own_audio": use_vid_own_audio,
             "ref_video_fps": 0.0,
             "ref_video_size": cf.ref_video_size,
             "ref_qwen_size": cf.ref_qwen_size,
@@ -551,7 +552,7 @@ def build_h3_workflow(
                 "height": height_ref,
                 "length": length_val,
                 "ref_image_size": cf.ref_image_size,
-                "ref_video_use_own_audio": bool(req.use_video_audio),
+                "ref_video_use_own_audio": use_vid_own_audio,
                 "ref_video_fps": 0.0,
                 "ref_video_size": cf.ref_video_size,
                 "ref_qwen_size": cf.ref_qwen_size,
@@ -594,6 +595,10 @@ def build_h3_workflow(
 
     # 9. Optional V2V Motion/Camera Guide via KeystoneH3AddGuide
     if mode_upper == "V2V_GUIDE" and vid_node_refs:
+        guide_mode = str(req.guide_mode or cf.guide_mode or "keyframes")
+        if guide_mode not in ("keyframes", "clip"):
+            guide_mode = "keyframes"
+        guide_stride = max(1, min(600, int(req.guide_stride if req.guide_stride is not None else cf.guide_stride)))
         guide_id = g.add(
             "KeystoneH3AddGuide",
             {
@@ -601,8 +606,8 @@ def build_h3_workflow(
                 "latent": latent_ref,
                 "vae": [v_vae_id, 0],
                 "video": vid_node_refs[0],
-                "mode": cf.guide_mode,
-                "stride": int(cf.guide_stride),
+                "mode": guide_mode,
+                "stride": guide_stride,
                 "start_frame": 0,
                 "end_frame": -1,
                 "clip_max_frames": 0,

@@ -62,7 +62,7 @@ def main() -> int:
         "test_glimmer_video",
         "test_h3_workflow",
         "test_keystone_nodes",
-        "test_model_stores_and_ninfer",
+        "test_model_stores_and_llm",
         "test_vault_encryption",
         "test_berth_and_server",
         "test_chat_and_jobs",

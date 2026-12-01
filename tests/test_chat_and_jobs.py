@@ -354,7 +354,7 @@ def test_berth_stop_llm_ignores_409_and_skips_vram_wait_when_idle():
             return False
 
         async def text(self):
-            return '{"error":{"message":"no running engine named keystone-ninfer under a lease","type":"berth"}}'
+            return '{"error":{"message":"no running engine named keystone-llamacpp under a lease","type":"berth"}}'
 
     class _FakeSession:
         def post(self, *args, **kwargs):
@@ -598,6 +598,10 @@ def test_keep_audio_request_mapping_and_audio_tag(tmp_path):
         assert r4.ref_audios == [str(wav)]
         assert r4.mode == "REF2VA"
         assert atts and atts[0]["kind"] == "audio"
+
+        # Audio-only without explicit mode defaults to REF2VA (not T2VA)
+        r5, _ = srv._request_from_body({"prompt": "x", "attachment_ids": [rec["id"]]})
+        assert r5.mode == "REF2VA"
     finally:
         st.close()
 
@@ -608,3 +612,64 @@ def test_keep_audio_request_mapping_and_audio_tag(tmp_path):
     assert parts[0] == {"type": "text", "text": "<Audio 1> (ref.wav):"}
     assert parts[-1] == {"type": "text", "text": "hi"}
     assert notes and notes[0]["kind"] == "audio"
+
+
+def test_chat_stream_autoroutes_object_person_swap_and_preserves_extension(tmp_path):
+    import re
+    from server.app import STREAM_TOKEN_HEADER
+
+    async def _run():
+        cfg_file = tmp_path / "config.json"
+        pipe = load_pipeline(cfg_file)
+        pipe.config.state_dir = str(tmp_path)
+        pipe.comfy.start_ws_listener = AsyncMock()
+        st = _make_store(tmp_path)
+
+        vid = tmp_path / "clip.mp4"
+        vid.write_bytes(b"fake-mp4")
+        vatt = st.save_attachment(
+            {"filename": "clip.mp4", "kind": "video", "mime": "video/mp4", "path": str(vid)}
+        )
+        seen_modes: list[str] = []
+
+        async def fake_enhance_prompt(**kwargs):
+            seen_modes.append(kwargs["default_mode"])
+            yield {
+                "type": "done",
+                "reasoning": "",
+                "content": f"Mode: {kwargs['default_mode']}\nDuration: 5 seconds | Aspect ratio: 16:9\n```prompt\nok\n```",
+                "parsed": {
+                    "mode": kwargs["default_mode"],
+                    "duration": 5,
+                    "aspect_ratio": "16:9",
+                    "enhanced_prompt": "ok",
+                    "guide": "ref",
+                },
+                "metrics": {"elapsed_s": 0.1, "completion_tokens": 5, "tok_per_s": 50.0},
+            }
+
+        pipe.enhance_prompt = fake_enhance_prompt
+        app = create_app(pipeline=pipe, store=st)
+        async with TestClient(TestServer(app)) as client:
+            idx = await client.get("/")
+            m = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', await idx.text())
+            assert m
+            hdrs = {STREAM_TOKEN_HEADER: m.group(1)}
+
+            # Object swap with video ref routes to V2V_GUIDE
+            r1 = await client.post(
+                "/api/chat/stream",
+                headers=hdrs,
+                json={"message": "Swap the phone on the desk for a retro rotary phone", "attachment_ids": [vatt["id"]], "mode": "REF2VA"},
+            )
+            await r1.text()
+            # Pure video extension stays REF2VA
+            r2 = await client.post(
+                "/api/chat/stream",
+                headers=hdrs,
+                json={"message": "Extend this clip by 5 seconds as she walks out the door", "attachment_ids": [vatt["id"]], "mode": "REF2VA"},
+            )
+            await r2.text()
+            assert seen_modes == ["V2V_GUIDE", "REF2VA"]
+
+    asyncio.run(_run())
