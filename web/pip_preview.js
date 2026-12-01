@@ -33,10 +33,23 @@ export class PipPreviewController {
     this.activeRelPath = null;
     this.isMuted = true;
     this._blobUrl = null;
-    if (this.videoEl) this.videoEl.muted = true;
+    this.autoOpenEnabled = false;
+    this.userOpened = false;
 
     this._bindEvents();
     this._syncMuteUI();
+  }
+
+  setAutoOpen(enabled) {
+    this.autoOpenEnabled = !!enabled;
+  }
+
+  markUserOpened() {
+    this.userOpened = true;
+  }
+
+  _mayAutoOpen() {
+    return this.autoOpenEnabled || this.userOpened;
   }
 
   _syncMuteUI() {
@@ -117,6 +130,7 @@ export class PipPreviewController {
     this.activeJobId = jobId || null;
     this.activePromptId = promptId || null;
     this.activeRelPath = null;
+    if (!this._mayAutoOpen()) return;
     this.titleEl.textContent = title || "Live Latent Preview";
     this.stepEl.textContent = total ? `Step ${step}/${total}` : "Queued";
     this.dotEl.className = "status-dot dot-amber";
@@ -129,6 +143,7 @@ export class PipPreviewController {
     this.activeJobId = null;
     this.activePromptId = null;
     this.activeRelPath = relPath || null;
+    if (!this._mayAutoOpen()) return;
     this.titleEl.textContent = title || "Render Preview";
     this.stepEl.textContent = "Final MP4";
     this.dotEl.className = "status-dot dot-green";
@@ -144,9 +159,15 @@ export class PipPreviewController {
     this.win.classList.remove("hidden");
   }
 
+  openManual({ url, relPath, title }) {
+    this.userOpened = true;
+    this.openForOutput({ url, relPath, title });
+  }
+
   hide() {
     this.win.classList.add("hidden");
-    this.videoEl.pause();
+    try { this.videoEl.pause(); } catch {}
+    this.userOpened = false;
   }
 
   matches(promptId, jobId) {

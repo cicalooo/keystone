@@ -91,9 +91,19 @@ if [ "$STOP_ALL" = "--all" ]; then
     ensure_dead "comfyui/main\.py.*keystone" "stale ComfyUI worker"
     ensure_dead "berth gateway" "stale berth gateway"
     ensure_dead "berth daemon" "stale berth daemon"
-    if ss -tln 2>/dev/null | grep -q ":8188 "; then
-        echo "[keystone] WARNING: port 8188 still busy after stop:" >&2
-        ss -tlnp 2>/dev/null | grep ":8188 " >&2 || true
+    ensure_dead "server\.app" "stale Studio server"
+    if ss -tln 2>/dev/null | grep -q ":8190 "; then
+        echo "[keystone] Port 8190 still busy; stopping listeners..." >&2
+        pids8190="$(ss -tlnp 2>/dev/null | grep ":8190 " | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true)"
+        for p in $pids8190; do
+            if [ -n "$p" ] && [ "$p" != "$$" ]; then
+                stop_pid_tree "$p"
+            fi
+        done
+        if ss -tln 2>/dev/null | grep -q ":8190 "; then
+            echo "[keystone] WARNING: port 8190 still busy after stop:" >&2
+            ss -tlnp 2>/dev/null | grep ":8190 " >&2 || true
+        fi
     fi
 fi
 

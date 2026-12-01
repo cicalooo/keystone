@@ -6,6 +6,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -201,6 +202,7 @@ class StudioServer:
         self._telemetry_task: asyncio.Task[None] | None = None
         self._last_prompt_id: str | None = None
         self._job_timing: dict[str, dict[str, Any]] = {}
+        self._unlock_failures: dict[str, list[float]] = {}
 
     def _mint_stream_session(self) -> tuple[str, str]:
         sid = secrets.token_urlsafe(32)
@@ -260,6 +262,8 @@ class StudioServer:
                     {"error": "Missing or invalid stream session token"},
                     status=403,
                 )
+        if self.vault.check_idle_lock():
+            LOGGER.info("[vault] Auto-locked after 30 minutes of inactivity")
         if require_unlocked and not self.vault.is_unlocked:
             return web.json_response(
                 {"error": "Vault is locked", "vault": self.vault.status()},
@@ -605,19 +609,43 @@ class StudioServer:
         denied = self._check_stream_access(request, require_token_header=True, require_unlocked=False)
         if denied:
             return denied
+        sid = request.cookies.get(SESSION_COOKIE, "") or "anon"
+        now = time.time()
+        attempts = [t for t in self._unlock_failures.get(sid, []) if now - t < 300]
+        if len(attempts) >= 5:
+            retry_after = int(300 - (now - attempts[0]))
+            return web.json_response(
+                {"ok": False, "error": "Too many unlock attempts. Try again later.", "vault": self.vault.status()},
+                status=429,
+                headers={"Retry-After": str(max(1, retry_after))},
+            )
         try:
             self.vault.unlock_or_init()
             migrated = self.store.migrate_plaintext_to_encrypted()
             if migrated:
                 LOGGER.info("[vault] Migrated %d legacy field(s) to AES-256-GCM", migrated)
         except VaultError as exc:
+            attempts.append(now)
+            self._unlock_failures[sid] = attempts
             return web.json_response({"ok": False, "error": str(exc), "vault": self.vault.status()}, status=503)
+        self._unlock_failures.pop(sid, None)
         self._sessions.clear()
-        sid, token = self._mint_stream_session()
+        sid2, token = self._mint_stream_session()
         LOGGER.info("[vault] Unlocked via Linux keyring")
         resp = web.json_response({"ok": True, "vault": self.vault.status(), "stream_token": token})
-        self._set_session_cookie(resp, sid)
+        self._set_session_cookie(resp, sid2)
         return resp
+
+    async def handle_vault_rotate(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request, require_token_header=True, require_unlocked=True)
+        if denied:
+            return denied
+        try:
+            new_id = self.vault.rotate_dek()
+        except VaultError as exc:
+            return web.json_response({"ok": False, "error": str(exc), "vault": self.vault.status()}, status=503)
+        LOGGER.info("[vault] DEK rotated (dek_id=%s)", new_id)
+        return web.json_response({"ok": True, "dek_id": new_id, "vault": self.vault.status()})
 
     async def handle_bootstrap(self, request: web.Request) -> web.Response:
         denied = self._check_stream_access(request, require_token_header=True, require_unlocked=False)
@@ -890,6 +918,20 @@ class StudioServer:
         mode = str(body.get("mode") or cfg.generation.mode or "REF2VA").upper()
         duration = round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2)
         aspect_ratio = str(body.get("aspect_ratio") or cfg.generation.aspect_ratio or "9:16")
+        try:
+            megapixels = round(max(0.1, min(2.0, float(body.get("megapixels") if body.get("megapixels") is not None else cfg.cf3090.megapixels))), 2)
+        except (TypeError, ValueError, AttributeError):
+            megapixels = 0.4
+        try:
+            steps = max(1, min(50, int(body.get("steps") if body.get("steps") is not None else cfg.generation.steps)))
+        except (TypeError, ValueError):
+            steps = 6
+        snap_raw = str(body.get("h3_snap_mode") or cfg.generation.h3_snap_mode or "nearest").lower()
+        h3_snap = snap_raw if snap_raw in ("nearest", "down", "up") else "nearest"
+        if snap_raw == "ceil":
+            h3_snap = "up"
+        elif snap_raw == "floor":
+            h3_snap = "down"
 
         conv = self.store.get_conversation(cid) if cid else None
         if not conv:
@@ -922,6 +964,10 @@ class StudioServer:
             mode = "REF2VA"
         elif not attachments and mode in ("REF2VA", "I2VA", "V2V_GUIDE"):
             mode = "T2VA"
+        has_video_ref = any(a.get("kind") == "video" for a in attachments)
+        if mode == "REF2VA" and has_video_ref:
+            if re.search(r"(same|keep|retain|preserve).{0,40}(motion|action|camera|pose|move|rhythm|sound|audio)|swap|replace|change .{0,20}(subject|person|face|man|woman|character|outfit|clothes)", user_text.lower()):
+                mode = "V2V_GUIDE"
 
         self.store.update_conversation(cid, h3_mode=mode, preset=preset)
 
@@ -954,7 +1000,7 @@ class StudioServer:
             self._active_chat_cancel = None
             return resp
 
-        LOGGER.info("[llm] Chat | mode=%s preset=%s refs=%d dur=%gs ar=%s", mode, preset, len(attachments), duration, aspect_ratio)
+        LOGGER.info("[llm] Chat | mode=%s preset=%s refs=%d dur=%gs ar=%s mp=%s steps=%s snap=%s", mode, preset, len(attachments), duration, aspect_ratio, megapixels, steps, h3_snap)
         try:
             async for ev in self.pipeline.enhance_prompt(
                 history=history,
@@ -964,6 +1010,9 @@ class StudioServer:
                 default_mode=mode,
                 default_duration=duration,
                 default_aspect_ratio=aspect_ratio,
+                default_megapixels=megapixels,
+                default_steps=steps,
+                default_snap=h3_snap,
                 cancel_event=cancel_ev,
             ):
                 if ev["type"] == "done":
@@ -1034,6 +1083,20 @@ class StudioServer:
             if body.get("megapixels") is not None
             else None
         )
+        video_trims: dict[str, list[float]] = {}
+        raw_trims = body.get("attachment_trims") or {}
+        if isinstance(raw_trims, dict):
+            for a in attachments:
+                if a.get("kind") != "video":
+                    continue
+                t = raw_trims.get(a.get("id"))
+                if isinstance(t, (list, tuple)) and len(t) >= 2:
+                    try:
+                        ws, we = float(t[0]), float(t[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if we > max(0.0, ws):
+                        video_trims[str(a["path"])] = [max(0.0, ws), we]
         req = H3GenerationRequest(
             prompt=str(body.get("prompt") or "").strip(),
             mode=str(body.get("mode") or ("REF2VA" if (ref_images or ref_videos) else "T2VA")),
@@ -1070,6 +1133,7 @@ class StudioServer:
             ref_audios=ref_audios,
             use_video_audio=bool(body.get("use_video_audio", cfg.generation.use_video_audio)),
             guide_audio=bool(body.get("guide_audio", False)),
+            video_trims=dict(video_trims),
             loras=list(loras_in or []),
             lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
         )
@@ -1304,6 +1368,7 @@ class StudioServer:
             ("cf3090", cfg.cf3090),
             ("generation", cfg.generation),
             ("live_preview", cfg.live_preview),
+            ("ui", cfg.ui),
             ("llm", cfg.llm),
             ("comfy", cfg.comfy),
             ("model_stores", cfg.model_stores),
@@ -1339,6 +1404,20 @@ class StudioServer:
                         continue
                     if sec_name == "live_preview" and k == "vae_preview":
                         setattr(target, k, str(v) if cfg.hardware.allow_vae_preview else "off")
+                        continue
+                    if sec_name == "live_preview" and k == "pip_auto_open":
+                        setattr(target, k, bool(v))
+                        continue
+                    if sec_name == "ui":
+                        if k == "chat_display":
+                            if str(v) in ("auto", "open", "collapsed"):
+                                setattr(target, k, str(v))
+                        elif k in ("pip_auto_open", "sidebar_collapsed", "video_muted"):
+                            setattr(target, k, bool(v))
+                        elif k == "theme":
+                            t = str(v or "").strip()
+                            if t:
+                                setattr(target, k, t)
                         continue
                     if sec_name == "generation" and k == "seed":
                         try:
@@ -1381,8 +1460,19 @@ class StudioServer:
                             pass
                         continue
                     setattr(target, k, v)
+        lp_sub = body.get("live_preview") if isinstance(body.get("live_preview"), dict) else {}
+        ui_sub = body.get("ui") if isinstance(body.get("ui"), dict) else {}
+        if "pip_auto_open" in lp_sub:
+            cfg.ui.pip_auto_open = bool(cfg.live_preview.pip_auto_open)
+        elif "pip_auto_open" in ui_sub:
+            cfg.live_preview.pip_auto_open = bool(cfg.ui.pip_auto_open)
         save_pipeline_config(cfg)
         return web.json_response({"ok": True, "config": cfg.to_dict()})
+
+    async def handle_get_settings(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        return web.json_response({"config": self.pipeline.config.to_dict()})
 
     async def handle_fs_browse(self, request: web.Request) -> web.Response:
         if deny := self._check_stream_access(request, require_unlocked=False):
@@ -1647,8 +1737,9 @@ def create_app(
     app.router.add_get("/api/models", srv.handle_refresh_models)
     app.router.add_get("/api/fs/browse", srv.handle_fs_browse)
     app.router.add_post("/api/model-stores", srv.handle_update_model_stores)
-    app.router.add_post("/api/llm/apply", srv.handle_apply_llm)
     app.router.add_post("/api/settings", srv.handle_update_settings)
+    app.router.add_get("/api/settings", srv.handle_get_settings)
+    app.router.add_post("/api/vault/rotate", srv.handle_vault_rotate)
     app.router.add_get("/ws", srv.handle_ws)
     app.router.add_static("/static", WEB_DIR, show_index=False)
 

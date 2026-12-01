@@ -56,8 +56,8 @@ class StudioStore:
     def _enc(self, table: str, row_id: str, col: str, text: str) -> str:
         return self.vault.encrypt_str(text, self._aad(table, row_id, col))
 
-    def _dec(self, table: str, row_id: str, col: str, value: str) -> str:
-        return self.vault.decrypt_str(value, self._aad(table, row_id, col))
+    def _dec(self, table: str, row_id: str, col: str, value: str, *, allow_plaintext: bool = False) -> str:
+        return self.vault.decrypt_str(value, self._aad(table, row_id, col), allow_plaintext=allow_plaintext)
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -141,8 +141,8 @@ class StudioStore:
             raise VaultLockedError("Cannot migrate plaintext rows while vault is locked.")
         specs = (
             ("conversations", ("title", "ref_attachments_json")),
-            ("messages", ("content", "reasoning", "h3_meta_json", "attachments_json")),
-            ("jobs", ("workflow_json", "meta_json", "error")),
+            ("messages", ("content", "reasoning", "h3_meta_json", "attachments_json", "metrics_json")),
+            ("jobs", ("workflow_json", "meta_json", "outputs_json", "error")),
             ("attachments", ("filename",)),
         )
         migrated_fields = 0
@@ -275,9 +275,10 @@ class StudioStore:
         d["reasoning"] = self._dec("messages", mid, "reasoning", d.get("reasoning") or "")
         raw_meta = self._dec("messages", mid, "h3_meta_json", d.pop("h3_meta_json", "") or "")
         raw_atts = self._dec("messages", mid, "attachments_json", d.pop("attachments_json", "") or "")
+        raw_metrics = self._dec("messages", mid, "metrics_json", d.pop("metrics_json", "") or "", allow_plaintext=True)
         d["h3_meta"] = json.loads(raw_meta) if raw_meta else {}
         d["attachments"] = json.loads(raw_atts) if raw_atts else []
-        d["metrics"] = json.loads(d.pop("metrics_json", "{}") or "{}")
+        d["metrics"] = json.loads(raw_metrics) if raw_metrics else {}
         return d
 
     def add_message(
@@ -307,7 +308,7 @@ class StudioStore:
                 self._enc("messages", mid, "reasoning", reasoning or ""),
                 self._enc("messages", mid, "h3_meta_json", json.dumps(h3_meta or {})),
                 self._enc("messages", mid, "attachments_json", json.dumps(attachments or [])),
-                json.dumps(metrics or {}),
+                self._enc("messages", mid, "metrics_json", json.dumps(metrics or {})),
                 now,
             ),
         )
@@ -440,10 +441,11 @@ class StudioStore:
         jid = str(d["id"])
         raw_wf = self._dec("jobs", jid, "workflow_json", d.pop("workflow_json", "") or "")
         raw_meta = self._dec("jobs", jid, "meta_json", d.pop("meta_json", "") or "")
+        raw_outputs = self._dec("jobs", jid, "outputs_json", d.pop("outputs_json", "") or "", allow_plaintext=True)
         d["workflow"] = json.loads(raw_wf) if raw_wf else {}
         d["meta"] = json.loads(raw_meta) if raw_meta else {}
         d["error"] = self._dec("jobs", jid, "error", d.get("error") or "")
-        d["outputs"] = json.loads(d.pop("outputs_json", "[]") or "[]")
+        d["outputs"] = json.loads(raw_outputs) if raw_outputs else []
         return d
 
     def create_job(
@@ -470,7 +472,7 @@ class StudioStore:
                (id, prompt_id, conversation_id, message_id, status, step, total_steps,
                 batch_index, batch_total, aspect_ratio, duration, mode,
                 attention_preset, cache_preset, workflow_json, meta_json, outputs_json, error, created_at)
-               VALUES (?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '', ?)""",
+               VALUES (?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)""",
             (
                 jid,
                 prompt_id,
@@ -486,6 +488,7 @@ class StudioStore:
                 cache_preset,
                 self._enc("jobs", jid, "workflow_json", json.dumps(workflow or {})),
                 self._enc("jobs", jid, "meta_json", json.dumps(meta or {})),
+                self._enc("jobs", jid, "outputs_json", "[]"),
                 now,
             ),
         )
@@ -531,7 +534,7 @@ class StudioStore:
         if "error" in fields:
             updates["error"] = self._enc("jobs", jid, "error", str(fields["error"] or ""))
         if "outputs" in fields:
-            updates["outputs_json"] = json.dumps(fields["outputs"])
+            updates["outputs_json"] = self._enc("jobs", jid, "outputs_json", json.dumps(fields["outputs"]))
         if not updates:
             return self.get_job(jid)
         cols = ", ".join(f"{k} = ?" for k in updates)

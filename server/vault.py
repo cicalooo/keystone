@@ -68,11 +68,10 @@ class SecretToolKeyring:
                 check=False,
             )
         except Exception as exc:
-            raise VaultError(f"Linux keyring lookup failed: {exc}") from exc
+            raise VaultError("Linux keyring lookup failed (redacted).") from exc
         if res.returncode != 0:
-            err = (res.stderr or "").strip()
-            if err:
-                raise VaultError(f"Linux keyring unavailable or locked: {err}")
+            if (res.stderr or "").strip():
+                raise VaultError("Linux keyring unavailable or locked (redacted).")
             return None
         raw = (res.stdout or "").strip()
         if not raw:
@@ -109,10 +108,9 @@ class SecretToolKeyring:
                 check=False,
             )
         except Exception as exc:
-            raise VaultError(f"Linux keyring store failed: {exc}") from exc
+            raise VaultError("Linux keyring store failed (redacted).") from exc
         if res.returncode != 0:
-            err = (res.stderr or "").strip() or f"exit code {res.returncode}"
-            raise VaultError(f"Failed to store vault key in Linux keyring: {err}")
+            raise VaultError("Failed to store vault key in Linux keyring (redacted).")
 
     def clear(self) -> None:
         st = self._require_bin()
@@ -192,20 +190,37 @@ class VaultManager:
         self._dek_buf: bytearray | None = None
         self._aead: AESGCM | None = None
         self.last_error: str = ""
+        self.dek_id: str | None = None
+        self.key_version: int = 1
+        self.last_activity: float = time.time()
+        self.auto_lock_secs: float = 30 * 60
 
     @property
     def is_initialized(self) -> bool:
         return self.vault_path.is_file()
+    def _touch(self) -> None:
+        self.last_activity = time.time()
+
+    def check_idle_lock(self) -> bool:
+        """Auto-lock after inactivity. Returns True if this call locked the vault."""
+        if self._aead is not None and (time.time() - self.last_activity) > self.auto_lock_secs:
+            self.lock()
+            self.last_error = "Locked after 30 minutes of inactivity."
+            return True
+        return False
 
     @property
     def is_unlocked(self) -> bool:
         return self._aead is not None
 
-    def _set_dek(self, dek: bytes) -> None:
+    def _set_dek(self, dek: bytes, *, dek_id: str | None = None, version: int = 2) -> None:
         _zero_bytearray(self._dek_buf)
         self._dek_buf = bytearray(dek)
         self._aead = AESGCM(bytes(self._dek_buf))
+        self.dek_id = dek_id or os.urandom(4).hex()
+        self.key_version = version
         self.last_error = ""
+        self._touch()
 
     def lock(self) -> None:
         """Zero the in-memory DEK and immediately lock the vault."""
@@ -216,6 +231,7 @@ class VaultManager:
     def unlock_or_init(self) -> None:
         """Unlock existing vault via Linux keyring, or initialize a new wrapped DEK on first run."""
         if self.is_unlocked:
+            self._touch()
             return
         try:
             if not self.vault_path.is_file():
@@ -226,17 +242,17 @@ class VaultManager:
                 dek = os.urandom(_KEY_LEN)
                 nonce = os.urandom(_NONCE_LEN)
                 wrapped = AESGCM(kek).encrypt(nonce, dek, _DEK_AAD)
+                dek_id = os.urandom(4).hex()
                 meta = {
-                    "version": 1,
+                    "version": 2,
                     "cipher": "AES-256-GCM",
                     "kdf": "linux-keyring-kek",
-                    "keyring_service": self.keyring.service,
-                    "keyring_account": self.keyring.account,
+                    "dek_id": dek_id,
                     "wrapped_dek": base64.urlsafe_b64encode(nonce + wrapped).decode("ascii"),
                     "created_at": time.time(),
                 }
                 _write_private_json(self.vault_path, meta)
-                self._set_dek(dek)
+                self._set_dek(dek, dek_id=dek_id, version=2)
                 return
 
             meta = json.loads(self.vault_path.read_text(encoding="utf-8"))
@@ -245,9 +261,7 @@ class VaultManager:
                 raise VaultLockedError("vault.json is missing wrapped_dek.")
             kek = self.keyring.lookup()
             if kek is None:
-                raise VaultLockedError(
-                    f"Master key not found in Linux keyring ({self.keyring.service}/{self.keyring.account})."
-                )
+                raise VaultLockedError("Master key not found in Linux keyring.")
             blob = base64.urlsafe_b64decode(wrapped_b64.encode("ascii"))
             if len(blob) <= _NONCE_LEN + 16:
                 raise VaultLockedError("Corrupted wrapped_dek in vault.json.")
@@ -256,15 +270,41 @@ class VaultManager:
                 dek = AESGCM(kek).decrypt(nonce, ct, _DEK_AAD)
             except InvalidTag as exc:
                 raise VaultLockedError("Linux keyring master key failed to unwrap vault DEK.") from exc
-            self._set_dek(dek)
+            self._set_dek(dek, dek_id=str(meta.get("dek_id") or "v1-legacy"), version=int(meta.get("version") or 1))
         except VaultLockedError as exc:
             self.last_error = str(exc)
             self.lock()
             raise
         except Exception as exc:
-            self.last_error = str(exc)
+            self.last_error = "Vault unlock failed (redacted)."
             self.lock()
-            raise VaultLockedError(str(exc)) from exc
+            raise VaultLockedError("Vault unlock failed.") from exc
+
+    def rotate_dek(self, keyring: KeyringBackend | None = None) -> str:
+        """Generate a fresh DEK, re-wrap via the Linux keyring, zero the old DEK. Requires unlocked vault."""
+        if self._aead is None:
+            raise VaultLockedError("Vault is locked.")
+        kr = keyring or self.keyring
+        kek = kr.lookup()
+        if kek is None:
+            raise VaultLockedError("Master key not found in Linux keyring.")
+        new_dek = os.urandom(_KEY_LEN)
+        nonce = os.urandom(_NONCE_LEN)
+        wrapped = AESGCM(kek).encrypt(nonce, new_dek, _DEK_AAD)
+        new_id = os.urandom(4).hex()
+        meta = {
+            "version": 2,
+            "cipher": "AES-256-GCM",
+            "kdf": "linux-keyring-kek",
+            "dek_id": new_id,
+            "wrapped_dek": base64.urlsafe_b64encode(nonce + wrapped).decode("ascii"),
+            "created_at": time.time(),
+            "rotated_from": self.dek_id,
+        }
+        _write_private_json(self.vault_path, meta)
+        self._set_dek(new_dek, dek_id=new_id, version=2)
+        _zero_bytearray(bytearray(new_dek))
+        return new_id
 
     @staticmethod
     def is_encrypted(value: str | None) -> bool:
@@ -275,6 +315,7 @@ class VaultManager:
             raise VaultLockedError("Vault is locked.")
         if plaintext == "":
             return ""
+        self._touch()
         nonce = os.urandom(_NONCE_LEN)
         ct = self._aead.encrypt(nonce, plaintext.encode("utf-8"), aad.encode("utf-8"))
         return ENC_PREFIX + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
@@ -284,10 +325,11 @@ class VaultManager:
             raise VaultLockedError("Vault is locked.")
         if not value:
             return ""
+        self._touch()
         if not value.startswith(ENC_PREFIX):
             if allow_plaintext:
                 return value
-            raise VaultError(f"Unencrypted value encountered for protected field ({aad}).")
+            raise VaultError("Unencrypted value encountered for protected field.")
         raw_b64 = value[len(ENC_PREFIX):]
         try:
             blob = base64.urlsafe_b64decode(raw_b64.encode("ascii"))
@@ -297,11 +339,11 @@ class VaultManager:
             pt = self._aead.decrypt(nonce, ct, aad.encode("utf-8"))
             return pt.decode("utf-8")
         except InvalidTag as exc:
-            raise VaultError(f"Ciphertext authentication failed for {aad}.") from exc
+            raise VaultError("Ciphertext authentication failed.") from exc
         except VaultError:
             raise
         except Exception as exc:
-            raise VaultError(f"Ciphertext decode failed for {aad}: {exc}") from exc
+            raise VaultError("Ciphertext decode failed.") from exc
 
     def status(self) -> dict[str, Any]:
         return {
@@ -309,6 +351,6 @@ class VaultManager:
             "unlocked": self.is_unlocked,
             "backend": "linux_keyring",
             "cipher": "AES-256-GCM",
-            "keyring_service": self.keyring.service,
-            "error": self.last_error if not self.is_unlocked else "",
+            "dek_id": self.dek_id if self.is_unlocked else None,
+            "version": self.key_version,
         }

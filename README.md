@@ -14,10 +14,10 @@
 
 - **Unified Local Orchestration**: Single launcher (`./scripts/start_stack.sh`) manages Berth gateway, ComfyUI (`engine/comfyui/`), LLM backend (`llama-server` or `ninfer-serve`), and the Keystone Web UI (`http://127.0.0.1:8190`).
 - **Multi-Turn Multimodal Chat**: Attach images, videos, or audio via **Media** (drag-and-drop / paste / file picker), analyze them in high-reasoning VLM chat with collapsible thinking/prompt sections, and iteratively refine or reference generated clips across turns.
-- **Native MiniMax H3 Modes**: `T2VA`, `I2VA` / `V2VA` (`I2VA_V2VA`), and `REF2VA` with 19 aspect-ratio presets, continuous resolution control (`0.1 MP`–`2.0 MP` in `0.1 MP` steps), duration snapping, live TAE latent preview (`PiP`), and LoRA stacking.
+- **Native MiniMax H3 Modes**: `T2VA`, `I2VA` (first/last-frame), `REF2VA`, and `V2V_GUIDE` (video edit that keeps motion/camera/sound while swapping the subject) with 19 aspect-ratio presets, continuous resolution control (`0.1 MP`–`2.0 MP` in `0.1 MP` steps), duration snapping, live TAE latent preview (inline on job cards; floating PiP is off by default and auto-opens only when enabled in Settings), video-reference trimming, and LoRA stacking.
 - **Hardware-Agnostic Profiles**: Defaults to `auto` GPU detection while offering selectable VRAM profiles (`auto`, `gpu_12gb`, `gpu_16gb`, `rtx_3090_24gb`, `gpu_32gb`, etc.) and CurveAttn / VSA sparse attention chunked QKV presets for lower-VRAM cards.
-- **Encrypted Local Vault**: Conversations, prompts, and media metadata stored in SQLite are encrypted at rest with AES-256-GCM via your desktop Secret Service keyring (`secret-tool` / KWallet / GNOME Keyring).
-- **Zero-Rebuild Web UI**: Clean flyout pill controls (`Models`, `Attention`, `Sampling`, `LoRAs`, `LLM`), mouse-wheel adjustable composer pills, inline resizable video player, and 8 built-in themes (`Keystone Dark`, `VFD Vacuum Tube`, `Raw E-Ink`, `Cyanotype Draft`, `FLIR Ironbow`, `Cast Brutalist`, `Risograph Duotone`, `Abyssal Sonar`).
+- **Encrypted Local Vault**: Conversations, prompts, reasoning, metrics, job outputs, and media metadata stored in SQLite are encrypted at rest with AES-256-GCM via your desktop Secret Service keyring (`secret-tool` / KWallet / GNOME Keyring). Idle auto-lock (30 min), unlock rate-limiting, and DEK rotation (`POST /api/vault/rotate`) included; file permissions hardened to `0600`/`0700`.
+- **Zero-Rebuild Web UI**: Clean flyout pill controls (`Models`, `Attention`, `Sampling`, `LoRAs`, `LLM`), mouse-wheel adjustable composer pills, inline resizable video player, loop-locked trim timeline (green selection, greyed-out remainder), persistent UI settings (theme, chat display, sidebar, mute, PiP auto-open), and 8 built-in themes (`Keystone Dark`, `VFD Vacuum Tube`, `Raw E-Ink`, `Cyanotype Draft`, `FLIR Ironbow`, `Cast Brutalist`, `Risograph Duotone`, `Abyssal Sonar`).
 
 ---
 
@@ -154,14 +154,18 @@ Open **`http://127.0.0.1:8190`** in your browser.
 # Stop Studio UI server and unload active LLM engine
 ./scripts/stop_stack.sh
 
-# Also stop ComfyUI and Berth gateway/daemon
+# Also stop ComfyUI and Berth gateway/daemon (plus any stale Studio/:8190 listeners)
 ./scripts/stop_stack.sh --all
 ```
 
+Closing the terminal running `start_stack.sh` tears down the full stack (same as `--all`).
+
 ### Keyboard & UI Tips
-- **Composer Pills**: Hover over the **Resolution (`MP`)**, **Steps**, or **Seconds (`s`)** pills in the composer bar and scroll your mouse wheel to adjust values quickly.
+- **Composer Pills**: Hover over the **Resolution (`MP`)**, **Steps**, or **Seconds (`s`)** pills in the composer bar and scroll your mouse wheel to adjust values quickly. Changes apply to the next turn (the save badge confirms) without the chat asking to confirm.
 - **Aspect Ratio Flyout**: Click the aspect-ratio pill (`16:9`, `9:16`, etc.) to browse Portrait, Landscape, and Square presets with live target pixel dimensions.
-- **Picture-in-Picture Preview**: Enable live TAE preview in **Sampling** to monitor denoising progress in a muted floating PiP window (or expand inline video controls directly inside chat turns).
+- **Live TAE Preview**: Inline previews appear on job cards while rendering (enable in **Settings → Live Latent Preview**; needs a TAE decoder in `vae_approx/`). The floating PiP window is off by default — enable **Auto-open floating preview** in Settings, or open it manually any time with `PiP ⧉`.
+- **Video Reference Trim**: Use **Trim** on a video reference to pin a `[start, end]` window; playback loops inside the green selection (greyed-out remainder excluded), and the window is used for both chat vision and the render graph.
+- **Keep Ref Audio**: On by default for video references (toggle in the reference tray); `V2V_GUIDE` renders reuse the original audio as the motion guide track.
 
 ---
 
@@ -179,7 +183,10 @@ Unlike specialized single-machine setups, the repository ships with neutral, har
 | `generation.steps` | `6` | 6-step distilled/turbo friendly baseline (`1`–`50`) |
 | `generation.seed` | `0` | Fixed `0` seed by default (toggle lock/random in composer) |
 | `generation.sampler_name` | `er_sde` | ER-SDE sampler (`power_shift` scheduler) |
+| `generation.use_video_audio` | `true` | Keep reference video audio by default (toggle in the tray) |
 | `attention.preset` | `curveattn_vsa_chunked` | Sparse CurveAttn + chunked QKV for peak VRAM efficiency |
+| `live_preview.enabled` | `true` | TAE live frames on job cards (floating PiP auto-open is separate) |
+| `live_preview.pip_auto_open` | `false` | Floating PiP stays hidden until enabled in Settings or opened manually |
 | `live_preview.tae_decoder` | `auto` | Auto-selects discovered TAE decoder |
 | `llm.context_length` | `32768` | Balanced 32K VLM context window |
 | `generation.loras` | `[]` | Clean start with no pre-bound LoRAs |
@@ -205,8 +212,8 @@ Run the portable unit & integration test suite (no external GPU weights required
 - **Apply-and-switch LLM spins or reports `ok: false`**: switching recycles the berth daemon + gateway so the new model definition takes effect live; the first chat then loads the engine with progress. If apply says berth did not pick up the config, do a full `./scripts/stop_stack.sh --all && ./scripts/start_stack.sh` and retry.
 - **No models showing in dropdowns**: Verify filenames use `.safetensors` (ComfyUI) or `.gguf` (LLM), click **Models → Folders** in the Web UI to add external paths, and check the skipped-corrupted notice if a partial download is present.
 - **`sol_attn is not available on this GPU` / renders fall back to dense**: sparse CurveAttn presets need the compiled Comfy Kitchen `sol_attn` kernels — NVIDIA `sm_80+` (Ampere / RTX 30xx or newer) or WMMA HIP, a CUDA PyTorch build, and a visible GPU. When the probe fails, `KeystoneCurveAttnSparse` logs a warning and renders with dense attention instead of erroring, and the pipeline steps `curveattn_*` presets down to `dense_kitchen` (check workflow `notes`). On a supported GPU keep **Attention → Keystone VSA**; on older/iGPU/CPU-only hosts use **Attention → Dense Kitchen**.
+- **No live TAE preview frames (inline or PiP)**: check **Settings → Live Latent Preview** is enabled and a TAE decoder exists in `vae_approx/` (`tae_decoder: auto` picks one). If the floating window stays hidden, enable **Auto-open floating preview** or open it manually with `PiP ⧉`.
 - **Check your backend**: `.venv/bin/python -c "import torch,comfy_kitchen as ck; print(torch.__version__, torch.cuda.is_available(), ck.sol_attn_is_available())"` and `nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv` (needs `8.0+`). Fresh installs must install the CUDA torch first: `TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128 ./scripts/setup_venv.sh` (or `cu130` / `rocm6.3`).
-- **Chat answers empty right after swapping in a long video**: reference clips are resampled to at most 32 frames; a 46s+ clip at full rate would overflow the LLM context and the engine replies with an empty completion (now surfaced as an error, not a silent empty turn). Prefer short reference clips and, if the error names context size, raise the LLM context window or drop superseded attachments.
 
 ---
 

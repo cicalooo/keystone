@@ -593,7 +593,7 @@ class GenerationConfig:
     scheduler: str = "power_shift"
     shift_video: float = 12.0
     shift_audio: float = 3.0
-    use_video_audio: bool = False
+    use_video_audio: bool = True
     lora_quantized_layers: str = "auto"
     loras: list[dict[str, Any]] = field(default_factory=list)
 
@@ -601,6 +601,7 @@ class GenerationConfig:
 @dataclass
 class LivePreviewConfig:
     enabled: bool = True
+    pip_auto_open: bool = False
     tae_decoder: str = "auto"
     preview_frames: int = 0
     preview_fps: int = 24
@@ -609,6 +610,16 @@ class LivePreviewConfig:
     tae_mode: str = "auto"
     encode_quality: str = "auto"
     vae_preview: str = "off"
+
+
+@dataclass
+class UIConfig:
+    pip_auto_open: bool = False
+    theme: str = "keystone"
+    chat_display: str = "auto"
+    sidebar_collapsed: bool = False
+    video_muted: bool = False
+    version: int = 1
 
 
 @dataclass
@@ -626,6 +637,7 @@ class PipelineConfig:
     attention: AttentionConfig = field(default_factory=AttentionConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     live_preview: LivePreviewConfig = field(default_factory=LivePreviewConfig)
+    ui: UIConfig = field(default_factory=UIConfig)
     discovered_models: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -663,8 +675,9 @@ class H3GenerationRequest:
     ref_images: list[str] = field(default_factory=list)
     ref_videos: list[str] = field(default_factory=list)
     ref_audios: list[str] = field(default_factory=list)
-    use_video_audio: bool = False
+    use_video_audio: bool = True
     guide_audio: bool = False
+    video_trims: dict[str, list[float]] | None = None
     loras: list[dict[str, Any]] = field(default_factory=list)
     lora_quantized_layers: str | None = None
     filename_prefix: str = "video/keystone"
@@ -969,12 +982,43 @@ def save_pipeline_config(cfg: PipelineConfig, path: str | Path | None = None) ->
     """Atomically persist PipelineConfig (excluding runtime-only discovery/path metadata)."""
     target = Path(path or cfg.config_path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target.parent, 0o700)
+    except OSError:
+        pass
     save_dict = cfg.to_dict()
     save_dict.pop("discovered_models", None)
     save_dict.pop("config_path", None)
     tmp = target.with_suffix(target.suffix + ".tmp")
-    tmp.write_text(json.dumps(save_dict, indent=2), encoding="utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(save_dict, indent=2))
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     tmp.replace(target)
+    try:
+        os.chmod(target, 0o600)
+        dir_fd = os.open(str(target.parent), os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
     return target
 
 
@@ -984,7 +1028,15 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
     cfg = PipelineConfig(config_path=str(cfg_path))
 
     if cfg_path.is_file():
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            bak = cfg_path.with_suffix(cfg_path.suffix + ".bak")
+            try:
+                shutil.copy2(cfg_path, bak)
+            except OSError:
+                pass
+            raw = {}
         for key in ("host", "port", "state_dir"):
             if key in raw:
                 setattr(cfg, key, raw[key])
@@ -998,12 +1050,17 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
             ("attention", cfg.attention),
             ("generation", cfg.generation),
             ("live_preview", cfg.live_preview),
+            ("ui", cfg.ui),
         ):
             sub = raw.get(section)
             if isinstance(sub, dict):
                 for k, v in sub.items():
                     if hasattr(cls_inst, k):
                         setattr(cls_inst, k, v)
+        if cfg.ui.chat_display not in ("auto", "open", "collapsed"):
+            cfg.ui.chat_display = "auto"
+        if not isinstance(cfg.ui.theme, str) or not cfg.ui.theme:
+            cfg.ui.theme = "keystone"
 
     cfg.model_stores.comfy_model_dirs = _normalize_dir_list(cfg.model_stores.comfy_model_dirs)
     cfg.model_stores.llm_model_dirs = _normalize_dir_list(cfg.model_stores.llm_model_dirs)

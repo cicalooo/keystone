@@ -571,14 +571,16 @@ def test_stream_chat_empty_completion_raises_instead_of_fake_done():
 def test_keep_audio_request_mapping_and_audio_tag(tmp_path):
     from pipeline.vision_llm import VisionLLMClient
 
-    assert PipelineConfig().generation.use_video_audio is False
+    assert PipelineConfig().generation.use_video_audio is True
 
     pipe = load_pipeline(tmp_path / "config.json")
     st = _make_store(tmp_path)
     srv = StudioServer(pipe, st)
     try:
         r1, _ = srv._request_from_body({"prompt": "x", "mode": "T2VA"})
-        assert r1.use_video_audio is False
+        assert r1.use_video_audio is True
+        r1b, _ = srv._request_from_body({"prompt": "x", "mode": "T2VA", "use_video_audio": False})
+        assert r1b.use_video_audio is False
         r2, _ = srv._request_from_body({"prompt": "x", "mode": "REF2VA", "use_video_audio": True})
         assert r2.use_video_audio is True
         pipe.config.generation.use_video_audio = True

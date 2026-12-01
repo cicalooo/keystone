@@ -297,3 +297,40 @@ def test_legacy_plaintext_db_migration_and_vacuum(tmp_path):
         assert att is not None and att["filename"] == "LEGACY_PLAIN_FILE.png"
     finally:
         st.close()
+
+
+def test_vault_dek_rotation_rewraps_and_keeps_data(tmp_path):
+    kr = MemoryKeyring()
+    vault = VaultManager(tmp_path / "vault.json", keyring=kr)
+    vault.unlock_or_init()
+    ct = vault.encrypt_str("rotate-me", "keystone-v1:messages:m1:content")
+    old_blob = (tmp_path / "vault.json").read_text(encoding="utf-8")
+    new_id = vault.rotate_dek()
+    assert new_id and vault.dek_id == new_id
+    assert vault.key_version == 2
+    assert vault.decrypt_str(ct, "keystone-v1:messages:m1:content") == "rotate-me"
+    assert (tmp_path / "vault.json").read_text(encoding="utf-8") != old_blob
+    assert new_id in (tmp_path / "vault.json").read_text(encoding="utf-8")
+
+
+def test_metrics_and_outputs_encrypted_at_rest(tmp_path):
+    kr = MemoryKeyring()
+    vault = VaultManager(tmp_path / "vault.json", keyring=kr)
+    st = StudioStore(tmp_path / "studio.db", vault=vault)
+    try:
+        conv = st.create_conversation(title="t")
+        msg = st.add_message(conv["id"], "assistant", "hello", metrics={"tok": "SECRET_METRICS_123"})
+        assert msg["metrics"] == {"tok": "SECRET_METRICS_123"}
+        raw = (tmp_path / "studio.db").read_bytes()
+        assert b"SECRET_METRICS_123" not in raw
+        jid = st.create_job(
+            prompt_id="p9", conversation_id=conv["id"], message_id=msg["id"],
+            aspect_ratio="9:16", duration=5.0, mode="T2VA",
+            attention_preset="curveattn_vsa_chunked", cache_preset="off",
+        )
+        st.update_job_by_prompt_id("p9", outputs=[{"kind": "video", "tag": "SECRET_OUTPUT_456"}])
+        job = st.get_job(jid)
+        assert job["outputs"] == [{"kind": "video", "tag": "SECRET_OUTPUT_456"}]
+        assert b"SECRET_OUTPUT_456" not in (tmp_path / "studio.db").read_bytes()
+    finally:
+        st.close()

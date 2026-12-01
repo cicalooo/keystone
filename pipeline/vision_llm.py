@@ -68,7 +68,8 @@ Duration: <N> seconds | Aspect ratio: <W:H>
 ```
 
 Rules:
-- Echo the active Target Defaults (`Mode`, `Duration`, `Aspect ratio`) verbatim on the two header lines — overriding any earlier turn's header values in conversation history — unless the user's latest message explicitly requests a different setting. All 19 official ratios (portrait, landscape, and square) are valid for `<W:H>`.
+- Adopt the active Target Defaults (`Mode`, `Duration`, `Aspect ratio`, `Resolution`, `Steps`) silently and echo them verbatim on the two header lines every turn, overriding any earlier turn's header values in conversation history. Toggles arrive as updated Target Defaults, not user text: never ask to confirm settings, never describe the change, never revert to history values, never add a confirmation sentence before `Mode:`. All 19 official ratios (portrait, landscape, and square) are valid for `<W:H>`.
+- When 1+ `<Video N>` is attached and the user asks to swap, replace, change, or edit the subject, person, face, wardrobe, or character while keeping, retaining, or preserving the same motion, action, pose, camera, rhythm, or sound/audio, emit `Mode: V2V_GUIDE` with the Ref guide's 6-section layout and describe the retained motion in `retention_analysis:`. Use `REF2VA` only for subject, scene, style, or keyframe refs without motion pinning.
 - Put NO conversational filler, greetings, or explanations before the `Mode:` line or after the closing ``` fence. Always emit the complete, standalone ready-to-render prompt inside the ```prompt block.
 - Never invent `<Picture i>`, `<Video k>`, or `<Audio j>` indices beyond the attached media counts.
 - `[Shot 1]` has NO timestamp; subsequent shots use strictly increasing `[Shot N] At MM:SS.mmm, ...` cut times strictly within the effective duration.
@@ -154,6 +155,9 @@ def build_system_prompt(
     aspect_ratio: str,
     attachments: list[dict[str, Any]] | None = None,
     custom_system_prompt: str | None = None,
+    megapixels: float | None = None,
+    steps: int | None = None,
+    h3_snap_mode: str | None = None,
 ) -> tuple[str, str]:
     """Assemble the full system prompt from the official MiniMax H3 Base or Ref guide."""
     if custom_system_prompt:
@@ -188,11 +192,16 @@ def build_system_prompt(
         guide_text,
         _OUTPUT_CONTRACT,
         (
-            f"Current Target Defaults (override any earlier turn's header values unless the user's latest message asks otherwise): "
+            f"Current Target Defaults (toggles are authoritative; adopt silently, echo verbatim, never ask to confirm): "
             f"Mode={mode.upper()}, "
             f"Duration={dur_str} seconds (snapped S.SS={actual_s:.2f}s / {snapped_frames} frames @ 24fps; keep all shot cut times strictly below {actual_s:.2f}s), "
             f"Aspect ratio={safe_ar}. "
-            f"Attached media counts: {n_img} image(s), {n_vid} video(s), {n_aud} audio(s)."
+            f"Render hints (not prompt body content): "
+            f"Resolution={(f'{float(megapixels):g}MP' if megapixels is not None else 'default')}, "
+            f"Steps={(int(steps) if steps is not None else 'default')}, "
+            f"Snap={str(h3_snap_mode or 'nearest').lower()}. "
+            f"Attached media counts: {n_img} image(s), {n_vid} video(s), {n_aud} audio(s). "
+            f"When video attached and user keeps motion/action/camera/sound while swapping the subject/person, prefer Mode V2V_GUIDE."
         ),
     ]
     if extra:
@@ -695,6 +704,9 @@ class VisionLLMClient:
         default_mode: str = "REF2VA",
         default_duration: float = 8.0,
         default_aspect_ratio: str = "9:16",
+        default_megapixels: float | None = None,
+        default_steps: int | None = None,
+        default_snap: str | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Acquire Berth LLM turn and stream reasoning + content deltas as dicts."""
@@ -736,6 +748,9 @@ class VisionLLMClient:
             aspect_ratio=default_aspect_ratio,
             attachments=att_list,
             custom_system_prompt=custom_system_prompt,
+            megapixels=default_megapixels,
+            steps=default_steps,
+            h3_snap_mode=default_snap,
         )
         yield {
             "type": "status",

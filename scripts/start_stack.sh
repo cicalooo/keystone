@@ -75,7 +75,7 @@ cleanup() {
   CLEANED_UP=1
   trap - EXIT INT TERM HUP
   echo
-  echo "[keystone] Shutting down..."
+  echo "[keystone] Terminal closed / shutting down full stack..."
 
   local i
   for (( i=${#STARTED_PIDS[@]}-1; i>=0; i-- )); do
@@ -85,10 +85,7 @@ cleanup() {
     rm -f "$PID_DIR/$name.pid"
   done
 
-  if [ -x "$BERTH_BIN" ]; then
-    timeout 6 "$BERTH_BIN" stop keystone-llamacpp --wait >/dev/null 2>&1 || true
-    timeout 6 "$BERTH_BIN" stop keystone-ninfer --wait >/dev/null 2>&1 || true
-  fi
+  "$KEYSTONE_DIR/scripts/stop_stack.sh" --all || true
   echo "[keystone] Stopped."
 }
 

@@ -81,8 +81,9 @@ const state = {
   clipDevice: "default",
   videoVaeName: "",
   audioVaeName: "",
-  useVideoAudio: false,
-
+  useVideoAudio: true,
+  useVideoAudioTouched: false,
+  pipAutoOpen: false,
   attentionPreset: "curveattn_vsa_chunked",
   attention: {
     auto_vram_guard: true,
@@ -333,6 +334,7 @@ function applyTheme(themeId, persist = true) {
   }
   if (persist) {
     try { localStorage.setItem("keystone_theme", found.id); } catch {}
+    scheduleAutoSave();
   }
   const lbl = $("theme-btn-label");
   if (lbl) lbl.textContent = found.short;
@@ -454,6 +456,7 @@ function setChatDisplayMode(mode) {
   try { localStorage.setItem("keystone_chat_display", clean); } catch {}
   state.cardOpenOverrides.clear();
   syncChatDisplayControls();
+  scheduleAutoSave();
   if (!state.chatStreaming) renderChat();
 }
 
@@ -540,6 +543,7 @@ function renderAspectFlyout() {
       updateAspectButtonLabel();
       closeAspectFlyout();
       scheduleAutoSave(true);
+      flashSettingsApplied();
     });
   });
 }
@@ -565,6 +569,14 @@ function setAutosaveState(kind, text) {
   if (kind === "saving") el.classList.add("saving");
   else if (kind === "error") el.classList.add("error");
   el.textContent = text;
+}
+
+function flashSettingsApplied() {
+  const el = $("autosave-badge");
+  if (!el) return;
+  el.classList.remove("error");
+  el.classList.add("saving");
+  el.textContent = "✓ Saved · applies next turn";
 }
 
 function buildSettingsPayload() {
@@ -618,9 +630,18 @@ function buildSettingsPayload() {
       encode_cache: !!$("set-encode-cache")?.checked,
     },
     live_preview: {
-      enabled: !!$("set-lp-enabled")?.checked,
+      enabled: $("set-lp-enabled") ? !!$("set-lp-enabled").checked : true,
+      pip_auto_open: !!state.pipAutoOpen,
       tae_decoder: $("set-lp-tae")?.value || "taeh3_taehv_madebyollin.safetensors",
       max_resolution: Number($("set-lp-res")?.value || 512),
+    },
+    ui: {
+      pip_auto_open: !!state.pipAutoOpen,
+      theme: state.theme || "keystone",
+      chat_display: state.chatDisplayMode || "auto",
+      sidebar_collapsed: !!$("sidebar")?.classList.contains("collapsed"),
+      video_muted: !!state.videoMuted,
+      version: 1,
     },
     llm: {
       max_tokens: Number($("set-llm-max-tokens")?.value || 8192),
@@ -864,7 +885,7 @@ function syncControlsFromState() {
   if ($("set-hw-guard-mp")) $("set-hw-guard-mp").value = state.hardware.vram_guard_max_mp ?? 0.5;
   if ($("set-hw-guard-dur")) $("set-hw-guard-dur").value = state.hardware.vram_guard_max_duration ?? 10;
   if ($("set-hw-allow-vae-prev")) $("set-hw-allow-vae-prev").checked = !!state.hardware.allow_vae_preview;
-
+  if ($("set-pip-auto-open")) $("set-pip-auto-open").checked = !!state.pipAutoOpen;
   syncChatDisplayControls();
   renderGenerationPresets();
   updateAttentionDrawerVisibility();
@@ -1224,13 +1245,14 @@ function renderAttachments() {
   header.innerHTML = `
     <span>Pinned references (${state.attachments.length}) · kept across chat turns</span>
     ${hasImg && !hasVid ? `<button class="ref-role-pill" id="btn-toggle-ref-role" title="Switch how attached reference images are used">${escapeHtml(roleLabel)}</button>` : ""}
-    ${state.attachments.some((a) => a.kind === "video") ? `<button class="ref-role-pill" id="btn-toggle-ref-audio" title="Keep the original reference video audio instead of generating new audio">${state.useVideoAudio ? "✓ Keep ref audio" : "Keep ref audio"}</button>` : ""}
+    ${state.attachments.some((a) => a.kind === "video") ? `<button class="ref-role-pill" id="btn-toggle-ref-audio" title="Keep the original reference video audio instead of generating new audio · on by default for video">${state.useVideoAudio ? "✓ Keep ref audio" : "Keep ref audio"}</button>` : ""}
     <button class="ref-clear-btn" id="btn-clear-refs" title="Remove all pinned references">Clear refs</button>
   `;
   strip.appendChild(header);
   const refAudioBtn = header.querySelector("#btn-toggle-ref-audio");
   if (refAudioBtn) refAudioBtn.addEventListener("click", () => {
     state.useVideoAudio = !state.useVideoAudio;
+    state.useVideoAudioTouched = true;
     renderAttachments();
     scheduleAutoSave(true);
   });
@@ -1299,6 +1321,9 @@ function pinAttachmentToTray(att) {
       url: att.url || `/api/media/${att.id}`,
       thumb_url: att.thumb_url || `/api/media/${att.id}/thumb`,
     });
+    if (att.kind === "video" && !state.useVideoAudioTouched) {
+      state.useVideoAudio = true;
+    }
     if (state.mode === "T2VA") {
       state.mode = "REF2VA";
       $("pipe-mode").value = "REF2VA";
@@ -1311,6 +1336,9 @@ function pinAttachmentToTray(att) {
 
 let _trimAttId = null;
 let _trimBound = false;
+let _trimDur = 0;
+let _trimRaf = 0;
+let _trimDrag = null;
 function fmtTrimSec(s) { return `${Number(s).toFixed(1)}`; }
 function trimModalEls() {
   return {
@@ -1318,84 +1346,233 @@ function trimModalEls() {
     sNum: $("trim-start"), eNum: $("trim-end"),
     sR: $("trim-start-r"), eR: $("trim-end-r"),
     hint: $("trim-hint"), range: $("trim-range-label"),
+    frame: $("trim-frame-label"), loop: $("trim-loop"),
+    timeline: $("trim-timeline"), sel: $("trim-sel"),
+    exclL: $("trim-excl-left"), exclR: $("trim-excl-right"),
+    hStart: $("trim-handle-start"), hEnd: $("trim-handle-end"),
+    playhead: $("trim-playhead"),
   };
 }
+function _trimVals() {
+  const { sNum, eNum } = trimModalEls();
+  const dur = _trimDur > 0 ? _trimDur : (Math.max(0, parseFloat(sNum?.max) || 0) || 0);
+  let s = Math.max(0, parseFloat(sNum?.value) || 0);
+  let e = parseFloat(eNum?.value);
+  if (!isFinite(e)) e = dur;
+  e = Math.max(0, e);
+  if (dur > 0) {
+    s = Math.min(s, Math.max(0, dur - 0.1));
+    e = Math.min(Math.max(e, s + 0.1), dur);
+    if (!(e > s)) e = Math.min(dur, s + 0.1);
+  } else if (!(e > s)) {
+    e = s + 0.1;
+  }
+  return { s, e, dur };
+}
+function _paintTrimTimeline(s, e, dur, ct) {
+  const { sel, exclL, exclR, playhead, timeline, hStart, hEnd } = trimModalEls();
+  const span = dur > 0 ? dur : Math.max(e, 0.1);
+  const pct = (v) => `${Math.max(0, Math.min(100, (v / span) * 100))}%`;
+  if (sel) { sel.style.left = pct(s); sel.style.width = pct(Math.max(0, e - s)); }
+  if (exclL) exclL.style.width = pct(s);
+  if (exclR) { exclR.style.left = pct(e); exclR.style.right = "0"; }
+  if (hStart) hStart.style.left = pct(s);
+  if (hEnd) hEnd.style.left = pct(e);
+  if (playhead && isFinite(ct)) playhead.style.left = pct(Math.max(0, ct));
+  if (timeline) {
+    timeline.setAttribute("aria-valuemin", "0");
+    timeline.setAttribute("aria-valuemax", fmtTrimSec(span));
+    timeline.setAttribute("aria-valuetext", `${fmtTrimSec(s)} to ${fmtTrimSec(e)} of ${fmtTrimSec(span)} seconds`);
+  }
+  if (hStart) hStart.setAttribute("aria-valuetext", `${fmtTrimSec(s)} seconds`);
+  if (hEnd) hEnd.setAttribute("aria-valuetext", `${fmtTrimSec(e)} seconds`);
+}
+function setTrim(s, e, { seek = false } = {}) {
+  const { sNum, eNum, sR, eR, vid } = trimModalEls();
+  const dur = _trimDur > 0 ? _trimDur : 0;
+  if (dur > 0) {
+    s = Math.max(0, Math.min(Number(s) || 0, dur - 0.1));
+    e = Math.min(Math.max(isFinite(Number(e)) ? Number(e) : dur, s + 0.1), dur);
+  }
+  if (sNum) sNum.value = fmtTrimSec(s);
+  if (eNum) eNum.value = fmtTrimSec(e);
+  if (sR) { sR.max = Math.max(dur, 0.1); sR.value = s; }
+  if (eR) { eR.max = Math.max(dur, 0.1); eR.value = e; }
+  if (seek && vid) { try { vid.currentTime = s; } catch {} }
+  updateTrimLabels();
+}
 function updateTrimLabels() {
-  const { sNum, eNum, sR, eR, hint, range } = trimModalEls();
-  const s = Math.max(0, parseFloat(sNum.value) || 0);
-  const e = Math.max(0, parseFloat(eNum.value) || 0);
-  sR.value = s;
-  eR.value = e;
+  const { hint, range, frame, vid } = trimModalEls();
+  const { s, e } = _trimVals();
   const win = Math.max(0, e - s);
-  range.textContent = `${fmtTrimSec(s)}s – ${fmtTrimSec(e)}s (${fmtTrimSec(win)}s selected)`;
-  hint.textContent = `≈${Math.max(0, Math.round(win * 2))} frames at 2fps · capped at 32 frames per reference`;
+  if (range) range.textContent = `${fmtTrimSec(s)}s – ${fmtTrimSec(e)}s (${fmtTrimSec(win)}s selected)`;
+  if (hint) hint.textContent = `≈${Math.max(0, Math.round(win * 2))} frames at 2fps · capped at 32 frames per reference`;
+  if (frame) frame.textContent = `${fmtTrimSec(win)}s · ${Math.max(0, Math.round(win * 2))}f`;
+  _paintTrimTimeline(s, e, _trimDur, vid ? vid.currentTime : s);
+}
+function _trimTick() {
+  const { modal, vid, loop } = trimModalEls();
+  if (!modal || modal.classList.contains("hidden")) return;
+  const { s, e } = _trimVals();
+  if (vid && !vid.paused && isFinite(vid.duration)) {
+    _paintTrimTimeline(s, e, _trimDur, vid.currentTime);
+    if (loop?.checked && e > s && (vid.currentTime >= e - 0.05 || vid.currentTime < s - 0.25)) {
+      try { vid.currentTime = s; } catch {}
+    }
+  }
+  _trimRaf = requestAnimationFrame(_trimTick);
+}
+function _trimStopTick() {
+  if (_trimRaf) cancelAnimationFrame(_trimRaf);
+  _trimRaf = 0;
+}
+function _trimSeekFromEvent(e) {
+  const { timeline } = trimModalEls();
+  const rect = timeline.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / Math.max(1, rect.width);
+  return Math.max(0, Math.min(1, x)) * (_trimDur || 0);
+}
+function _bindTrimModalOnce() {
+  if (_trimBound) return;
+  _trimBound = true;
+  const close = () => closeTrimModal();
+  $("btn-close-trim").addEventListener("click", close);
+  $("btn-cancel-trim").addEventListener("click", close);
+  $("trim-modal").addEventListener("click", (e) => { if (e.target.id === "trim-modal") close(); });
+  const { sNum, eNum, vid, loop, timeline, hStart, hEnd } = trimModalEls();
+  const onNum = (which) => () => {
+    const { s, e } = _trimVals();
+    if (which === "s") setTrim(Math.min(s, e - 0.1), e, { seek: true });
+    else setTrim(s, Math.max(e, s + 0.1));
+    updateTrimLabels();
+  };
+  sNum.addEventListener("input", onNum("s"));
+  eNum.addEventListener("input", onNum("e"));
+  sNum.addEventListener("change", onNum("s"));
+  eNum.addEventListener("change", onNum("e"));
+  vid.addEventListener("loadedmetadata", () => {
+    if (isFinite(vid.duration) && vid.duration > 0) {
+      _trimDur = vid.duration;
+      const { s, e } = _trimVals();
+      setTrim(Math.min(s, _trimDur - 0.1), Math.min(Math.max(e, 0.1), _trimDur));
+    }
+  });
+  vid.addEventListener("timeupdate", updateTrimLabels);
+  vid.addEventListener("click", () => { if (vid.paused) vid.play().catch(() => {}); else vid.pause(); });
+  $("btn-trim-play-sel")?.addEventListener("click", () => {
+    const { s } = _trimVals();
+    try { vid.currentTime = s; } catch {}
+    vid.play().catch(() => {});
+  });
+  loop?.addEventListener("change", updateTrimLabels);
+  const dragMove = (ev) => {
+    if (!_trimDrag) return;
+    const t = _trimSeekFromEvent(ev);
+    const { s: cs, e: ce } = _trimVals();
+    if (_trimDrag === "s") setTrim(Math.min(t, ce - 0.1), ce);
+    else if (_trimDrag === "e") setTrim(cs, Math.max(t, cs + 0.1));
+    else if (_trimDrag === "body") {
+      const win = _trimDragWin || (ce - cs);
+      const half = win / 2;
+      let ns = Math.max(0, Math.min(t - half, _trimDur - win));
+      setTrim(ns, ns + win);
+    }
+  };
+  let _trimDragWin = 0;
+  const endDrag = () => { _trimDrag = null; };
+  hStart.addEventListener("pointerdown", (ev) => { _trimDrag = "s"; hStart.setPointerCapture?.(ev.pointerId); ev.preventDefault(); });
+  hEnd.addEventListener("pointerdown", (ev) => { _trimDrag = "e"; hEnd.setPointerCapture?.(ev.pointerId); ev.preventDefault(); });
+  timeline.addEventListener("pointerdown", (ev) => {
+    if (ev.target === hStart || ev.target === hEnd) return;
+    const t = _trimSeekFromEvent(ev);
+    const { s: cs, e: ce } = _trimVals();
+    if (t >= cs && t <= ce) {
+      _trimDrag = "body";
+      _trimDragWin = ce - cs;
+      timeline.setPointerCapture?.(ev.pointerId);
+    } else if (loop?.checked) {
+      try { vid.currentTime = cs; } catch {}
+      vid.play().catch(() => {});
+    } else {
+      try { vid.currentTime = t; } catch {}
+    }
+    ev.preventDefault();
+  });
+  timeline.addEventListener("pointermove", dragMove);
+  timeline.addEventListener("pointerup", endDrag);
+  timeline.addEventListener("pointercancel", endDrag);
+  const nudge = (which, dir, big) => {
+    const { s, e } = _trimVals();
+    const d = dir * (big ? 1.0 : 0.1);
+    if (which === "s") setTrim(s + d, e, { seek: true });
+    else setTrim(s, e + d);
+  };
+  for (const [el, which] of [[hStart, "s"], [hEnd, "e"]]) {
+    el.addEventListener("keydown", (kev) => {
+      if (kev.key === "ArrowLeft" || kev.key === "ArrowRight") {
+        nudge(which, kev.key === "ArrowRight" ? 1 : -1, kev.shiftKey);
+        kev.preventDefault();
+      } else if (kev.key === "Home") {
+        if (which === "s") setTrim(0, _trimVals().e, { seek: true });
+        else setTrim(_trimVals().s, _trimDur);
+        kev.preventDefault();
+      }
+    });
+  }
+  $("btn-trim-full").addEventListener("click", () => {
+    setTrim(0, _trimDur, { seek: true });
+  });
+  $("btn-trim-match-gen").addEventListener("click", () => {
+    const { s } = _trimVals();
+    setTrim(s, Math.min(_trimDur, s + Number(state.duration || 7)));
+  });
+  $("btn-apply-trim").addEventListener("click", () => {
+    const att2 = state.attachments.find((a) => a.id === _trimAttId);
+    if (!att2) { closeTrimModal(); return; }
+    const { s, e } = _trimVals();
+    const dur = _trimDur || Number(att2.duration_s) || 0;
+    if (dur > 0 && e > s && (s > 0.05 || e < dur - 0.05)) {
+      att2.trim_start = Math.round(s * 10) / 10;
+      att2.trim_end = Math.round(e * 10) / 10;
+    } else {
+      delete att2.trim_start;
+      delete att2.trim_end;
+    }
+    closeTrimModal();
+    renderAttachments();
+    syncConversationMeta({ ref_attachments: state.attachments });
+  });
 }
 function openTrimModal(attId) {
   const att = state.attachments.find((a) => a.id === attId);
   if (!att || att.kind !== "video") return;
   _trimAttId = attId;
-  if (!_trimBound) {
-    _trimBound = true;
-    const close = () => closeTrimModal();
-    $("btn-close-trim").addEventListener("click", close);
-    $("btn-cancel-trim").addEventListener("click", close);
-    $("trim-modal").addEventListener("click", (e) => { if (e.target.id === "trim-modal") close(); });
-    for (const id of ["trim-start", "trim-end"]) {
-      $(id).addEventListener("input", () => {
-        updateTrimLabels();
-        if (id === "trim-start") $("trim-preview").currentTime = parseFloat($("trim-start").value) || 0;
-      });
-    }
-    $("btn-trim-full").addEventListener("click", () => {
-      const att2 = state.attachments.find((a) => a.id === _trimAttId);
-      const dur = Number(att2?.duration_s) || 0;
-      $("trim-start").value = 0;
-      $("trim-end").value = dur.toFixed(1);
-      updateTrimLabels();
-    });
-    $("btn-trim-match-gen").addEventListener("click", () => {
-      const att2 = state.attachments.find((a) => a.id === _trimAttId);
-      const dur = Number(att2?.duration_s) || 0;
-      const s = Math.max(0, parseFloat($("trim-start").value) || 0);
-      $("trim-end").value = Math.min(dur, s + Number(state.duration || 7)).toFixed(1);
-      updateTrimLabels();
-    });
-    $("btn-apply-trim").addEventListener("click", () => {
-      const att2 = state.attachments.find((a) => a.id === _trimAttId);
-      if (!att2) { closeTrimModal(); return; }
-      const dur = Number(att2.duration_s) || 0;
-      const s = Math.max(0, parseFloat($("trim-start").value) || 0);
-      let e = parseFloat($("trim-end").value);
-      if (!isFinite(e)) e = dur;
-      e = Math.min(dur || e, Math.max(e, 0));
-      if (dur > 0 && e > s && (s > 0 || e < dur)) {
-        att2.trim_start = Math.round(s * 10) / 10;
-        att2.trim_end = Math.round(e * 10) / 10;
-      } else {
-        delete att2.trim_start;
-        delete att2.trim_end;
-      }
-      closeTrimModal();
-      renderAttachments();
-      syncConversationMeta({ ref_attachments: state.attachments });
-    });
-  }
-  const dur = Number(att.duration_s) || 0;
-  const { modal, vid, sNum, eNum, sR, eR } = trimModalEls();
+  _bindTrimModalOnce();
+  const { modal, vid, sNum, eNum, sR, eR, loop } = trimModalEls();
+  _trimDur = Number(att.duration_s) || 0;
   $("trim-modal-title").textContent = `Trim video reference — ${att.filename}`;
+  vid.pause();
   vid.src = att.url || `/api/media/${att.id}`;
-  for (const [el, v] of [[sNum, Number(att.trim_start) || 0], [eNum, att.trim_end != null ? Number(att.trim_end) : dur], [sR, Number(att.trim_start) || 0], [eR, att.trim_end != null ? Number(att.trim_end) : dur]]) {
-    el.max = Math.max(dur, 0.1);
+  vid.load();
+  const s0 = Number(att.trim_start) || 0;
+  const e0 = att.trim_end != null ? Number(att.trim_end) : (_trimDur || 0);
+  for (const [el, v] of [[sNum, s0], [eNum, e0], [sR, s0], [eR, e0]]) {
+    if (!el) continue;
+    el.max = Math.max(_trimDur || e0 || 0.1, 0.1);
     el.value = v;
   }
-  vid.currentTime = Number(att.trim_start) || 0;
+  if (loop) loop.checked = true;
+  try { vid.currentTime = s0; } catch {}
   updateTrimLabels();
   modal.classList.remove("hidden");
+  _trimStopTick();
+  _trimRaf = requestAnimationFrame(_trimTick);
 }
 function closeTrimModal() {
+  _trimStopTick();
   $("trim-modal").classList.add("hidden");
   const vid = $("trim-preview");
-  if (vid) vid.removeAttribute("src");
+  if (vid) { try { vid.pause(); } catch {} vid.removeAttribute("src"); vid.load?.(); }
   _trimAttId = null;
 }
 
@@ -1411,6 +1588,7 @@ function setGlobalVideoMuted(muted) {
     b.textContent = state.videoMuted ? "🔇" : "🔊";
     b.title = state.videoMuted ? "Unmute inline videos" : "Mute inline videos";
   });
+  scheduleAutoSave();
 }
 
 function createPreviewCardEl(job) {
@@ -1570,6 +1748,7 @@ function createPreviewCardEl(job) {
 
   card.querySelector(".preview-dismiss").addEventListener("click", () => card.remove());
   card.querySelector(".preview-pip-btn").addEventListener("click", () => {
+    pip.markUserOpened();
     if (isDone && firstOut) {
       pip.openForOutput({ url: firstOut.url, relPath: firstOut.rel_path, title: firstOut.filename });
     } else {
@@ -1883,6 +2062,9 @@ async function uploadFiles(fileList) {
   if (!res.ok) throw new Error(data.error || "Upload failed");
   for (const a of data.attachments || []) {
     state.attachments.push(a);
+    if (a.kind === "video" && !state.useVideoAudioTouched) {
+      state.useVideoAudio = true;
+    }
   }
   if (state.attachments.length && state.mode === "T2VA") {
     state.mode = "REF2VA";
@@ -1987,6 +2169,9 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
     mode: effectiveMode,
     duration: state.duration,
     aspect_ratio: state.aspectRatio,
+    megapixels: state.megapixels,
+    steps: state.steps,
+    h3_snap_mode: state.h3SnapMode || "nearest",
   };
 
   const thread = $("chat-thread");
@@ -2254,7 +2439,13 @@ function buildWorkflowRequestBody(overrides = {}) {
     loras: state.loras,
     lora_quantized_layers: state.loraQuantizedLayers,
     attachment_ids: overrides.attachment_ids ?? state.attachments.map((x) => x.id),
+    attachment_trims: overrides.attachment_trims ?? Object.fromEntries(
+      state.attachments
+        .filter((a) => a.kind === "video" && a.trim_end != null)
+        .map((a) => [a.id, [Number(a.trim_start) || 0, Number(a.trim_end)]])
+    ),
     use_video_audio: !!state.useVideoAudio,
+    guide_audio: !!state.useVideoAudio && (overrides.mode || state.mode) === "V2V_GUIDE",
     batch_count: overrides.batch_count || 1,
   };
 }
@@ -2398,7 +2589,7 @@ async function renderOutputs() {
     `;
     const pipBtn = card.querySelector(".btn-out-pip");
     if (pipBtn) {
-      pipBtn.addEventListener("click", () => pip.openForOutput({ url: item.url, relPath: item.rel_path, title: item.filename }));
+      pipBtn.addEventListener("click", () => { pip.markUserOpened(); pip.openForOutput({ url: item.url, relPath: item.rel_path, title: item.filename }); });
     }
     const frameBtn = card.querySelector(".btn-out-frame");
     if (frameBtn) {
@@ -2660,7 +2851,24 @@ function populateSelectors() {
   state.hardware = { ...state.hardware, ...(cfg.hardware || {}) };
   state.loraQuantizedLayers = gen.lora_quantized_layers || "auto";
   state.loras = Array.isArray(gen.loras) ? gen.loras.map((r) => ({ ...r })) : [];
-  state.useVideoAudio = !!gen.use_video_audio;
+  state.useVideoAudio = gen.use_video_audio ?? true;
+  state.pipAutoOpen = !!(cfg.live_preview?.pip_auto_open ?? cfg.ui?.pip_auto_open ?? false);
+  pip.setAutoOpen(state.pipAutoOpen);
+  const uiCfg = cfg.ui || {};
+  if (uiCfg.theme) state.theme = uiCfg.theme;
+  if (uiCfg.chat_display) state.chatDisplayMode = uiCfg.chat_display;
+  if (typeof uiCfg.video_muted === "boolean") state.videoMuted = uiCfg.video_muted;
+  try {
+    localStorage.setItem("keystone_theme", state.theme);
+    localStorage.setItem("keystone_chat_display", state.chatDisplayMode);
+    localStorage.setItem("keystone_video_muted", state.videoMuted ? "1" : "0");
+    if (uiCfg.sidebar_collapsed !== undefined) {
+      localStorage.setItem("keystone_sidebar_collapsed", uiCfg.sidebar_collapsed ? "1" : "0");
+    }
+  } catch {}
+  if (typeof uiCfg.sidebar_collapsed === "boolean" && $("sidebar")) {
+    $("sidebar").classList.toggle("collapsed", !!uiCfg.sidebar_collapsed);
+  }
 
   state.unetName = cfg.comfy.default_unet;
   state.unetWeightDtype = cfg.comfy.unet_weight_dtype || "default";
@@ -2680,7 +2888,8 @@ function populateSelectors() {
   if ($("set-ref-video-size")) $("set-ref-video-size").value = cfg.cf3090.ref_video_size || "0.15MP";
   if ($("set-ref-qwen-size")) $("set-ref-qwen-size").value = cfg.cf3090.ref_qwen_size || "0.1MP";
   if ($("set-encode-cache")) $("set-encode-cache").checked = !!cfg.cf3090.encode_cache;
-  if ($("set-lp-enabled")) $("set-lp-enabled").checked = !!cfg.live_preview.enabled;
+  if ($("set-lp-enabled")) $("set-lp-enabled").checked = cfg.live_preview.enabled !== false;
+  if ($("set-pip-auto-open")) $("set-pip-auto-open").checked = !!state.pipAutoOpen;
   if ($("set-lp-tae")) $("set-lp-tae").value = cfg.live_preview.tae_decoder;
   if ($("set-lp-res")) $("set-lp-res").value = cfg.live_preview.max_resolution;
   if ($("set-llm-max-tokens")) $("set-llm-max-tokens").value = cfg.llm.max_tokens || 8192;
@@ -2699,6 +2908,7 @@ function wireUI() {
   $("btn-toggle-sidebar").addEventListener("click", () => {
     const collapsed = $("sidebar").classList.toggle("collapsed");
     try { localStorage.setItem("keystone_sidebar_collapsed", collapsed ? "1" : "0"); } catch {}
+    scheduleAutoSave();
   });
 
   $("btn-new-chat").addEventListener("click", async () => {
@@ -2732,6 +2942,7 @@ function wireUI() {
     renderAttachments();
     syncConversationMeta({ h3_mode: state.mode });
     scheduleAutoSave(true);
+    flashSettingsApplied();
   });
   $("pipe-unet").addEventListener("change", (e) => {
     state.unetName = e.target.value;
@@ -2861,6 +3072,7 @@ function wireUI() {
     if ($("composer-steps") && Number($("composer-steps").value) !== next) $("composer-steps").value = next;
     renderGenerationPresets();
     scheduleAutoSave(immediate);
+    flashSettingsApplied();
   };
   const setMpSynced = (rawVal, immediate = false) => {
     const next = clampMegapixels(rawVal);
@@ -2873,6 +3085,7 @@ function wireUI() {
     const fly = $("aspect-flyout");
     if (fly && !fly.classList.contains("hidden")) renderAspectFlyout();
     scheduleAutoSave(immediate);
+    flashSettingsApplied();
   };
 
   $("pipe-steps").addEventListener("input", () => {
@@ -2995,11 +3208,15 @@ function wireUI() {
   for (const id of [
     "set-ref-image-size", "set-ref-video-size", "set-ref-qwen-size",
     "set-encode-cache", "set-lp-enabled", "set-lp-tae",
+    "set-pip-auto-open",
   ]) {
-    $(id)?.addEventListener("change", () => scheduleAutoSave(true));
-  }
-  for (const id of ["set-lp-res", "set-llm-max-tokens", "set-llm-vfps"]) {
-    $(id)?.addEventListener("input", () => scheduleAutoSave(false));
+    $(id)?.addEventListener("change", () => {
+      if (id === "set-pip-auto-open") {
+        state.pipAutoOpen = !!$("set-pip-auto-open")?.checked;
+        pip.setAutoOpen(state.pipAutoOpen);
+      }
+      scheduleAutoSave(true);
+    });
   }
 
   // Queue pane (pushes workspace content rather than hovering) & Global Stop
@@ -3093,7 +3310,6 @@ function wireUI() {
         if (panel.contains(target) || btn === target || btn?.contains(target)) return;
       }
     }
-    if ($("btn-open-llm-badge")?.contains(target) || target === $("btn-open-llm-badge")) return;
     closeAllFlyouts();
   });
   document.addEventListener("keydown", (e) => {
@@ -3146,6 +3362,7 @@ function wireUI() {
     $("composer-duration").value = state.duration;
     updateDurationReadout();
     scheduleAutoSave(true);
+    flashSettingsApplied();
   });
 
   // Mousewheel steppers on Resolution (MP), Steps, Duration (s), and Seed pills
@@ -3232,8 +3449,20 @@ function wireUI() {
 }
 
 async function loadInitialData() {
-  state.bootstrap = await api("/api/bootstrap");
+  try {
+    state.bootstrap = await api("/api/bootstrap");
+    try { localStorage.setItem("keystone_settings_cache", JSON.stringify(state.bootstrap.config || {})); } catch {}
+  } catch (err) {
+    try {
+      const cached = JSON.parse(localStorage.getItem("keystone_settings_cache") || "null");
+      if (cached && state.bootstrap === null) {
+        state.bootstrap = { config: cached, attention_presets: {}, cache_presets: {}, prompt_presets: {} };
+      }
+    } catch {}
+    if (!state.bootstrap) throw err;
+  }
   populateSelectors();
+  applyTheme(state.theme, false);
   updateSidebarLlmBadge();
   const v = state.bootstrap.vault || { unlocked: true };
   setVaultUI(!!v.unlocked, v.error || "");
@@ -3282,11 +3511,6 @@ function updateSidebarLlmBadge() {
   const be = llm.backend === "ninfer" ? "ninfer" : "llama.cpp";
   const mPath = llm.backend === "ninfer" ? llm.ninfer_model_path : llm.model_path;
   const shortText = `${be} · ${shortLlmName(mPath)}`;
-  const badge = $("btn-open-llm-badge");
-  if (badge) {
-    badge.textContent = shortText;
-    badge.title = `Active LLM: ${be} (${mPath || "not set"}) — click to open LLM flyout`;
-  }
   const sum = $("summary-llm");
   if (sum) {
     sum.textContent = shortText;
@@ -3457,12 +3681,6 @@ async function browseFs(pathStr) {
 }
 
 function bindKeystoneStoresUI() {
-  $("btn-open-llm-badge")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    switchTab("chat");
-    openFlyout("llm");
-  });
-
   $("btn-backend-llamacpp")?.addEventListener("click", () => setLlmBackendTab("llamacpp"));
   $("btn-backend-ninfer")?.addEventListener("click", () => setLlmBackendTab("ninfer"));
 

@@ -460,13 +460,22 @@ def build_h3_workflow(
 
     vid_node_refs: list[list[Any]] = []
     for i, vid_name in enumerate(req.ref_videos[:3], 1):
+        win_start, win_len = 0.0, 0.0
+        try:
+            raw_win = (req.video_trims or {}).get(vid_name)
+            if raw_win and len(raw_win) >= 2:
+                ws, we = float(raw_win[0]), float(raw_win[1])
+                if we > max(0.0, ws):
+                    win_start, win_len = max(0.0, ws), round(we - max(0.0, ws), 3)
+        except (TypeError, ValueError):
+            win_start, win_len = 0.0, 0.0
         vid_id = g.add(
             "KeystoneLoadVideo",
             {
                 "file": vid_name,
                 "fps": 24.0,
-                "start": 0.0,
-                "trim": 0.0,
+                "start": win_start,
+                "trim": win_len,
                 "extend": 0.0,
                 "megapixels": megapixels,
                 "resize_filter": "bicubic",

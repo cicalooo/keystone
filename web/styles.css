@@ -837,7 +837,6 @@ html, body {
   padding: 8px 6px;
 }
 .sidebar.collapsed .brand-lockup,
-.sidebar.collapsed .sidebar-active-badges,
 .sidebar.collapsed .sidebar-actions,
 .sidebar.collapsed .sidebar-section-label,
 .sidebar.collapsed .conv-list,
@@ -865,11 +864,6 @@ html, body {
 }
 .icon-btn:hover { background: var(--bg-hover); color: var(--text-strong); border-color: var(--border); }
 
-.sidebar-active-badges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
 .mini-badge {
   font-size: 10.5px;
   padding: 2px 7px;
@@ -1428,6 +1422,19 @@ html, body {
 .trim-rows input[type="number"] { width: 100%; }
 .trim-rows input[type="range"] { width: 100%; }
 .trim-hint { margin-top: 6px; font-size: 11px; }
+.trim-timeline { margin-top: 10px; outline: none; }
+.trim-timeline:focus-visible .trim-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.trim-track { position: relative; height: 28px; border-radius: 8px; background: var(--bg-elev); border: 1px solid var(--border); overflow: hidden; cursor: crosshair; touch-action: none; }
+.trim-excl { position: absolute; top: 0; bottom: 0; width: 0; background: rgba(0,0,0,0.62); pointer-events: none; }
+.trim-excl-left { left: 0; }
+.trim-excl-right { right: 0; }
+.trim-sel { position: absolute; top: 0; bottom: 0; background: rgba(34,197,94,0.35); border-left: 2px solid #22c55e; border-right: 2px solid #22c55e; pointer-events: none; }
+.trim-handle { position: absolute; top: 2px; bottom: 2px; width: 14px; margin-left: -7px; border-radius: 7px; background: #22c55e; border: 2px solid #052e16; cursor: ew-resize; z-index: 2; }
+.trim-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.trim-playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; opacity: 0.9; pointer-events: none; z-index: 3; }
+.trim-controls-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; font-size: 11.5px; }
+.trim-loop { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.trim-frame-label { margin-left: auto; }
 .att-pin-btn {
   background: transparent;
   border: 1px solid var(--border-strong);
@@ -2895,17 +2902,6 @@ html, body {
   letter-spacing: 0.04em;
   text-transform: lowercase;
 }
-.mini-badge-llm {
-  background: var(--info-soft);
-  border: var(--border-w) solid var(--info-border);
-  color: var(--info-text);
-  cursor: pointer;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.mini-badge-llm:hover { border-color: var(--info); }
 
 .section-head-row {
   display: flex;

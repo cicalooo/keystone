@@ -78,10 +78,6 @@
           <button class="icon-btn" id="btn-open-settings" title="Hardware, Reference Media & Live Preview Settings">⚙</button>
         </div>
 
-        <div class="sidebar-active-badges">
-          <button class="mini-badge mini-badge-llm" id="btn-open-llm-badge" title="Open LLM Engine & Model Folders flyout">llama.cpp</button>
-        </div>
-
         <div class="sidebar-actions">
           <button class="sidebar-action-btn" id="btn-new-chat">✎ New chat</button>
           <div class="search-wrap">
@@ -798,6 +794,10 @@
                 <input type="checkbox" id="set-lp-enabled" />
                 Enable KeystoneLivePreview (TAEHV fast preview)
               </label>
+              <label class="field-label checkbox-row">
+                <input type="checkbox" id="set-pip-auto-open" />
+                Auto-open floating preview (PiP) on render — off by default, manual PiP ⧉ still works
+              </label>
               <label class="field-label">TAE Decoder
                 <select id="set-lp-tae"></select>
               </label>
@@ -844,16 +844,27 @@
           <button class="icon-btn" id="btn-close-trim">✕</button>
         </div>
         <div class="modal-body">
-          <video id="trim-preview" controls muted playsinline preload="metadata"></video>
+          <video id="trim-preview" muted playsinline preload="metadata"></video>
+          <div class="trim-timeline" id="trim-timeline" role="slider" aria-label="Trim selection timeline" aria-valuemin="0" aria-valuemax="100" tabindex="0">
+            <div class="trim-track">
+              <div class="trim-excl trim-excl-left" id="trim-excl-left"></div>
+              <div class="trim-sel" id="trim-sel"></div>
+              <div class="trim-excl trim-excl-right" id="trim-excl-right"></div>
+              <div class="trim-handle" id="trim-handle-start" role="slider" aria-label="Trim start" tabindex="0"></div>
+              <div class="trim-handle" id="trim-handle-end" role="slider" aria-label="Trim end" tabindex="0"></div>
+              <div class="trim-playhead" id="trim-playhead"></div>
+            </div>
+          </div>
           <div class="trim-rows">
             <label>Start (s)<input type="number" id="trim-start" min="0" step="0.1" /></label>
             <label>End (s)<input type="number" id="trim-end" min="0" step="0.1" /></label>
           </div>
-          <div class="trim-rows">
-            <label class="trim-slider">Start<input type="range" id="trim-start-r" min="0" step="0.1" /></label>
-          </div>
-          <div class="trim-rows">
-            <label class="trim-slider">End<input type="range" id="trim-end-r" min="0" step="0.1" /></label>
+          <input type="range" id="trim-start-r" min="0" step="0.1" class="hidden" tabindex="-1" aria-hidden="true" />
+          <input type="range" id="trim-end-r" min="0" step="0.1" class="hidden" tabindex="-1" aria-hidden="true" />
+          <div class="trim-controls-row">
+            <label class="trim-loop"><input type="checkbox" id="trim-loop" checked /> Loop selection</label>
+            <button class="mini-action" id="btn-trim-play-sel" title="Play the selected trim range">▶ Play selection</button>
+            <span class="trim-frame-label muted" id="trim-frame-label"></span>
           </div>
           <div class="trim-hint muted" id="trim-hint"></div>
         </div>
