@@ -19,26 +19,26 @@
       "files": [
         {
           "slot": "unet",
-          "repo_path": "split_files/diffusion_models/krea2_turbo_fp8_scaled.safetensors",
+          "repo_path": "diffusion_models/krea2_turbo_fp8_scaled.safetensors",
           "filename": "krea2_turbo_fp8_scaled.safetensors",
           "subdir": "diffusion_models",
-          "size_gb": 13.1,
+          "size_gb": 12.24,
           "required": true
         },
         {
           "slot": "clip",
-          "repo_path": "split_files/text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+          "repo_path": "text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
           "filename": "qwen3vl_4b_fp8_scaled.safetensors",
           "subdir": "text_encoders",
-          "size_gb": 4.4,
+          "size_gb": 4.88,
           "required": true
         },
         {
           "slot": "vae",
-          "repo_path": "split_files/vae/qwen_image_vae.safetensors",
+          "repo_path": "vae/qwen_image_vae.safetensors",
           "filename": "qwen_image_vae.safetensors",
           "subdir": "vae",
-          "size_gb": 0.25,
+          "size_gb": 0.24,
           "required": true
         }
       ]
@@ -61,26 +61,68 @@
       "files": [
         {
           "slot": "unet",
-          "repo_path": "split_files/diffusion_models/krea2_turbo_int8_convrot.safetensors",
+          "repo_path": "diffusion_models/krea2_turbo_int8_convrot.safetensors",
           "filename": "krea2_turbo_int8_convrot.safetensors",
           "subdir": "diffusion_models",
-          "size_gb": 13.5,
+          "size_gb": 12.57,
           "required": true
         },
         {
           "slot": "clip",
-          "repo_path": "split_files/text_encoders/qwen3vl_4b_int8_convrot.safetensors",
+          "repo_path": "text_encoders/qwen3vl_4b_int8_convrot.safetensors",
           "filename": "qwen3vl_4b_int8_convrot.safetensors",
           "subdir": "text_encoders",
-          "size_gb": 4.5,
+          "size_gb": 4.52,
           "required": true
         },
         {
           "slot": "vae",
-          "repo_path": "split_files/vae/qwen_image_vae.safetensors",
+          "repo_path": "vae/qwen_image_vae.safetensors",
           "filename": "qwen_image_vae.safetensors",
           "subdir": "vae",
-          "size_gb": 0.25,
+          "size_gb": 0.24,
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "krea2_turbo_nvfp4",
+      "name": "Krea 2 Turbo · NVFP4 (Low VRAM)",
+      "modality": "image",
+      "category": "Image",
+      "repo": "Comfy-Org/Krea-2",
+      "description": "Compact NVFP4 Krea 2 Turbo checkpoint (7.15 GB) + INT8 Qwen3-VL 4B CLIP + Qwen Image VAE.",
+      "est_vram_gib": 12.5,
+      "stack_template": {
+        "id": "krea2_turbo_studio",
+        "name": "Krea 2 Turbo · T2I & Edit",
+        "modality": "image",
+        "adapter": "krea2_turbo_kredit",
+        "engine_badge": "Keystone + Kredit V3"
+      },
+      "files": [
+        {
+          "slot": "unet",
+          "repo_path": "diffusion_models/krea2_turbo_nvfp4.safetensors",
+          "filename": "krea2_turbo_nvfp4.safetensors",
+          "subdir": "diffusion_models",
+          "size_gb": 7.15,
+          "required": true
+        },
+        {
+          "slot": "clip",
+          "repo_path": "text_encoders/qwen3vl_4b_int8_convrot.safetensors",
+          "filename": "qwen3vl_4b_int8_convrot.safetensors",
+          "subdir": "text_encoders",
+          "size_gb": 4.52,
+          "required": true
+        },
+        {
+          "slot": "vae",
+          "repo_path": "vae/qwen_image_vae.safetensors",
+          "filename": "qwen_image_vae.safetensors",
+          "subdir": "vae",
+          "size_gb": 0.24,
           "required": true
         }
       ]
@@ -100,7 +142,7 @@
           "repo_path": "krea2_identity_edit_v2.safetensors",
           "filename": "krea2_identity_edit_v2.safetensors",
           "subdir": "loras",
-          "size_gb": 1.9,
+          "size_gb": 1.7,
           "required": true
         },
         {
@@ -109,7 +151,7 @@
           "repo_path": "krea2_general_edit_v2.safetensors",
           "filename": "krea2_general_edit_v2.safetensors",
           "subdir": "loras",
-          "size_gb": 1.9,
+          "size_gb": 1.7,
           "required": true
         },
         {
@@ -118,7 +160,7 @@
           "repo_path": "krea2_identity_edit_v2_r128.safetensors",
           "filename": "krea2_identity_edit_v2_r128.safetensors",
           "subdir": "loras",
-          "size_gb": 0.95,
+          "size_gb": 0.85,
           "required": false
         },
         {
@@ -127,7 +169,7 @@
           "repo_path": "krea2_general_edit_v2_r128.safetensors",
           "filename": "krea2_general_edit_v2_r128.safetensors",
           "subdir": "loras",
-          "size_gb": 0.95,
+          "size_gb": 0.85,
           "required": false
         },
         {
@@ -136,7 +178,7 @@
           "repo_path": "krea2_identity_edit_v2_r64.safetensors",
           "filename": "krea2_identity_edit_v2_r64.safetensors",
           "subdir": "loras",
-          "size_gb": 0.48,
+          "size_gb": 0.43,
           "required": false
         },
         {
@@ -145,7 +187,7 @@
           "repo_path": "krea2_general_edit_v2_r64.safetensors",
           "filename": "krea2_general_edit_v2_r64.safetensors",
           "subdir": "loras",
-          "size_gb": 0.48,
+          "size_gb": 0.43,
           "required": false
         },
         {
@@ -154,7 +196,7 @@
           "repo_path": "krea2_identity_edit_v1_2.safetensors",
           "filename": "krea2_identity_edit_v1_2.safetensors",
           "subdir": "loras",
-          "size_gb": 1.83,
+          "size_gb": 1.7,
           "required": false
         }
       ]
@@ -170,34 +212,34 @@
       "files": [
         {
           "slot": "style_lora",
-          "repo_path": "split_files/loras/krea2_style_reference.safetensors",
+          "repo_path": "loras/krea2_style_reference.safetensors",
           "filename": "krea2_style_reference.safetensors",
           "subdir": "loras",
-          "size_gb": 0.3,
+          "size_gb": 0.43,
           "required": false
         },
         {
           "slot": "style_lora",
-          "repo_path": "split_files/loras/krea2_darkbrush.safetensors",
+          "repo_path": "loras/krea2_darkbrush.safetensors",
           "filename": "krea2_darkbrush.safetensors",
           "subdir": "loras",
-          "size_gb": 0.3,
+          "size_gb": 0.44,
           "required": false
         },
         {
           "slot": "style_lora",
-          "repo_path": "split_files/loras/krea2_retroanime.safetensors",
+          "repo_path": "loras/krea2_retroanime.safetensors",
           "filename": "krea2_retroanime.safetensors",
           "subdir": "loras",
-          "size_gb": 0.3,
+          "size_gb": 0.44,
           "required": false
         },
         {
           "slot": "style_lora",
-          "repo_path": "split_files/loras/krea2_softwatercolor.safetensors",
+          "repo_path": "loras/krea2_softwatercolor.safetensors",
           "filename": "krea2_softwatercolor.safetensors",
           "subdir": "loras",
-          "size_gb": 0.3,
+          "size_gb": 0.44,
           "required": false
         }
       ]
@@ -208,7 +250,7 @@
       "modality": "image",
       "category": "Image",
       "repo": "Comfy-Org/MiniMax-H3-Image",
-      "description": "Distilled 6-step CFG 1.0 MiniMax H3 Image W4A8 UNET + Qwen3-VL 32B NVFP4 CLIP + MiniMax H3 Image VAE (reuses H3 CLIP if already installed).",
+      "description": "Distilled 6-step CFG 1.0 MiniMax H3 Image W4A8 UNET (lightest official image quant; H3 Image has no W6A8) + Qwen3-VL 32B NVFP4 CLIP + MiniMax H3 Image VAE.",
       "est_vram_gib": 18.5,
       "stack_template": {
         "id": "minimax_h3_image_studio",
@@ -223,7 +265,7 @@
           "repo_path": "diffusion_models/minimax_h3_image_pruned_w4a8.safetensors",
           "filename": "minimax_h3_image_pruned_w4a8.safetensors",
           "subdir": "diffusion_models",
-          "size_gb": 12.55,
+          "size_gb": 11.69,
           "required": true
         },
         {
@@ -231,7 +273,7 @@
           "repo_path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
           "filename": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
           "subdir": "text_encoders",
-          "size_gb": 15.69,
+          "size_gb": 14.61,
           "required": true
         },
         {
@@ -239,7 +281,7 @@
           "repo_path": "vae/minimax_h3_image_vae_fp16.safetensors",
           "filename": "minimax_h3_image_vae_fp16.safetensors",
           "subdir": "vae",
-          "size_gb": 1.17,
+          "size_gb": 1.09,
           "required": true
         }
       ]
@@ -265,7 +307,7 @@
           "repo_path": "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
           "filename": "minimax_h3_image_pruned_int8_convrot.safetensors",
           "subdir": "diffusion_models",
-          "size_gb": 20.98,
+          "size_gb": 19.54,
           "required": true
         },
         {
@@ -273,7 +315,7 @@
           "repo_path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
           "filename": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
           "subdir": "text_encoders",
-          "size_gb": 15.69,
+          "size_gb": 14.61,
           "required": true
         },
         {
@@ -281,18 +323,18 @@
           "repo_path": "vae/minimax_h3_image_vae_fp16.safetensors",
           "filename": "minimax_h3_image_vae_fp16.safetensors",
           "subdir": "vae",
-          "size_gb": 1.17,
+          "size_gb": 1.09,
           "required": true
         }
       ]
     },
     {
       "id": "minimax_h3_core",
-      "name": "MiniMax H3 · Video + Audio Core",
+      "name": "MiniMax H3 Video · W6A8 Core (Ref2VA + FL2VA)",
       "modality": "video",
       "category": "Video",
-      "repo": "MiniMaxAI/MiniMax-H3",
-      "description": "MiniMax H3 Video + Audio UNET, Qwen3-VL CLIP, Sol Video VAE, and Audio VAE.",
+      "repo": "Comfy-Org/MiniMax-H3",
+      "description": "MiniMax H3 W6A8 Video + Audio checkpoints (Ref2VA required + optional FL2VA), Qwen3-VL 32B NVFP4 CLIP, Sol Video VAE, and Audio VAE.",
       "est_vram_gib": 18.5,
       "stack_template": {
         "id": "minimax_h3_default",
@@ -304,34 +346,42 @@
       "files": [
         {
           "slot": "unet",
-          "repo_path": "minimax_h3_ref2va_pruned_w6a8.safetensors",
+          "repo_path": "diffusion_models/minimax_h3_ref2va_pruned_w6a8.safetensors",
           "filename": "minimax_h3_ref2va_pruned_w6a8.safetensors",
           "subdir": "diffusion_models",
-          "size_gb": 13.0,
+          "size_gb": 14.89,
           "required": true
         },
         {
+          "slot": "unet_fl2va",
+          "repo_path": "diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors",
+          "filename": "minimax_h3_fl2va_pruned_w6a8.safetensors",
+          "subdir": "diffusion_models",
+          "size_gb": 14.89,
+          "required": false
+        },
+        {
           "slot": "clip",
-          "repo_path": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+          "repo_path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
           "filename": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
           "subdir": "text_encoders",
-          "size_gb": 18.0,
+          "size_gb": 14.61,
           "required": true
         },
         {
           "slot": "video_vae",
-          "repo_path": "minimax_h3_sol_vae_int8_convrot.safetensors",
+          "repo_path": "vae/minimax_h3_sol_vae_int8_convrot.safetensors",
           "filename": "minimax_h3_sol_vae_int8_convrot.safetensors",
           "subdir": "vae",
-          "size_gb": 1.2,
+          "size_gb": 1.85,
           "required": true
         },
         {
           "slot": "audio_vae",
-          "repo_path": "minimax_h3_audio_vae_fp32.safetensors",
+          "repo_path": "vae/minimax_h3_audio_vae_fp32.safetensors",
           "filename": "minimax_h3_audio_vae_fp32.safetensors",
           "subdir": "vae",
-          "size_gb": 0.4,
+          "size_gb": 0.56,
           "required": true
         }
       ]

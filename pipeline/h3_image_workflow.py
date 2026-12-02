@@ -9,6 +9,7 @@ from .config import (
     H3_ASPECT_RATIOS,
     H3ImageGenerationRequest,
     PipelineConfig,
+    parse_aspect_ratio_wh,
 )
 from .h3_workflow import _GraphBuilder, _clamp, _normalize_lora_rows
 
@@ -21,8 +22,7 @@ H3_IMAGE_MAX_REFS = 16
 
 def solve_h3_image_dimensions(aspect_ratio: str, megapixels: float = 4.0) -> tuple[int, int]:
     """Solve pixel dimensions from aspect ratio and megapixels, snapped to /32 for MiniMax H3 Image."""
-    ar = aspect_ratio if aspect_ratio in H3_ASPECT_RATIOS else "16:9"
-    w_part, h_part = [float(x) for x in ar.split(":", 1)]
+    _, w_part, h_part = parse_aspect_ratio_wh(aspect_ratio, "16:9")
     mp = _clamp(float(megapixels), 0.5, 16.0)
     target_px = mp * 1_000_000.0
     ratio = w_part / h_part
@@ -100,7 +100,7 @@ def build_h3_image_workflow(
         else bool(stack_loader.get("enable_fp16_accumulation", True))
     )
 
-    aspect_ratio = req.aspect_ratio if req.aspect_ratio in H3_ASPECT_RATIOS else "16:9"
+    aspect_ratio, _, _ = parse_aspect_ratio_wh(req.aspect_ratio, "16:9")
     megapixels = round(_clamp(float(req.megapixels or config.h3_image.megapixels or 4.0), 0.5, 16.0), 2)
     width, height = solve_h3_image_dimensions(aspect_ratio, megapixels)
     steps = max(1, min(50, int(req.steps or config.h3_image.steps or 6)))

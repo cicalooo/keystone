@@ -259,7 +259,11 @@ def _backfill_empty_slots(stacks: list[dict[str, Any]], cfg: PipelineConfig, dis
                     comps["vae"] = cand
                     changed = True
             eloras = comps.setdefault("edit_loras", {})
+            unassigned = set(str(x) for x in (comps.get("edit_loras_unassigned") or []) if x)
             for slot in ("identity_v2", "general_v2", "identity_v1_2"):
+                if slot in unassigned:
+                    eloras[slot] = ""
+                    continue
                 if not eloras.get(slot):
                     cand = _pick_best_edit_lora(slot, discovered, preferred_rank)
                     if cand:
@@ -375,17 +379,58 @@ def get_active_stack(cfg: PipelineConfig, stacks: list[dict[str, Any]], modality
     return stacks[0] if stacks else None
 
 
-def upsert_stack(cfg: PipelineConfig, stacks: list[dict[str, Any]], stack: dict[str, Any]) -> list[dict[str, Any]]:
+def _sync_edit_lora_unassigned(
+    stack: dict[str, Any],
+    existing: dict[str, Any] | None = None,
+    *,
+    mark_empty_as_unassigned: bool = False,
+) -> dict[str, Any]:
+    """Maintain components.edit_loras_unassigned when slots are explicitly cleared or assigned."""
+    out = dict(stack)
+    if out.get("adapter") != "krea2_turbo_kredit":
+        return out
+    comps = dict(out.get("components") or {})
+    eloras = dict(comps.get("edit_loras") or {})
+    prev_eloras = ((existing or {}).get("components") or {}).get("edit_loras") or {}
+    unassigned = set(str(x) for x in (comps.get("edit_loras_unassigned") or []) if x)
+    for slot in ("identity_v2", "general_v2", "identity_v1_2"):
+        cur = str(eloras.get(slot) or "").strip()
+        prev = str(prev_eloras.get(slot) or "").strip()
+        if cur:
+            unassigned.discard(slot)
+        elif prev or mark_empty_as_unassigned:
+            unassigned.add(slot)
+    if unassigned:
+        comps["edit_loras_unassigned"] = sorted(unassigned)
+    else:
+        comps.pop("edit_loras_unassigned", None)
+    out["components"] = comps
+    return out
+
+
+def upsert_stack(
+    cfg: PipelineConfig,
+    stacks: list[dict[str, Any]],
+    stack: dict[str, Any],
+    *,
+    mark_empty_edit_loras_unassigned: bool = False,
+) -> list[dict[str, Any]]:
     sid = str(stack.get("id") or "").strip()
     if not sid:
         raise ValueError("Stack 'id' is required.")
     out = [dict(s) for s in stacks]
     for idx, existing in enumerate(out):
         if existing.get("id") == sid:
-            out[idx] = dict(stack)
+            out[idx] = _sync_edit_lora_unassigned(
+                dict(stack), existing, mark_empty_as_unassigned=mark_empty_edit_loras_unassigned
+            )
             save_stacks(cfg, out)
             return out
-    out.append(dict(stack))
+    out.append(
+        _sync_edit_lora_unassigned(
+            dict(stack), None, mark_empty_as_unassigned=mark_empty_edit_loras_unassigned
+        )
+    )
     save_stacks(cfg, out)
     return out
 
@@ -402,14 +447,18 @@ def _resolve_edit_lora_filename(
     configured: str,
     slot: str,
     discovered: dict[str, Any],
+    *,
+    unassigned: bool = False,
 ) -> tuple[str, bool]:
     all_loras = set(discovered.get("loras") or [])
-    if configured and configured in all_loras:
-        return configured, True
+    if unassigned:
+        return configured or _EDIT_LORA_DEFAULTS.get(slot, ""), False
+    if configured:
+        return configured, (configured in all_loras)
     matched = list((discovered.get("krea2_edit_loras") or {}).get(slot) or [])
     if matched:
         return matched[0], True
-    return configured or _EDIT_LORA_DEFAULTS.get(slot, ""), False
+    return _EDIT_LORA_DEFAULTS.get(slot, ""), False
 
 
 def evaluate_stack_readiness(stack: dict[str, Any], discovered: dict[str, Any]) -> dict[str, Any]:
@@ -433,14 +482,22 @@ def evaluate_stack_readiness(stack: dict[str, Any], discovered: dict[str, Any]) 
             missing.append({"slot": "vae", "label": "Qwen Image VAE", "filename": vae, "recipe_id": "krea2_turbo_fp8"})
 
         edit_loras_cfg = comps.get("edit_loras") or {}
+        unassigned_set = set(str(x) for x in (comps.get("edit_loras_unassigned") or []) if x)
         edit_lora_status: dict[str, dict[str, Any]] = {}
         missing_loras: list[dict[str, Any]] = []
         for slot in ("identity_v2", "general_v2", "identity_v1_2"):
-            fname, present = _resolve_edit_lora_filename(str(edit_loras_cfg.get(slot) or ""), slot, discovered)
+            is_unassigned = slot in unassigned_set
+            fname, present = _resolve_edit_lora_filename(
+                str(edit_loras_cfg.get(slot) or ""),
+                slot,
+                discovered,
+                unassigned=is_unassigned,
+            )
             info = {
                 "slot": slot,
                 "filename": fname,
                 "present": present,
+                "unassigned": is_unassigned,
                 "recipe_id": _EDIT_LORA_RECIPES[slot],
             }
             edit_lora_status[slot] = info
@@ -663,6 +720,11 @@ def bind_downloaded_asset_to_stacks(
             sub_slot = slot.split(".", 1)[1]
             eloras = comps.setdefault("edit_loras", {})
             eloras[sub_slot] = filename
+            unassigned = [s for s in (comps.get("edit_loras_unassigned") or []) if s != sub_slot]
+            if unassigned:
+                comps["edit_loras_unassigned"] = unassigned
+            else:
+                comps.pop("edit_loras_unassigned", None)
             changed = True
             continue
 
@@ -684,14 +746,20 @@ def bind_downloaded_asset_to_stacks(
                 changed = True
             elif subdir == "loras":
                 eloras = comps.setdefault("edit_loras", {})
+                matched_slot = ""
                 if "identity_edit_v2" in low:
-                    eloras["identity_v2"] = filename
-                    changed = True
+                    matched_slot = "identity_v2"
                 elif "general_edit_v2" in low:
-                    eloras["general_v2"] = filename
-                    changed = True
+                    matched_slot = "general_v2"
                 elif "identity_edit_v1_2" in low or "identity_edit_v1.2" in low:
-                    eloras["identity_v1_2"] = filename
+                    matched_slot = "identity_v1_2"
+                if matched_slot:
+                    eloras[matched_slot] = filename
+                    unassigned = [s for s in (comps.get("edit_loras_unassigned") or []) if s != matched_slot]
+                    if unassigned:
+                        comps["edit_loras_unassigned"] = unassigned
+                    else:
+                        comps.pop("edit_loras_unassigned", None)
                     changed = True
         elif adapter == "minimax_h3_image":
             if subdir == "diffusion_models" and ("h3_image" in low or "h3-image" in low or "h3image" in low):

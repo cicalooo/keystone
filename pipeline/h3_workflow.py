@@ -1,6 +1,7 @@
 """Deterministic ComfyUI API MiniMax H3 workflow builder emitting Keystone-branded nodes + ComfyUI core."""
 from __future__ import annotations
 
+import math
 import secrets
 from typing import Any
 
@@ -10,6 +11,8 @@ from .config import (
     H3_ASPECT_RATIOS,
     H3GenerationRequest,
     PipelineConfig,
+    nearest_h3_aspect_ratio,
+    parse_aspect_ratio_wh,
     snap_h3_duration,
 )
 
@@ -276,7 +279,9 @@ def build_h3_workflow(
     cf = config.cf3090
     megapixels = round(_clamp(float(req.megapixels if req.megapixels is not None else cf.megapixels), 0.1, 2.0), 2)
     steps = max(1, min(50, int(req.steps)))
-    aspect_ratio = req.aspect_ratio if req.aspect_ratio in H3_ASPECT_RATIOS else "9:16"
+    raw_ar = str(req.aspect_ratio or "9:16").strip()
+    aspect_ratio, ar_w, ar_h = parse_aspect_ratio_wh(raw_ar, "9:16")
+    is_preset_ar = aspect_ratio in H3_ASPECT_RATIOS
     unet_name = req.unet_name or config.comfy.default_unet
     unet_weight_dtype = str(req.unet_weight_dtype or config.comfy.unet_weight_dtype or "default")
     if unet_weight_dtype not in ("default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2", "fp16", "bf16", "fp32"):
@@ -436,17 +441,35 @@ def build_h3_workflow(
     a_vae_id = g.add("VAELoader", {"vae_name": audio_vae_name}, title="Load H3 Audio VAE")
 
     # 6. KeystoneH3Frameset
-    frameset_id = g.add(
-        "KeystoneH3Frameset",
-        {
+    if is_preset_ar:
+        frameset_inputs: dict[str, Any] = {
             "aspect_ratio": aspect_ratio,
             "size_by": "scale total pixels",
             "size_by.megapixels": megapixels,
             "multiple": str(cf.multiple),
             "duration": int(max(1, min(150, round(actual_duration_s)))),
             "upscale": 1.0,
-        },
-        title=f"Keystone H3 Frameset ({megapixels:.1f}MP)",
+        }
+    else:
+        mult = max(16, int(cf.multiple or 32))
+        ratio_val = ar_w / ar_h
+        raw_w = math.sqrt((megapixels * 1_000_000.0) * ratio_val)
+        raw_h = raw_w / ratio_val
+        custom_w = max(64, int(round(raw_w / mult)) * mult)
+        custom_h = max(64, int(round(raw_h / mult)) * mult)
+        frameset_inputs = {
+            "aspect_ratio": nearest_h3_aspect_ratio(ar_w, ar_h),
+            "size_by": "scale dimensions",
+            "size_by.width": custom_w,
+            "size_by.height": custom_h,
+            "multiple": str(cf.multiple),
+            "duration": int(max(1, min(150, round(actual_duration_s)))),
+            "upscale": 1.0,
+        }
+    frameset_id = g.add(
+        "KeystoneH3Frameset",
+        frameset_inputs,
+        title=f"Keystone H3 Frameset ({aspect_ratio} · {megapixels:.1f}MP)",
     )
     width_ref = [frameset_id, 0]
     height_ref = [frameset_id, 1]
@@ -730,6 +753,7 @@ def build_h3_workflow(
             if k not in ("label", "short_label", "vram_note")
         },
         "cache_preset": cache_applied,
+        "aspect_ratio": aspect_ratio,
         "megapixels": megapixels,
         "live_preview_node_id": live_preview_node_id,
         "save_node_id": save_id,

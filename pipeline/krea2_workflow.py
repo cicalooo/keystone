@@ -9,6 +9,7 @@ from .config import (
     H3_ASPECT_RATIOS,
     Krea2GenerationRequest,
     PipelineConfig,
+    parse_aspect_ratio_wh,
 )
 from .h3_workflow import _GraphBuilder, _clamp, _normalize_lora_rows
 
@@ -125,8 +126,7 @@ class MissingEditLoraError(RuntimeError):
 
 def solve_krea2_dimensions(aspect_ratio: str, megapixels: float = 1.0) -> tuple[int, int]:
     """Solve pixel dimensions from aspect ratio and megapixels, snapped to /16 for Krea 2."""
-    ar = aspect_ratio if aspect_ratio in H3_ASPECT_RATIOS else "16:9"
-    w_part, h_part = [float(x) for x in ar.split(":", 1)]
+    _, w_part, h_part = parse_aspect_ratio_wh(aspect_ratio, "16:9")
     mp = _clamp(float(megapixels), 0.1, 2.0)
     target_px = mp * 1_000_000.0
     ratio = w_part / h_part
@@ -159,7 +159,9 @@ def _resolve_krea2_edit_loras(
     disc = config.discovered_models or {}
     all_loras = set(disc.get("loras") or [])
     disc_edit = disc.get("krea2_edit_loras") or {}
-    stack_edit = ((stack or {}).get("components") or {}).get("edit_loras") or {}
+    stack_comps = (stack or {}).get("components") or {}
+    stack_edit = stack_comps.get("edit_loras") or {}
+    unassigned_slots = set(str(x) for x in (stack_comps.get("edit_loras_unassigned") or []) if x)
     preferred_rank = getattr(config.krea2, "preferred_lora_rank", "full")
     if preferred_rank not in ("full", "r128", "r64"):
         preferred_rank = "full"
@@ -169,20 +171,35 @@ def _resolve_krea2_edit_loras(
     expected_filenames: dict[str, str] = {}
 
     for slot in slots:
-        explicit = str((req.edit_loras or {}).get(slot) or stack_edit.get(slot) or "").strip()
+        req_has = isinstance(req.edit_loras, dict) and slot in req.edit_loras
+        req_val = str((req.edit_loras or {}).get(slot) or "").strip() if req_has else ""
+        stack_has = isinstance(stack_edit, dict) and slot in stack_edit
+        stack_val = str(stack_edit.get(slot) or "").strip() if stack_has else ""
         disc_candidates = list(disc_edit.get(slot) or [])
-        chosen = ""
-        if explicit and (not disc or explicit in all_loras):
-            chosen = explicit
-        elif disc_candidates:
-            chosen = disc_candidates[0]
-        elif explicit and explicit in all_loras:
-            chosen = explicit
 
+        chosen = ""
+        if req_has:
+            if req_val and (not disc or req_val in all_loras):
+                chosen = req_val
+            # req explicitly set "" or requested a non-present file: do not fall back to disk
+        elif slot in unassigned_slots:
+            # User explicitly cleared/disabled this slot on the active stack: do not fall back to disk
+            chosen = ""
+        elif stack_has and stack_val:
+            if not disc or stack_val in all_loras:
+                chosen = stack_val
+            # Configured file is missing from disk: do not silently substitute a different file
+        elif not stack_has and disc_candidates:
+            # Programmatic / legacy call with no edit_loras slot mapping in stack
+            chosen = disc_candidates[0]
+        elif stack is None and disc_candidates:
+            chosen = disc_candidates[0]
+
+        explicit = req_val or stack_val
         if not chosen or (disc and chosen not in all_loras):
             missing_slots.append(slot)
-            expected_filenames[slot] = _DEFAULT_LORA_FILENAMES.get(slot, {}).get(
-                preferred_rank, explicit or f"krea2_{slot}.safetensors"
+            expected_filenames[slot] = explicit or _DEFAULT_LORA_FILENAMES.get(slot, {}).get(
+                preferred_rank, f"krea2_{slot}.safetensors"
             )
         else:
             strength = hybrid_strength if is_hybrid else 1.0
@@ -241,7 +258,8 @@ def build_krea2_workflow(
     )
 
     megapixels = _clamp(float(req.megapixels or config.krea2.megapixels or 1.0), 0.1, 2.0)
-    width, height = solve_krea2_dimensions(req.aspect_ratio, megapixels)
+    aspect_ratio, _, _ = parse_aspect_ratio_wh(req.aspect_ratio, "16:9")
+    width, height = solve_krea2_dimensions(aspect_ratio, megapixels)
     steps = max(1, min(50, int(req.steps or config.krea2.steps or 8)))
     batch_size = max(1, min(4, int(req.batch_size or 1)))
     seed = secrets.randbelow(2**31 - 1) if int(req.seed) < 0 else int(req.seed)
@@ -434,6 +452,7 @@ def build_krea2_workflow(
         "scheduler": scheduler,
         "width": width,
         "height": height,
+        "aspect_ratio": aspect_ratio,
         "megapixels": round((width * height) / 1_000_000.0, 2),
         "batch_size": batch_size,
         "unet": unet_name,

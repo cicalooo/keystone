@@ -272,3 +272,57 @@ def test_krea2_ref_boost_profile_shifts_and_precedence():
     )
     _, m_exp = build_krea2_workflow(req_exp, cfg, stack=stale_stack)
     assert m_exp["ref_boost"] == 3.2
+
+
+def test_krea2_custom_synced_aspect_ratio_and_unassigned_lora():
+    cfg = _cfg_with_krea2_models(with_edit_loras=True)
+
+    # Custom synced aspect ratio (not in H3_ASPECT_RATIOS) solves cleanly on /16 grid
+    w, h = solve_krea2_dimensions("9:7", 1.0)
+    assert w % 16 == 0 and h % 16 == 0 and w > h
+    req_ar = Krea2GenerationRequest(
+        prompt="Custom ratio portrait",
+        mode="KREA2_T2I",
+        aspect_ratio="9:7",
+        megapixels=1.0,
+    )
+    _, meta_ar = build_krea2_workflow(req_ar, cfg)
+    assert meta_ar["aspect_ratio"] == "9:7"
+    assert meta_ar["width"] == w and meta_ar["height"] == h
+
+    # Explicitly unassigned slot on stack must NOT auto-use discovered LoRAs on disk
+    unassigned_stack = {
+        "id": "k2_unassigned",
+        "adapter": "krea2_turbo_kredit",
+        "components": {
+            "edit_loras": {"identity_v2": "", "general_v2": "krea2_general_edit_v2.safetensors"},
+            "edit_loras_unassigned": ["identity_v2"],
+        },
+    }
+    req_un = Krea2GenerationRequest(
+        prompt="Keep likeness",
+        mode="KREA2_EDIT",
+        edit_profile="identity_v2_restage",
+        ref_images=["person.png"],
+    )
+    try:
+        build_krea2_workflow(req_un, cfg, stack=unassigned_stack)
+        raise AssertionError("Expected MissingEditLoraError for unassigned slot")
+    except MissingEditLoraError as exc:
+        assert exc.missing_slots == ["identity_v2"]
+        assert exc.expected_filenames["identity_v2"] == "krea2_identity_edit_v2.safetensors"
+
+    # Non-existent explicit stack filename must NOT silently fall back to another file on disk
+    missing_explicit_stack = {
+        "id": "k2_missing_explicit",
+        "adapter": "krea2_turbo_kredit",
+        "components": {
+            "edit_loras": {"identity_v2": "krea2_identity_edit_v2_missing.safetensors"},
+        },
+    }
+    try:
+        build_krea2_workflow(req_un, cfg, stack=missing_explicit_stack)
+        raise AssertionError("Expected MissingEditLoraError for missing explicit LoRA")
+    except MissingEditLoraError as exc2:
+        assert exc2.missing_slots == ["identity_v2"]
+        assert exc2.expected_filenames["identity_v2"] == "krea2_identity_edit_v2_missing.safetensors"

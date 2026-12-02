@@ -118,6 +118,7 @@ class DownloadManager:
         bind_stack_id: str | None = None,
         bind_slot: str | None = None,
         auto_start: bool = True,
+        reuse_existing: bool = True,
     ) -> dict[str, Any]:
         safe_name = Path(filename or repo_path).name
         if not safe_name or safe_name in (".", ".."):
@@ -128,6 +129,72 @@ class DownloadManager:
         if not dest_path.is_relative_to(target_dir.resolve()):
             raise ValueError("Path traversal blocked.")
         part_path = Path(str(dest_path) + ".part")
+
+        # Deduplicate concurrent active downloads targeting the exact same destination
+        for existing in self._jobs.values():
+            if existing.get("dest_path") == str(dest_path) and existing.get("status") in ("queued", "downloading"):
+                if bind_stack_id:
+                    existing["bind_stack_id"] = bind_stack_id
+                if bind_slot:
+                    existing["bind_slot"] = bind_slot
+                self._save_manifest()
+                return dict(existing)
+
+        # Reuse valid existing file on disk cleanly instead of re-downloading or overwriting
+        if (
+            reuse_existing
+            and dest_path.is_file()
+            and not part_path.is_file()
+            and (dest_path.suffix.lower() != ".safetensors" or _safetensors_comfy_quant_ok(dest_path))
+        ):
+            file_sz = dest_path.stat().st_size
+            dl_id = f"dl_{uuid.uuid4().hex[:10]}"
+            job = {
+                "id": dl_id,
+                "repo_id": repo_id,
+                "repo_path": repo_path,
+                "filename": safe_name,
+                "subdir": subdir,
+                "url": url or build_hf_resolve_url(repo_id, repo_path),
+                "dest_path": str(dest_path),
+                "part_path": str(part_path),
+                "expected_sha256": expected_sha256,
+                "expected_size": file_sz,
+                "bytes_done": file_sz,
+                "bytes_total": file_sz,
+                "speed_bps": 0,
+                "status": "done",
+                "error": "",
+                "bind_stack_id": bind_stack_id or "",
+                "bind_slot": bind_slot or "",
+                "created_at": time.time(),
+                "finished_at": time.time(),
+            }
+            self._jobs[dl_id] = job
+            discovered = self.pipeline.refresh_models()
+            yaml_path = self.pipeline.sync_extra_model_paths()
+            if await self.pipeline.comfy.is_reachable():
+                await self.pipeline.comfy.reload_model_paths(yaml_path)
+            updated_stacks, bound = bind_downloaded_asset_to_stacks(
+                self.pipeline.config,
+                self.pipeline.stacks,
+                filename=safe_name,
+                subdir=subdir,
+                stack_id=bind_stack_id or None,
+                slot=bind_slot or None,
+            )
+            if bound:
+                self.pipeline.stacks = updated_stacks
+            self._save_manifest()
+            await self._emit(
+                "download_done",
+                job,
+                {
+                    "discovered_models": discovered,
+                    "stacks": self.pipeline.get_stacks_with_readiness(),
+                },
+            )
+            return dict(job)
 
         dl_id = f"dl_{uuid.uuid4().hex[:10]}"
         job = {
@@ -248,48 +315,52 @@ class DownloadManager:
         timeout = aiohttp.ClientTimeout(total=None, connect=15, sock_read=60)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as sess:
-                async with sess.get(job["url"], headers=headers, allow_redirects=True) as resp:
-                    if resp.status == 416 and offset > 0:
-                        # Range unsatisfiable (already full or server changed) -> restart clean
-                        part_path.unlink(missing_ok=True)
-                        offset = 0
-                    elif resp.status in (401, 403):
-                        raise PermissionError(f"HF authentication failed (HTTP {resp.status}). Check Vault HF_TOKEN.")
-                    elif resp.status not in (200, 206):
-                        raise RuntimeError(f"HTTP {resp.status} downloading {job['filename']}")
+                for attempt in range(2):
+                    async with sess.get(job["url"], headers=headers, allow_redirects=True) as resp:
+                        if resp.status == 416 and offset > 0 and attempt == 0:
+                            # Range unsatisfiable (already full or server changed) -> restart clean
+                            part_path.unlink(missing_ok=True)
+                            offset = 0
+                            headers.pop("Range", None)
+                            continue
+                        if resp.status in (401, 403):
+                            raise PermissionError(f"HF authentication failed (HTTP {resp.status}). Check Vault HF_TOKEN.")
+                        if resp.status not in (200, 206):
+                            raise RuntimeError(f"HTTP {resp.status} downloading {job['filename']}")
 
-                    if resp.status == 200:
-                        offset = 0
-                        mode = "wb"
-                        total = int(resp.headers.get("Content-Length") or job.get("expected_size") or 0)
-                    else:
-                        mode = "ab"
-                        cl = int(resp.headers.get("Content-Length") or 0)
-                        total = (offset + cl) if cl else int(job.get("expected_size") or 0)
+                        if resp.status == 200:
+                            offset = 0
+                            mode = "wb"
+                            total = int(resp.headers.get("Content-Length") or job.get("expected_size") or 0)
+                        else:
+                            mode = "ab"
+                            cl = int(resp.headers.get("Content-Length") or 0)
+                            total = (offset + cl) if cl else int(job.get("expected_size") or 0)
 
-                    job["bytes_done"] = offset
-                    job["bytes_total"] = total
-                    last_emit = time.monotonic()
-                    window_bytes = 0
-                    window_t0 = last_emit
+                        job["bytes_done"] = offset
+                        job["bytes_total"] = total
+                        last_emit = time.monotonic()
+                        window_bytes = 0
+                        window_t0 = last_emit
 
-                    with open(part_path, mode) as f:
-                        async for chunk in resp.content.iter_chunked(1024 * 512):
-                            if job["status"] in ("paused", "cancelled"):
-                                return
-                            f.write(chunk)
-                            n = len(chunk)
-                            offset += n
-                            window_bytes += n
-                            now = time.monotonic()
-                            if (now - last_emit) >= 0.25:
-                                dt = max(0.05, now - window_t0)
-                                job["bytes_done"] = offset
-                                job["speed_bps"] = int(window_bytes / dt)
-                                last_emit = now
-                                window_bytes = 0
-                                window_t0 = now
-                                await self._emit("download_progress", job)
+                        with open(part_path, mode) as f:
+                            async for chunk in resp.content.iter_chunked(1024 * 512):
+                                if job["status"] in ("paused", "cancelled"):
+                                    return
+                                f.write(chunk)
+                                n = len(chunk)
+                                offset += n
+                                window_bytes += n
+                                now = time.monotonic()
+                                if (now - last_emit) >= 0.25:
+                                    dt = max(0.05, now - window_t0)
+                                    job["bytes_done"] = offset
+                                    job["speed_bps"] = int(window_bytes / dt)
+                                    last_emit = now
+                                    window_bytes = 0
+                                    window_t0 = now
+                                    await self._emit("download_progress", job)
+                        break
 
             # Integrity verification before atomic rename
             final_size = part_path.stat().st_size

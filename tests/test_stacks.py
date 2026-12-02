@@ -256,3 +256,54 @@ def test_comfy_ram_flags_and_native_preview_routing(tmp_path):
             store.close()
 
     asyncio.run(_check_preview_routing())
+
+
+def test_krea2_unassigned_edit_lora_not_backfilled_and_cleared_on_bind(tmp_path):
+    from pipeline.stacks import upsert_stack
+
+    store = tmp_path / "models"
+    _touch(store / "diffusion_models" / "krea2_turbo_int8_convrot.safetensors")
+    _touch(store / "text_encoders" / "qwen3vl_4b_int8_convrot.safetensors")
+    _touch(store / "vae" / "qwen_image_vae.safetensors")
+    _touch(store / "loras" / "krea2_identity_edit_v2_r64.safetensors")
+
+    cfg_path = tmp_path / "config.json"
+    state_dir = tmp_path / "state"
+    cfg_path.write_text(json.dumps({
+        "state_dir": str(state_dir),
+        "model_stores": {"comfy_model_dirs": [str(store)], "llm_model_dirs": []},
+        "comfy": {"comfy_root": str(tmp_path / "no_comfy")},
+    }), encoding="utf-8")
+
+    cfg = load_pipeline_config(cfg_path)
+    stacks = load_stacks(cfg, cfg.discovered_models)
+    k2 = next(s for s in stacks if s["id"] == DEFAULT_KREA2_STACK_ID)
+    assert k2["components"]["edit_loras"]["identity_v2"] == "krea2_identity_edit_v2_r64.safetensors"
+
+    # Switch off Identity V2 LoRA -> marked unassigned, NOT refilled by load_stacks/backfill
+    k2["components"]["edit_loras"]["identity_v2"] = ""
+    stacks = upsert_stack(cfg, stacks, k2, mark_empty_edit_loras_unassigned=True)
+    reloaded = load_stacks(cfg, cfg.discovered_models)
+    k2_rel = next(s for s in reloaded if s["id"] == DEFAULT_KREA2_STACK_ID)
+    assert k2_rel["components"]["edit_loras"]["identity_v2"] == ""
+    assert "identity_v2" in (k2_rel["components"].get("edit_loras_unassigned") or [])
+
+    readiness = evaluate_stack_readiness(k2_rel, cfg.discovered_models)
+    assert readiness["edit_lora_status"]["identity_v2"]["present"] is False
+    assert readiness["edit_lora_status"]["identity_v2"]["unassigned"] is True
+
+    # Auto-binding a downloaded weight clears the unassigned flag cleanly
+    _touch(store / "loras" / "krea2_identity_edit_v2.safetensors")
+    cfg.discovered_models = discover_local_models(model_stores=cfg.model_stores)
+    bound_stacks, bound = bind_downloaded_asset_to_stacks(
+        cfg,
+        reloaded,
+        filename="krea2_identity_edit_v2.safetensors",
+        subdir="loras",
+        stack_id=DEFAULT_KREA2_STACK_ID,
+        slot="edit_loras.identity_v2",
+    )
+    assert bound is True
+    k2_bound = next(s for s in bound_stacks if s["id"] == DEFAULT_KREA2_STACK_ID)
+    assert k2_bound["components"]["edit_loras"]["identity_v2"] == "krea2_identity_edit_v2.safetensors"
+    assert "identity_v2" not in (k2_bound["components"].get("edit_loras_unassigned") or [])

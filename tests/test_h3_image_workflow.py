@@ -244,3 +244,30 @@ def test_h3_image_discovery_stack_migration_recipes_and_vlm(tmp_path):
     assert parsed.mode == "H3_IMG_REF"
     assert parsed.aspect_ratio == "4:3"
     assert "<Picture 1>" in parsed.enhanced_prompt
+
+
+def test_h3_custom_synced_aspect_ratio_image_and_video():
+    from pipeline.config import H3GenerationRequest
+    from pipeline.h3_workflow import build_h3_workflow
+
+    # H3 Image custom ratio ("9:7")
+    w, h = solve_h3_image_dimensions("9:7", 4.0)
+    assert w % 32 == 0 and h % 32 == 0 and w > h
+    cfg_img = _cfg_with_h3_image()
+    _, meta_img = build_h3_image_workflow(
+        H3ImageGenerationRequest(prompt="Wide portrait", mode="H3_IMG_T2I", aspect_ratio="9:7", megapixels=4.0),
+        cfg_img,
+    )
+    assert meta_img["aspect_ratio"] == "9:7"
+    assert meta_img["width"] == w and meta_img["height"] == h
+
+    # H3 Video custom ratio ("9:7") uses KeystoneH3Frameset 'scale dimensions'
+    cfg_vid = PipelineConfig()
+    g_vid, meta_vid = build_h3_workflow(
+        H3GenerationRequest(prompt="Custom ratio video", mode="T2VA", aspect_ratio="9:7", duration=5.0),
+        cfg_vid,
+    )
+    frameset = next(n for n in g_vid.values() if n["class_type"] == "KeystoneH3Frameset")
+    assert frameset["inputs"]["size_by"] == "scale dimensions"
+    assert frameset["inputs"]["size_by.width"] > frameset["inputs"]["size_by.height"]
+    assert meta_vid["aspect_ratio"] == "9:7"

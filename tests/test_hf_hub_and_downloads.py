@@ -215,11 +215,45 @@ def test_server_stacks_hf_token_and_krea2_endpoints(tmp_path):
             # HF recipes & Vault HF_TOKEN
             r_rec = await client.get("/api/hf/recipes", headers=hdrs)
             assert r_rec.status == 200
-            assert any(r["id"] == "krea2_edit_loras" for r in (await r_rec.json())["recipes"])
+            rec_list = (await r_rec.json())["recipes"]
+            assert any(r["id"] == "krea2_edit_loras" for r in rec_list)
+            assert any(r["id"] == "krea2_turbo_nvfp4" for r in rec_list)
+            h3_rec = next(r for r in rec_list if r["id"] == "minimax_h3_core")
+            assert h3_rec["repo"] == "Comfy-Org/MiniMax-H3"
+            assert any("w6a8" in f["filename"] for f in h3_rec["files"])
+            for r in rec_list:
+                if r.get("repo") == "Comfy-Org/Krea-2":
+                    assert all(not str(f.get("repo_path", "")).startswith("split_files/") for f in r.get("files", []))
 
             r_tok = await client.post("/api/hf/token", json={"token": "hf_test_1234567890"}, headers=hdrs)
             assert r_tok.status == 200
             assert (await r_tok.json())["hf_token"]["configured"] is True
+
+            # Bootstrap exposes paths & open-path validates allowlist
+            r_boot = await client.get("/api/bootstrap", headers=hdrs)
+            assert r_boot.status == 200
+            d_boot = await r_boot.json()
+            assert "output_dir" in (d_boot.get("paths") or {})
+            assert "config_dir" in (d_boot.get("paths") or {})
+
+            r_open_bad = await client.post("/api/system/open-path", json={"target": "../../etc"}, headers=hdrs)
+            assert r_open_bad.status == 400
+
+            # Custom theme persistence via /api/settings
+            r_ct = await client.post(
+                "/api/settings",
+                json={
+                    "ui": {
+                        "theme": "custom",
+                        "custom_theme": {"scheme": "light", "bg": "#fafafa", "accent": "#ff5500", "radius": 6, "border_w": 2, "font": "mono", "blur": False},
+                    }
+                },
+                headers=hdrs,
+            )
+            assert r_ct.status == 200
+            d_ct = await r_ct.json()
+            assert d_ct["config"]["ui"]["theme"] == "custom"
+            assert d_ct["config"]["ui"]["custom_theme"]["accent"] == "#ff5500"
 
             # Image workflow preview (T2I)
             r_prev = await client.post(
@@ -232,7 +266,7 @@ def test_server_stacks_hf_token_and_krea2_endpoints(tmp_path):
             assert d_prev["meta"]["cfg"] == 1.0
             assert d_prev["meta"]["mode"] == "KREA2_T2I"
 
-            # Image generate with missing Edit LoRA returns 409 missing_edit_lora
+            # Image generate with missing Edit LoRA returns 409 missing_edit_lora without creating orphaned messages
             img_path = tmp_path / "ref.png"
             Image.new("RGB", (64, 64), (120, 80, 40)).save(img_path)
             att = st.save_attachment({
@@ -252,5 +286,7 @@ def test_server_stacks_hf_token_and_krea2_endpoints(tmp_path):
             d_gen = await r_gen.json()
             assert d_gen["code"] == "missing_edit_lora"
             assert d_gen["missing_lora"]["preferred_rank"] == "full"
+            convs = st.list_conversations()
+            assert all(len(st.list_messages(c["id"])) == 0 for c in convs)
 
     asyncio.run(_run())

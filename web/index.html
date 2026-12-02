@@ -86,6 +86,10 @@
         </div>
 
         <div class="sidebar-actions">
+          <button class="sidebar-action-btn sidebar-action-secondary" id="btn-open-output-folder" title="Open Keystone output folder in file manager">
+            <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span>Open output folder</span>
+          </button>
           <button class="sidebar-action-btn" id="btn-new-chat">✎ New chat</button>
           <div class="search-wrap">
             <span class="search-icon">⌕</span>
@@ -791,6 +795,7 @@
               <div class="toolbar-actions">
                 <div class="chat-display-seg" id="hub-subtab-seg" role="tablist">
                   <button type="button" class="chat-display-btn active" data-hub-tab="installed">Installed</button>
+                  <button type="button" class="chat-display-btn" data-hub-tab="recipes">Curated Recipes</button>
                   <button type="button" class="chat-display-btn" data-hub-tab="hf">Hugging Face</button>
                   <button type="button" class="chat-display-btn" data-hub-tab="transfers">Transfers &amp; Storage</button>
                 </div>
@@ -812,19 +817,38 @@
               <div class="hub-installed-grid" id="hub-installed-grid"></div>
             </div>
 
-            <!-- Sub-tab: Hugging Face Hub & Curated Recipes -->
+            <!-- Sub-tab: Curated Keystone Recipes -->
+            <div class="hub-pane hidden" id="hub-pane-recipes">
+              <div class="hf-token-strip">
+                <div class="hf-token-strip-info">
+                  <span class="hf-token-label">HF Token (Vault):</span>
+                  <span class="muted hf-token-status-text" id="hf-recipes-token-status-text">Not configured</span>
+                </div>
+                <button type="button" class="mini-action btn-hf-token-settings">Manage HF Token in Settings</button>
+              </div>
+              <div class="hf-recipes-toolbar">
+                <div>
+                  <h3>Curated Keystone Recipes</h3>
+                  <p class="muted" style="font-size:12px;margin:2px 0 0;">Verified one-click model &amp; LoRA bundles that auto-wire into Video / Image stacks.</p>
+                </div>
+                <div class="chat-display-seg" id="hf-recipe-cat-seg">
+                  <button type="button" class="chat-display-btn active" data-recipe-cat="all">All</button>
+                  <button type="button" class="chat-display-btn" data-recipe-cat="Image">Image</button>
+                  <button type="button" class="chat-display-btn" data-recipe-cat="Video">Video</button>
+                  <button type="button" class="chat-display-btn" data-recipe-cat="LoRA">LoRA</button>
+                </div>
+              </div>
+              <div class="hf-recipes-grid" id="hf-recipes-grid"></div>
+            </div>
+
+            <!-- Sub-tab: Hugging Face Search & Repo Inspector -->
             <div class="hub-pane hidden" id="hub-pane-hf">
               <div class="hf-token-strip">
                 <div class="hf-token-strip-info">
                   <span class="hf-token-label">HF Token (Vault):</span>
-                  <span class="muted" id="hf-token-status-text">Not configured</span>
+                  <span class="muted hf-token-status-text" id="hf-token-status-text">Not configured</span>
                 </div>
-                <button type="button" class="mini-action" id="btn-hf-token-settings">Manage HF Token in Settings</button>
-              </div>
-
-              <div class="hf-section">
-                <h3>Curated Keystone Recipes</h3>
-                <div class="hf-recipes-grid" id="hf-recipes-grid"></div>
+                <button type="button" class="mini-action btn-hf-token-settings" id="btn-hf-token-settings">Manage HF Token in Settings</button>
               </div>
 
               <div class="hf-section">
@@ -900,7 +924,10 @@
               <h4>Appearance &amp; Display</h4>
               <div class="form-grid">
                 <label class="field-label">Studio Theme
-                  <select id="set-theme"></select>
+                  <div class="theme-select-row">
+                    <select id="set-theme"></select>
+                    <button type="button" class="mini-action" id="btn-customize-theme" title="Customize Studio theme colors &amp; geometry">Customize…</button>
+                  </div>
                 </label>
                 <label class="field-label">Chat &amp; Streaming Display
                   <select id="set-chat-display">
@@ -970,6 +997,20 @@
                   <input type="checkbox" id="set-encode-cache" />
                   Reference encode_cache (skip VAE on prompt edits)
                 </label>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <h4>Keystone Folders &amp; Configuration</h4>
+              <div class="settings-path-row">
+                <div class="settings-path-meta">
+                  <span class="muted">Config File:</span>
+                  <code id="set-config-path-display">config.json</code>
+                </div>
+                <div class="inline-actions">
+                  <button type="button" class="mini-action" id="btn-open-config-path" title="Open folder containing keystone config.json">Open Config Path</button>
+                  <button type="button" class="mini-action" id="btn-open-state-path" title="Open Keystone local state directory (stacks.json, berth.toml, DB)">Open State Folder</button>
+                </div>
               </div>
             </div>
           </div>
@@ -1129,6 +1170,68 @@
         <div class="modal-footer">
           <span class="muted" style="margin-right:auto;font-size:11.5px;">All changes auto-save to config.json</span>
           <button class="create-btn" id="btn-save-settings">Done</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Custom Theme Editor Modal -->
+    <div class="modal-backdrop hidden" id="custom-theme-modal" role="dialog" aria-modal="true" aria-label="Customize Studio Theme">
+      <div class="modal modal-wide custom-theme-modal">
+        <div class="modal-header">
+          <h3>Custom Studio Theme</h3>
+          <button type="button" class="icon-btn" id="btn-close-custom-theme">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="ct-toolbar">
+            <label class="field-label">Start from Preset
+              <div class="inline-actions">
+                <select id="ct-base-preset"></select>
+                <button type="button" class="mini-action" id="btn-ct-load-preset">Load Preset</button>
+              </div>
+            </label>
+            <label class="field-label">Color Scheme
+              <select id="ct-scheme">
+                <option value="dark">Dark Surface</option>
+                <option value="light">Light Surface</option>
+              </select>
+            </label>
+            <label class="field-label">Typography
+              <select id="ct-font">
+                <option value="sans">Sans (Inter / System)</option>
+                <option value="mono">Monospace (JetBrains Mono)</option>
+                <option value="serif">Serif (Editorial)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="settings-section">
+            <h4>Palette Colors (Live Preview)</h4>
+            <div class="ct-color-grid" id="ct-color-grid"></div>
+          </div>
+
+          <div class="settings-section">
+            <h4>Geometry &amp; Surfaces</h4>
+            <div class="form-grid">
+              <label class="field-label">Corner Radius (<span id="ct-radius-val">10</span>px)
+                <input type="range" min="0" max="18" step="1" id="ct-radius" />
+              </label>
+              <label class="field-label">Rule / Border Width
+                <select id="ct-border-w">
+                  <option value="1">1px Hairline</option>
+                  <option value="2">2px Crisp Graphic</option>
+                </select>
+              </label>
+              <label class="field-label checkbox-row field-span-2">
+                <input type="checkbox" id="ct-blur" checked />
+                Enable frosted backdrop blur on floating flyouts
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="mini-action" id="btn-ct-reset" style="margin-right:auto;">Reset Default</button>
+          <button type="button" class="mini-action" id="btn-ct-cancel">Cancel</button>
+          <button type="button" class="create-btn" id="btn-ct-apply">Apply &amp; Save Custom Theme</button>
         </div>
       </div>
     </div>

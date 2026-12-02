@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import asdict
@@ -27,6 +28,8 @@ from pipeline.config import (
     HARDWARE_PROFILES,
     _pick_existing,
     discover_local_models,
+    is_valid_aspect_ratio,
+    parse_aspect_ratio_wh,
     save_pipeline_config,
 )
 from pipeline.berth import resolve_comfy_launch_flags, write_berth_toml
@@ -753,6 +756,14 @@ class StudioServer:
         data["hf_token"] = self._hf_token_status()
         data["downloads"] = self.downloads.list_jobs()
         data["comfy_launch"] = resolve_comfy_launch_flags(self.pipeline.config)
+        cfg_p = Path(self.pipeline.config.config_path).expanduser().resolve()
+        state_p = Path(self.pipeline.config.state_dir).expanduser().resolve()
+        data["paths"] = {
+            "output_dir": str(self.output_root),
+            "config_path": str(cfg_p),
+            "config_dir": str(cfg_p.parent),
+            "state_dir": str(state_p),
+        }
         if self.vault.is_unlocked:
             data["conversations"] = self.store.list_conversations()
             data["jobs"] = self.store.list_jobs(limit=50)
@@ -1236,8 +1247,10 @@ class StudioServer:
 
         loras_in = body["loras"] if "loras" in body and body["loras"] is not None else cfg.generation.loras
         raw_ar = str(body.get("aspect_ratio") or cfg.generation.aspect_ratio or "9:16")
-        if raw_ar not in H3_ASPECT_RATIOS:
-            raw_ar = cfg.generation.aspect_ratio if cfg.generation.aspect_ratio in H3_ASPECT_RATIOS else "9:16"
+        fb_ar = cfg.generation.aspect_ratio if is_valid_aspect_ratio(cfg.generation.aspect_ratio) else "9:16"
+        raw_ar, _, _ = parse_aspect_ratio_wh(raw_ar, fb_ar if fb_ar in H3_ASPECT_RATIOS else "9:16")
+        if not is_valid_aspect_ratio(str(body.get("aspect_ratio") or "")) and is_valid_aspect_ratio(fb_ar):
+            raw_ar = fb_ar
         steps_val = max(1, min(50, int(body.get("steps") or cfg.generation.steps or 6)))
         mp_val = (
             round(max(0.1, min(2.0, float(body["megapixels"]))), 2)
@@ -1355,9 +1368,10 @@ class StudioServer:
                 (s for s in self.pipeline.stacks if s.get("adapter") == "minimax_h3_image"), None
             )
         defs = (stack or {}).get("defaults") or {}
-        raw_ar = str(body.get("aspect_ratio") or defs.get("aspect_ratio") or cfg.h3_image.aspect_ratio or "16:9")
-        if raw_ar not in H3_ASPECT_RATIOS:
-            raw_ar = "16:9"
+        raw_ar, _, _ = parse_aspect_ratio_wh(
+            str(body.get("aspect_ratio") or defs.get("aspect_ratio") or cfg.h3_image.aspect_ratio or "16:9"),
+            "16:9",
+        )
         mp_raw = body.get("megapixels") if body.get("megapixels") is not None else defs.get("megapixels", cfg.h3_image.megapixels)
         mp_val = round(max(0.5, min(16.0, float(mp_raw or 4.0))), 2)
         steps_raw = body.get("steps") if body.get("steps") is not None else defs.get("steps", cfg.h3_image.steps)
@@ -1429,9 +1443,10 @@ class StudioServer:
         stack_id = body.get("stack_id") or cfg.active_image_stack_id
         stack = get_stack(self.pipeline.stacks, stack_id) or get_active_stack(cfg, self.pipeline.stacks, modality="image")
         ed = (stack or {}).get("edit_defaults") or {}
-        raw_ar = str(body.get("aspect_ratio") or cfg.krea2.aspect_ratio or "16:9")
-        if raw_ar not in H3_ASPECT_RATIOS:
-            raw_ar = "16:9"
+        raw_ar, _, _ = parse_aspect_ratio_wh(
+            str(body.get("aspect_ratio") or cfg.krea2.aspect_ratio or "16:9"),
+            "16:9",
+        )
         mp_val = round(max(0.1, min(2.0, float(body.get("megapixels") if body.get("megapixels") is not None else cfg.krea2.megapixels))), 2)
         steps_val = max(1, min(50, int(body.get("steps") if body.get("steps") is not None else cfg.krea2.steps)))
         batch_val = max(1, min(4, int(body.get("batch_size") or body.get("batch_count") or cfg.krea2.batch_size or 1)))
@@ -1614,6 +1629,52 @@ class StudioServer:
                 conv = self.store.create_conversation(title=k2_req.prompt[:48], h3_mode=k2_req.mode)
                 cid = conv["id"]
 
+            # Pre-validate Edit LoRA availability before creating conversation messages so
+            # missing-LoRA / auto-download flows never leave orphaned duplicate chat turns.
+            try:
+                self.pipeline.build_krea2_workflow(k2_req, stack_id=stack_id, stage_paths=False)
+            except MissingEditLoraError as exc:
+                payload = self._missing_lora_payload(exc)
+                if self.pipeline.config.krea2.auto_download_edit_loras == "auto":
+                    pref = self.pipeline.config.krea2.preferred_lora_rank or "full"
+                    enqueued = []
+                    for slot in exc.missing_slots:
+                        fname = exc.expected_filenames.get(slot)
+                        match = next(
+                            (f for f in payload["files"] if f.get("filename") == fname),
+                            next((f for f in payload["files"] if f.get("rank") == pref and f.get("slot") == f"edit_loras.{slot}"), None),
+                        )
+                        if match:
+                            dl = await self.downloads.enqueue(
+                                repo_id=payload["repo_id"],
+                                repo_path=str(match["repo_path"]),
+                                subdir="loras",
+                                filename=str(match["filename"]),
+                                url=str(match["url"]),
+                                expected_size=int(float(match.get("size_gb") or 0) * (1024 ** 3)),
+                                bind_stack_id=stack_id or self.pipeline.config.active_image_stack_id,
+                                bind_slot=f"edit_loras.{slot}",
+                            )
+                            enqueued.append(dl)
+                    if not (enqueued and all(d.get("status") == "done" for d in enqueued)):
+                        return web.json_response(
+                            {
+                                "status": "downloading_edit_loras",
+                                "code": "missing_edit_lora",
+                                "missing_lora": payload,
+                                "downloads": enqueued,
+                                "conversation_id": cid,
+                            },
+                            status=202,
+                        )
+                    # All needed files already existed on disk & were rebound -> continue to generate
+                    k2_req.edit_loras = {}
+                else:
+                    return web.json_response(
+                        {"error": str(exc), "code": "missing_edit_lora", "missing_lora": payload},
+                        status=409,
+                    )
+
             created_message = None
             if not mid:
                 for a in attachments:
@@ -1640,38 +1701,6 @@ class StudioServer:
                 result = await self.pipeline.create_image(k2_req, stack_id=stack_id, stage_paths=True)
             except MissingEditLoraError as exc:
                 payload = self._missing_lora_payload(exc)
-                if self.pipeline.config.krea2.auto_download_edit_loras == "auto":
-                    pref = self.pipeline.config.krea2.preferred_lora_rank or "full"
-                    enqueued = []
-                    for slot in exc.missing_slots:
-                        fname = exc.expected_filenames.get(slot)
-                        match = next(
-                            (f for f in payload["files"] if f.get("filename") == fname),
-                            next((f for f in payload["files"] if f.get("rank") == pref and f.get("slot") == f"edit_loras.{slot}"), None),
-                        )
-                        if match:
-                            dl = await self.downloads.enqueue(
-                                repo_id=payload["repo_id"],
-                                repo_path=str(match["repo_path"]),
-                                subdir="loras",
-                                filename=str(match["filename"]),
-                                url=str(match["url"]),
-                                expected_size=int(float(match.get("size_gb") or 0) * (1024 ** 3)),
-                                bind_stack_id=stack_id or self.pipeline.config.active_image_stack_id,
-                                bind_slot=f"edit_loras.{slot}",
-                            )
-                            enqueued.append(dl)
-                    return web.json_response(
-                        {
-                            "status": "downloading_edit_loras",
-                            "code": "missing_edit_lora",
-                            "missing_lora": payload,
-                            "downloads": enqueued,
-                            "conversation_id": cid,
-                            "message": created_message,
-                        },
-                        status=202,
-                    )
                 return web.json_response(
                     {"error": str(exc), "code": "missing_edit_lora", "missing_lora": payload},
                     status=409,
@@ -1983,6 +2012,40 @@ class StudioServer:
                             t = str(v or "").strip()
                             if t:
                                 setattr(target, k, t)
+                        elif k == "custom_theme" and isinstance(v, dict):
+                            allowed_keys = {
+                                "scheme", "bg", "bg_elev", "bg_card", "border",
+                                "text", "text_dim", "accent", "text_on_accent",
+                                "green", "amber", "red", "radius", "border_w",
+                                "font", "blur",
+                            }
+                            clean_ct: dict[str, Any] = {}
+                            for ck, cv in v.items():
+                                if ck not in allowed_keys:
+                                    continue
+                                if ck == "scheme":
+                                    clean_ct[ck] = "light" if str(cv).lower() == "light" else "dark"
+                                elif ck == "radius":
+                                    try:
+                                        clean_ct[ck] = max(0, min(20, int(cv)))
+                                    except (TypeError, ValueError):
+                                        pass
+                                elif ck == "border_w":
+                                    try:
+                                        clean_ct[ck] = max(1, min(3, int(cv)))
+                                    except (TypeError, ValueError):
+                                        pass
+                                elif ck == "blur":
+                                    clean_ct[ck] = bool(cv)
+                                elif ck == "font":
+                                    f_val = str(cv or "sans").lower()
+                                    if f_val in ("sans", "mono", "serif"):
+                                        clean_ct[ck] = f_val
+                                else:
+                                    s_val = str(cv or "").strip()
+                                    if re.fullmatch(r"#[0-9a-fA-F]{3,8}", s_val):
+                                        clean_ct[ck] = s_val
+                            setattr(target, k, clean_ct)
                         continue
                     if sec_name == "generation" and k == "seed":
                         try:
@@ -2014,8 +2077,13 @@ class StudioServer:
                             pass
                         continue
                     if sec_name == "generation" and k == "aspect_ratio":
-                        ar_str = str(v or "")
-                        if ar_str in H3_ASPECT_RATIOS:
+                        ar_str = str(v or "").strip()
+                        if is_valid_aspect_ratio(ar_str):
+                            setattr(target, k, ar_str)
+                        continue
+                    if sec_name in ("krea2", "h3_image") and k == "aspect_ratio":
+                        ar_str = str(v or "").strip()
+                        if is_valid_aspect_ratio(ar_str):
                             setattr(target, k, ar_str)
                         continue
                     if sec_name == "cf3090" and k == "megapixels":
@@ -2136,7 +2204,12 @@ class StudioServer:
         cfg = self.pipeline.config
         if not isinstance(body, dict) or not str(body.get("id") or "").strip():
             return web.json_response({"error": "Stack object with non-empty 'id' is required."}, status=400)
-        stacks = upsert_stack(cfg, self.pipeline.stacks, body)
+        stacks = upsert_stack(
+            cfg,
+            self.pipeline.stacks,
+            body,
+            mark_empty_edit_loras_unassigned=isinstance(body.get("components"), dict) and "edit_loras" in body["components"],
+        )
         self.pipeline.stacks = stacks
         if body.get("activate"):
             mod = str(body.get("modality") or cfg.active_modality).lower()
@@ -2181,7 +2254,12 @@ class StudioServer:
         for scalar in ("name", "engine_badge", "est_vram_gib"):
             if scalar in body:
                 updated[scalar] = body[scalar]
-        self.pipeline.stacks = upsert_stack(self.pipeline.config, self.pipeline.stacks, updated)
+        self.pipeline.stacks = upsert_stack(
+            self.pipeline.config,
+            self.pipeline.stacks,
+            updated,
+            mark_empty_edit_loras_unassigned=isinstance(body.get("components"), dict) and "edit_loras" in body["components"],
+        )
         cfg = self.pipeline.config
         cfg_dirty = False
         if body.get("activate"):
@@ -2528,6 +2606,58 @@ class StudioServer:
             }
         )
 
+    async def handle_open_path(self, request: web.Request) -> web.Response:
+        """Open an allowlisted local Studio directory (output, config, or state) in the OS file manager."""
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        body = await request.json() if request.can_read_body else {}
+        target = str(body.get("target") or "").strip().lower()
+        cfg = self.pipeline.config
+        allowlist: dict[str, Path] = {
+            "output": self.output_root,
+            "config": Path(cfg.config_path).expanduser().resolve().parent,
+            "state": Path(cfg.state_dir).expanduser().resolve(),
+        }
+        if target not in allowlist:
+            return web.json_response(
+                {"error": "Unsupported target. Must be one of: output, config, state."},
+                status=400,
+            )
+        target_dir = allowlist[target]
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return web.json_response({"error": f"Could not access {target_dir}: {exc}"}, status=500)
+
+        opened = False
+        try:
+            if sys.platform.startswith("linux"):
+                launcher = shutil.which("xdg-open") or shutil.which("gio")
+                if launcher:
+                    cmd = [launcher, "open", str(target_dir)] if Path(launcher).name == "gio" else [launcher, str(target_dir)]
+                    subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    opened = True
+            elif sys.platform == "darwin":
+                subprocess.Popen(
+                    ["open", str(target_dir)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                opened = True
+            elif os.name == "nt":
+                os.startfile(str(target_dir))  # type: ignore[attr-defined]
+                opened = True
+        except Exception as exc:
+            return web.json_response({"error": f"Failed to open {target_dir}: {exc}"}, status=500)
+
+        return web.json_response({"ok": True, "opened": opened, "target": target, "path": str(target_dir)})
+
     async def handle_update_model_stores(self, request: web.Request) -> web.Response:
         if deny := self._check_stream_access(request, require_unlocked=False):
             return deny
@@ -2712,6 +2842,7 @@ def create_app(
     app.router.add_post("/api/downloads/{id}/resume", srv.handle_resume_download)
     app.router.add_post("/api/downloads/{id}/cancel", srv.handle_cancel_download)
     app.router.add_get("/api/fs/browse", srv.handle_fs_browse)
+    app.router.add_post("/api/system/open-path", srv.handle_open_path)
     app.router.add_post("/api/model-stores", srv.handle_update_model_stores)
     app.router.add_post("/api/llm/apply", srv.handle_apply_llm)
     app.router.add_post("/api/settings", srv.handle_update_settings)

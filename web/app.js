@@ -47,8 +47,60 @@ function clampSteps(v) {
 
 function parseAspectRatio(ar) {
   const parts = String(ar || "9:16").split(":").map(Number);
-  if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) return [parts[0], parts[1]];
+  if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[0] > 0 && parts[1] > 0) {
+    return [parts[0], parts[1]];
+  }
   return [9, 16];
+}
+
+function isValidAspectRatioStr(ar) {
+  const s = String(ar || "").trim();
+  const parts = s.split(":");
+  if (parts.length !== 2) return false;
+  const w = Number(parts[0]);
+  const h = Number(parts[1]);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return false;
+  const ratio = w / h;
+  return ratio >= 0.2 && ratio <= 5.0;
+}
+
+function computeSyncedAspectRatio(width, height) {
+  const w0 = Math.max(1, Math.round(Number(width) || 0));
+  const h0 = Math.max(1, Math.round(Number(height) || 0));
+  if (!w0 || !h0) return state.aspectRatio || "16:9";
+  const actual = w0 / h0;
+  // Snap cleanly to an official preset when within 1.5%
+  let bestPreset = null;
+  let bestErr = Infinity;
+  for (const cand of ALL_ASPECT_RATIOS) {
+    const [cw, ch] = parseAspectRatio(cand);
+    const err = Math.abs(Math.log((cw / ch) / actual));
+    if (err < bestErr) {
+      bestErr = err;
+      bestPreset = cand;
+    }
+  }
+  if (bestPreset && bestErr <= 0.015) return bestPreset;
+  // Reduce exact fraction via GCD; if still large denominators, find best small integer ratio (<=24)
+  const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+  const g = gcd(w0, h0);
+  const rw = Math.round(w0 / g);
+  const rh = Math.round(h0 / g);
+  if (rw <= 32 && rh <= 32) {
+    return `${rw}:${rh}`;
+  }
+  let bestPair = [rw, rh];
+  let bestFracErr = Infinity;
+  for (let d = 2; d <= 24; d++) {
+    const n = Math.max(1, Math.round(actual * d));
+    const err = Math.abs((n / d) - actual);
+    if (err < bestFracErr) {
+      bestFracErr = err;
+      const g2 = gcd(n, d);
+      bestPair = [Math.round(n / g2), Math.round(d / g2)];
+    }
+  }
+  return `${bestPair[0]}:${bestPair[1]}`;
 }
 
 function solveH3Dimensions(ar, megapixels = state.megapixels || 0.4, multiple = 32) {
@@ -60,6 +112,7 @@ function solveH3Dimensions(ar, megapixels = state.megapixels || 0.4, multiple = 
 }
 
 const SVG_PLUS = `<svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>`;
+const SVG_SYNC_AR = `<svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 9h3v3M16 15h-3v-3M11 9l-3 3M13 15l3-3"/></svg>`;
 
 function snapH3Duration(seconds, snapMode = state.h3SnapMode || "nearest", fps = 24) {
   const sec = Math.max(0.21, Math.min(150, Number(seconds) || 8));
@@ -96,8 +149,16 @@ const state = {
   hfSearchResults: [],
   hfSelectedRepo: null,
   hfCategory: "all",
+  hfRecipeCategory: "all",
   hfRepoFilter: "",
   hubSubtab: "installed",
+  syncedAspectRef: null,
+  customTheme: (() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("keystone_custom_theme") || "{}");
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch { return {}; }
+  })(),
   settingsTab: "general",
   editingStackId: null,
   pendingMissingLoraAction: null,
@@ -343,8 +404,55 @@ function updateAspectButtonLabel() {
   if (!btn) return;
   const mp = getActiveMegapixels();
   const dims = solveH3Dimensions(state.aspectRatio, mp, getActiveGridMultiple());
-  btn.textContent = `${state.aspectRatio} ▾`;
-  btn.title = `Aspect ratio: ${state.aspectRatio} (${dims.width}×${dims.height} @ ${mp.toFixed(1)}MP)`;
+  if (state.syncedAspectRef) {
+    btn.textContent = "Synced ▾";
+    btn.classList.add("is-synced");
+    btn.title = `Synced to ${state.syncedAspectRef.filename || "reference"} (${state.aspectRatio} · ${dims.width}×${dims.height} @ ${mp.toFixed(1)}MP)`;
+  } else {
+    btn.textContent = `${state.aspectRatio} ▾`;
+    btn.classList.remove("is-synced");
+    btn.title = `Aspect ratio: ${state.aspectRatio} (${dims.width}×${dims.height} @ ${mp.toFixed(1)}MP)`;
+  }
+}
+
+function clearSyncedAspect({ reRender = false } = {}) {
+  if (!state.syncedAspectRef) return;
+  state.syncedAspectRef = null;
+  updateAspectButtonLabel();
+  if (reRender) {
+    renderAttachments();
+    if (!state.chatStreaming) renderChat();
+  }
+}
+
+function syncAspectToAttachment(att, mediaEl = null) {
+  if (!att || att.kind === "audio") return;
+  const w = Number(att.width) || Number(mediaEl?.naturalWidth) || Number(mediaEl?.videoWidth) || 0;
+  const h = Number(att.height) || Number(mediaEl?.naturalHeight) || Number(mediaEl?.videoHeight) || 0;
+  if (!w || !h) {
+    alert("Wait for reference dimensions to finish loading, then click Sync.");
+    return;
+  }
+  const ratio = computeSyncedAspectRatio(w, h);
+  state.aspectRatio = ratio;
+  if (state.activeModality === "image") {
+    if (getActiveImageAdapter() === "minimax_h3_image") state.h3_image.aspect_ratio = ratio;
+    else state.krea2.aspect_ratio = ratio;
+  }
+  state.syncedAspectRef = {
+    attId: att.id,
+    filename: att.filename || "reference",
+    width: w,
+    height: h,
+    ratio,
+  };
+  updateAspectButtonLabel();
+  const flyout = $("aspect-flyout");
+  if (flyout && !flyout.classList.contains("hidden")) renderAspectFlyout();
+  renderAttachments();
+  if (!state.chatStreaming) renderChat();
+  scheduleAutoSave(true);
+  flashSettingsApplied();
 }
 
 function getEffectiveVramGib() {
@@ -381,6 +489,177 @@ const THEMES = [
   { id: "sonar", name: "Abyssal Sonar", short: "Sonar", tag: "Submersible panel & sodium glow", swatches: ["#030811", "#E2E8F0", "#FDE047"] },
 ];
 
+const CUSTOM_THEME_DEFAULTS = {
+  scheme: "dark",
+  bg: "#0c0c10",
+  bg_elev: "#131319",
+  bg_card: "#16161f",
+  border: "#252534",
+  text: "#e8e8f0",
+  text_dim: "#9292a8",
+  accent: "#8b5cf6",
+  text_on_accent: "#ffffff",
+  green: "#22c55e",
+  amber: "#f59e0b",
+  red: "#ef4444",
+  radius: 10,
+  border_w: 1,
+  font: "sans",
+  blur: true,
+};
+
+const CUSTOM_THEME_PRESET_TOKENS = {
+  keystone: { ...CUSTOM_THEME_DEFAULTS },
+  vfd: {
+    scheme: "dark", bg: "#050A0C", bg_elev: "#0B1519", bg_card: "#0B1519", border: "#163038",
+    text: "#34F5C5", text_dim: "#1F9A7E", accent: "#FF6B2B", text_on_accent: "#050A0C",
+    green: "#34F5C5", amber: "#FF9F43", red: "#FF4D4D", radius: 4, border_w: 1, font: "mono", blur: false,
+  },
+  eink: {
+    scheme: "light", bg: "#DFDFDA", bg_elev: "#F5F5F0", bg_card: "#F5F5F0", border: "#1A1A1A",
+    text: "#0F0F0F", text_dim: "#454540", accent: "#D90429", text_on_accent: "#FFFFFF",
+    green: "#146B3A", amber: "#9A5800", red: "#D90429", radius: 0, border_w: 2, font: "sans", blur: false,
+  },
+  cyanotype: {
+    scheme: "dark", bg: "#0A2240", bg_elev: "#0E2D54", bg_card: "#113563", border: "#2B5B94",
+    text: "#F8FAFC", text_dim: "#93C5FD", accent: "#FACC15", text_on_accent: "#0A2240",
+    green: "#4ADE80", amber: "#FACC15", red: "#FB7185", radius: 4, border_w: 1, font: "mono", blur: false,
+  },
+  ironbow: {
+    scheme: "dark", bg: "#0B0414", bg_elev: "#140A24", bg_card: "#1B0D30", border: "#3B1F5C",
+    text: "#FFF6EB", text_dim: "#C084FC", accent: "#FF7A00", text_on_accent: "#0B0414",
+    green: "#4ADE80", amber: "#FBBF24", red: "#FB7185", radius: 8, border_w: 1, font: "sans", blur: true,
+  },
+  brutalist: {
+    scheme: "light", bg: "#C4C6C8", bg_elev: "#DCDEDF", bg_card: "#E6E8EA", border: "#18181B",
+    text: "#09090B", text_dim: "#3F3F46", accent: "#E11D48", text_on_accent: "#FFFFFF",
+    green: "#15803D", amber: "#B45309", red: "#E11D48", radius: 0, border_w: 2, font: "mono", blur: false,
+  },
+  risograph: {
+    scheme: "light", bg: "#EFECE4", bg_elev: "#F7F5EE", bg_card: "#FAF8F2", border: "#121212",
+    text: "#121212", text_dim: "#52524E", accent: "#0044FF", text_on_accent: "#FFFFFF",
+    green: "#007A5E", amber: "#B85C00", red: "#E63946", radius: 2, border_w: 2, font: "sans", blur: false,
+  },
+  sonar: {
+    scheme: "dark", bg: "#030811", bg_elev: "#071222", bg_card: "#0A1930", border: "#163257",
+    text: "#E2E8F0", text_dim: "#64748B", accent: "#FDE047", text_on_accent: "#030811",
+    green: "#34D399", amber: "#FDE047", red: "#F87171", radius: 6, border_w: 1, font: "mono", blur: false,
+  },
+};
+
+const _CUSTOM_CSS_VAR_KEYS = [
+  "--bg", "--bg-elev", "--bg-panel", "--bg-topbar", "--bg-sidebar", "--bg-card",
+  "--bg-input", "--bg-hover", "--bg-flyout", "--bg-pill", "--bg-pill-active", "--bg-code",
+  "--backdrop", "--overlay-scrim", "--track-bg", "--stage-bg", "--border", "--border-strong",
+  "--border-w", "--text", "--text-strong", "--text-dim", "--text-accent", "--text-on-accent",
+  "--accent", "--accent-bright", "--accent-soft", "--accent-border", "--btn-create-bg",
+  "--green", "--green-soft", "--green-border", "--green-text",
+  "--amber", "--amber-soft", "--amber-border", "--amber-text",
+  "--red", "--red-soft", "--red-border", "--red-text",
+  "--meter-vram-bg", "--meter-ram-bg", "--card-grad", "--stream-bg",
+  "--radius", "--radius-sm", "--radius-pill", "--radius-card", "--flyout-blur", "--font",
+];
+
+function normalizeCustomThemeConfig(raw = {}) {
+  const out = { ...CUSTOM_THEME_DEFAULTS };
+  if (!raw || typeof raw !== "object") return out;
+  const colorKeys = ["bg", "bg_elev", "bg_card", "border", "text", "text_dim", "accent", "text_on_accent", "green", "amber", "red"];
+  for (const k of colorKeys) {
+    const v = String(raw[k] || "").trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(v)) out[k] = v;
+  }
+  out.scheme = raw.scheme === "light" ? "light" : "dark";
+  out.font = ["sans", "mono", "serif"].includes(raw.font) ? raw.font : "sans";
+  out.blur = raw.blur !== false;
+  if (Number.isFinite(Number(raw.radius))) out.radius = Math.max(0, Math.min(20, Math.round(Number(raw.radius))));
+  if (Number.isFinite(Number(raw.border_w))) out.border_w = Math.max(1, Math.min(3, Math.round(Number(raw.border_w))));
+  return out;
+}
+
+function clearCustomThemeVars() {
+  const st = document.documentElement.style;
+  st.colorScheme = "";
+  for (const k of _CUSTOM_CSS_VAR_KEYS) st.removeProperty(k);
+}
+
+function applyCustomThemeVars(rawCfg) {
+  const cfg = normalizeCustomThemeConfig(rawCfg);
+  const hexRgb = (h) => {
+    const n = parseInt(h.slice(1, 7), 16);
+    return Number.isFinite(n) ? [(n >> 16) & 255, (n >> 8) & 255, n & 255] : [12, 12, 16];
+  };
+  const rgba = (h, a) => {
+    const [r, g, b] = hexRgb(h);
+    return `rgba(${r}, ${g}, ${b}, ${a})`;
+  };
+  const mix = (h1, h2, t) => {
+    const a = hexRgb(h1);
+    const b = hexRgb(h2);
+    const ch = (i) => Math.round(a[i] + (b[i] - a[i]) * t).toString(16).padStart(2, "0");
+    return `#${ch(0)}${ch(1)}${ch(2)}`;
+  };
+  const { scheme, bg, bg_elev: bgElev, bg_card: bgCard, border, text, text_dim: textDim, accent, text_on_accent: onAcc, green, amber, red, radius, border_w: borderW, font: fontKey, blur: blurOn } = cfg;
+  const st = document.documentElement.style;
+  st.colorScheme = scheme;
+  const vars = {
+    "--bg": bg,
+    "--bg-elev": bgElev,
+    "--bg-panel": bgElev,
+    "--bg-topbar": mix(bg, bgElev, 0.7),
+    "--bg-sidebar": mix(bg, bgElev, 0.8),
+    "--bg-card": bgCard,
+    "--bg-input": mix(bg, bgElev, scheme === "light" ? 1.0 : 0.35),
+    "--bg-hover": mix(bgCard, text, 0.08),
+    "--bg-flyout": blurOn ? rgba(bgElev, 0.96) : bgElev,
+    "--bg-pill": bgCard,
+    "--bg-pill-active": rgba(accent, 0.2),
+    "--bg-code": mix(bg, "#000000", scheme === "light" ? 0.06 : 0.25),
+    "--backdrop": rgba(scheme === "light" ? "#0f172a" : "#050508", scheme === "light" ? 0.45 : 0.72),
+    "--overlay-scrim": rgba(bg, 0.9),
+    "--track-bg": mix(bg, border, 0.7),
+    "--stage-bg": mix(bg, "#000000", scheme === "light" ? 0.08 : 0.35),
+    "--border": border,
+    "--border-strong": mix(border, text, 0.22),
+    "--border-w": `${borderW}px`,
+    "--text": text,
+    "--text-strong": scheme === "light" ? mix(text, "#000000", 0.35) : mix(text, "#ffffff", 0.35),
+    "--text-dim": textDim,
+    "--text-accent": scheme === "light" ? mix(accent, "#000000", 0.15) : mix(accent, "#ffffff", 0.25),
+    "--text-on-accent": onAcc,
+    "--accent": accent,
+    "--accent-bright": mix(accent, scheme === "light" ? "#000000" : "#ffffff", 0.16),
+    "--accent-soft": rgba(accent, 0.16),
+    "--accent-border": rgba(accent, 0.48),
+    "--btn-create-bg": `linear-gradient(135deg, ${mix(accent, "#000000", 0.12)}, ${mix(accent, "#ffffff", 0.14)})`,
+    "--green": green,
+    "--green-soft": rgba(green, 0.14),
+    "--green-border": rgba(green, 0.42),
+    "--green-text": scheme === "light" ? mix(green, "#000000", 0.2) : mix(green, "#ffffff", 0.35),
+    "--amber": amber,
+    "--amber-soft": rgba(amber, 0.15),
+    "--amber-border": rgba(amber, 0.45),
+    "--amber-text": scheme === "light" ? mix(amber, "#000000", 0.2) : mix(amber, "#ffffff", 0.35),
+    "--red": red,
+    "--red-soft": rgba(red, 0.15),
+    "--red-border": rgba(red, 0.48),
+    "--red-text": scheme === "light" ? mix(red, "#000000", 0.15) : mix(red, "#ffffff", 0.35),
+    "--meter-vram-bg": amber,
+    "--meter-ram-bg": green,
+    "--card-grad": `linear-gradient(155deg, ${rgba(accent, 0.14)} 0%, ${bgCard} 60%, ${bg} 100%)`,
+    "--stream-bg": rgba(bgElev, 0.8),
+    "--radius": `${radius}px`,
+    "--radius-sm": `${Math.max(0, Math.round(radius * 0.7))}px`,
+    "--radius-pill": `${radius <= 3 ? radius : 99}px`,
+    "--radius-card": `${Math.min(20, radius + 1)}px`,
+    "--flyout-blur": blurOn ? "blur(12px)" : "none",
+    "--font": fontKey === "mono"
+      ? `"JetBrains Mono", "Fira Code", ui-monospace, monospace`
+      : (fontKey === "serif" ? `Georgia, "Times New Roman", serif` : `Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`),
+  };
+  for (const [k, v] of Object.entries(vars)) st.setProperty(k, v);
+  return cfg;
+}
+
 const FLYOUT_MAP = {
   models: { panel: "flyout-models", btn: "btn-flyout-models" },
   attention: { panel: "flyout-attention", btn: "btn-flyout-attention" },
@@ -394,6 +673,8 @@ const FLYOUT_MAP = {
 function renderThemeFlyout() {
   const host = $("flyout-theme");
   if (!host) return;
+  const ct = normalizeCustomThemeConfig(state.customTheme);
+  const customSwatches = [ct.bg, ct.text, ct.accent];
   host.innerHTML = `
     <div class="pipe-drawer-head">
       <strong>Studio Theme</strong>
@@ -409,17 +690,58 @@ function renderThemeFlyout() {
           <span class="theme-card-sub">${escapeHtml(t.tag)}</span>
         </button>
       `).join("")}
+      <button type="button" class="theme-card${state.theme === "custom" ? " active" : ""}" data-theme-id="custom" id="btn-theme-card-custom">
+        <div class="theme-card-top">
+          <span class="theme-card-name">Custom…</span>
+          <span class="theme-card-dots">${customSwatches.map((c) => `<span style="background:${c}"></span>`).join("")}</span>
+        </div>
+        <span class="theme-card-sub">Open palette &amp; geometry customizer</span>
+      </button>
     </div>
   `;
   host.querySelectorAll(".theme-card").forEach((btn) => {
     btn.addEventListener("click", () => {
-      applyTheme(btn.dataset.themeId, true);
+      const tid = btn.dataset.themeId;
+      if (tid === "custom") {
+        closeAllFlyouts();
+        openCustomThemeModal();
+        return;
+      }
+      applyTheme(tid, true);
       closeAllFlyouts();
     });
   });
 }
 
 function applyTheme(themeId, persist = true) {
+  if (themeId === "custom") {
+    const cleanCt = applyCustomThemeVars(state.customTheme);
+    state.customTheme = cleanCt;
+    state.theme = "custom";
+    document.documentElement.dataset.theme = "custom";
+    if (persist) {
+      try {
+        localStorage.setItem("keystone_theme", "custom");
+        localStorage.setItem("keystone_custom_theme", JSON.stringify(cleanCt));
+      } catch {}
+      scheduleAutoSave();
+    }
+    const lbl = $("theme-btn-label");
+    if (lbl) lbl.textContent = "Custom";
+    const sw = $("theme-btn-swatches");
+    if (sw) {
+      const spans = sw.querySelectorAll("span");
+      [cleanCt.bg, cleanCt.text, cleanCt.accent].forEach((c, idx) => {
+        if (spans[idx]) spans[idx].style.background = c;
+      });
+    }
+    if ($("set-theme")) $("set-theme").value = "custom";
+    const themePanel = $("flyout-theme");
+    if (themePanel && !themePanel.classList.contains("hidden")) renderThemeFlyout();
+    return;
+  }
+
+  clearCustomThemeVars();
   const found = THEMES.find((t) => t.id === themeId) || THEMES[0];
   state.theme = found.id;
   if (found.id === "keystone") {
@@ -611,11 +933,16 @@ function renderAspectFlyout() {
   const tier = state.activeModality === "image"
     ? { cls: "tier-ok", estGib: getActiveImageAdapter() === "minimax_h3_image" ? 18.5 : 16.5, label: getActiveImageAdapter() === "minimax_h3_image" ? "H3 Image" : "Krea 2" }
     : estimateVramTier(mp, state.duration, vramGib);
+  const syncInfo = state.syncedAspectRef;
+  const dimSummary = syncInfo
+    ? `Synced (${state.aspectRatio}) · ${curDims.width}×${curDims.height} @ ${mp.toFixed(1)}MP`
+    : `${state.aspectRatio} · ${curDims.width}×${curDims.height} @ ${mp.toFixed(1)}MP`;
   let html = `
     <div class="aspect-flyout-head">
       <strong>Aspect Ratio</strong>
       <div class="aspect-flyout-head-right">
-        <span class="aspect-flyout-dim">${escapeHtml(state.aspectRatio)} · ${curDims.width}×${curDims.height} @ ${mp.toFixed(1)}MP</span>
+        <span class="aspect-flyout-dim">${escapeHtml(dimSummary)}</span>
+        ${syncInfo ? `<button type="button" class="mini-action" id="btn-aspect-unsync" title="Stop syncing with ${escapeHtml(syncInfo.filename)}">Unsync</button>` : ""}
         <span class="vram-tier-badge ${tier.cls}" title="Estimated VRAM load (~${tier.estGib.toFixed(1)} GiB) vs configured ${vramGib.toFixed(0)} GiB GPU">${vramGib.toFixed(0)}GB · ${escapeHtml(tier.label)}</span>
       </div>
     </div>
@@ -629,7 +956,7 @@ function renderAspectFlyout() {
       const scale = Math.min(maxBox / rw, maxBox / rh);
       const bw = Math.max(5, Math.round(rw * scale));
       const bh = Math.max(5, Math.round(rh * scale));
-      const active = ar === state.aspectRatio ? " active" : "";
+      const active = !syncInfo && ar === state.aspectRatio ? " active" : "";
       html += `
         <button type="button" class="aspect-option${active}" data-ar="${escapeHtml(ar)}" title="${escapeHtml(ar)} (${dims.width}×${dims.height})">
           <span class="aspect-shape-wrap"><span class="aspect-shape-box" style="width:${bw}px;height:${bh}px;"></span></span>
@@ -641,14 +968,22 @@ function renderAspectFlyout() {
     html += `</div></div>`;
   }
   host.innerHTML = html;
+  host.querySelector("#btn-aspect-unsync")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    clearSyncedAspect({ reRender: true });
+    renderAspectFlyout();
+  });
   host.querySelectorAll(".aspect-option").forEach((btn) => {
     btn.addEventListener("click", () => {
+      state.syncedAspectRef = null;
       state.aspectRatio = btn.dataset.ar || "9:16";
       if (state.activeModality === "image") {
         if (getActiveImageAdapter() === "minimax_h3_image") state.h3_image.aspect_ratio = state.aspectRatio;
         else state.krea2.aspect_ratio = state.aspectRatio;
       }
       updateAspectButtonLabel();
+      renderAttachments();
+      if (!state.chatStreaming) renderChat();
       closeAspectFlyout();
       scheduleAutoSave(true);
       flashSettingsApplied();
@@ -783,6 +1118,7 @@ function buildSettingsPayload() {
     ui: {
       pip_auto_open: !!state.pipAutoOpen,
       theme: state.theme || "keystone",
+      custom_theme: normalizeCustomThemeConfig(state.customTheme),
       chat_display: state.chatDisplayMode || "auto",
       sidebar_collapsed: !!$("sidebar")?.classList.contains("collapsed"),
       video_muted: !!state.videoMuted,
@@ -1673,6 +2009,8 @@ async function refreshConversations(query = "") {
 async function selectConversation(cid) {
   if (state.activeConvId !== cid) {
     state.cardOpenOverrides.clear();
+    state.syncedAspectRef = null;
+    updateAspectButtonLabel();
   }
   state.activeConvId = cid;
   const conv = state.conversations.find((c) => c.id === cid);
@@ -1773,6 +2111,7 @@ function renderAttachments() {
   }
   header.querySelector("#btn-clear-refs").addEventListener("click", () => {
     state.attachments = [];
+    clearSyncedAspect();
     if (state.activeModality !== "image" && state.mode !== "T2VA") {
       state.mode = "T2VA";
       $("pipe-mode").value = "T2VA";
@@ -1803,20 +2142,30 @@ function renderAttachments() {
     const trimLabel = att.kind === "video" && att.trim_end != null
       ? `${fmtTrimSec(att.trim_start || 0)}–${fmtTrimSec(att.trim_end)}s`
       : "";
+    const isVisual = att.kind !== "audio";
+    const isSynced = !!(state.syncedAspectRef && state.syncedAspectRef.attId === att.id);
     chip.innerHTML = `
-      ${att.kind !== "audio" ? `<img src="${escapeHtml(att.thumb_url || att.url)}" alt="" />` : `<span>♪</span>`}
+      ${isVisual ? `<img src="${escapeHtml(att.thumb_url || att.url)}" alt="" />` : `<span>♪</span>`}
       <span class="att-tag">${escapeHtml(tag)}</span>
       <span>${escapeHtml(att.filename)}</span>
       ${dim ? `<span class="att-dim">${escapeHtml(dim)}</span>` : ""}
       ${att.kind === "audio" && Number(att.duration_s) > 0 ? `<span class="att-dim" title="Audio duration">${fmtTrimSec(att.duration_s)}s</span>` : ""}
       ${trimLabel ? `<span class="att-trim-badge" title="Trimmed reference range">${escapeHtml(trimLabel)}</span>` : ""}
+      ${isVisual ? `<button type="button" class="composer-att-sync${isSynced ? " active" : ""}" title="${isSynced ? "Aspect ratio synced to this reference" : "Sync output aspect ratio to this reference"}">${SVG_SYNC_AR}</button>` : ""}
       ${att.kind === "video" && Number(att.duration_s) > 0 ? `<button class="composer-att-trim" title="Trim video reference">✂</button>` : ""}
       <button class="composer-att-rm" title="Remove reference">✕</button>
     `;
+    const syncBtn = chip.querySelector(".composer-att-sync");
+    const imgThumb = chip.querySelector("img");
+    if (syncBtn) syncBtn.addEventListener("click", () => syncAspectToAttachment(att, imgThumb));
     const trimBtn = chip.querySelector(".composer-att-trim");
     if (trimBtn) trimBtn.addEventListener("click", () => openTrimModal(att.id));
     chip.querySelector(".composer-att-rm").addEventListener("click", () => {
+      const removedId = att.id;
       state.attachments.splice(idx, 1);
+      if (state.syncedAspectRef?.attId === removedId && !state.attachments.some((a) => a.id === removedId)) {
+        clearSyncedAspect();
+      }
       if (!state.attachments.length && state.activeModality !== "image" && state.mode !== "T2VA") {
         state.mode = "T2VA";
         $("pipe-mode").value = "T2VA";
@@ -2630,12 +2979,18 @@ function renderChat() {
           const tag = a.kind === "video" ? `<Video ${++v}>` : (a.kind === "audio" ? `<Audio ${++au}>` : `<Picture ${++p}>`);
           const chip = document.createElement("div");
           chip.className = "att-chip";
+          const isVisual = a.kind !== "audio";
+          const isSynced = !!(state.syncedAspectRef && state.syncedAspectRef.attId === a.id);
           chip.innerHTML = `
-            ${a.kind !== "audio" ? `<img src="${escapeHtml(a.thumb_url || `/api/media/${a.id}/thumb`)}" alt="" />` : "<span>♪</span>"}
+            ${isVisual ? `<img src="${escapeHtml(a.thumb_url || `/api/media/${a.id}/thumb`)}" alt="" />` : "<span>♪</span>"}
             <span class="att-tag">${escapeHtml(tag)}</span>
             <span>${escapeHtml(a.filename)}</span>
+            ${isVisual ? `<button type="button" class="composer-att-sync${isSynced ? " active" : ""}" title="${isSynced ? "Aspect ratio synced to this reference" : "Sync output aspect ratio to this reference"}">${SVG_SYNC_AR}</button>` : ""}
             <button class="att-pin-btn inline-ico-btn" title="Pin this reference back into the active tray">${SVG_PLUS}Pin</button>
           `;
+          const syncBtn = chip.querySelector(".composer-att-sync");
+          const imgThumb = chip.querySelector("img");
+          if (syncBtn) syncBtn.addEventListener("click", () => syncAspectToAttachment(a, imgThumb));
           chip.querySelector(".att-pin-btn").addEventListener("click", () => pinAttachmentToTray(a));
           attWrap.appendChild(chip);
         }
@@ -3483,14 +3838,80 @@ function hideMissingLoraBanner() {
   }
 }
 
-function showMissingLoraBanner(missingInfo, overrides = {}) {
+function _snapshotPendingOverrides(overrides = {}, builtBody = null) {
+  const b = builtBody || buildWorkflowRequestBody(overrides);
+  const snap = {
+    prompt: overrides.prompt ?? b.prompt,
+    attachment_ids: Array.isArray(overrides.attachment_ids) ? [...overrides.attachment_ids] : [...(b.attachment_ids || [])],
+    attachment_trims: overrides.attachment_trims ?? b.attachment_trims,
+    mode: overrides.mode ?? b.mode,
+    adapter: overrides.adapter ?? b.adapter,
+    stack_id: overrides.stack_id ?? b.stack_id,
+    edit_profile: overrides.edit_profile ?? b.edit_profile,
+    aspect_ratio: overrides.aspect_ratio ?? b.aspect_ratio,
+    megapixels: overrides.megapixels ?? b.megapixels,
+    steps: overrides.steps ?? b.steps,
+    batch_count: overrides.batch_count ?? b.batch_count,
+  };
+  if (overrides.message_id) snap.message_id = overrides.message_id;
+  if (overrides.conversation_id) snap.conversation_id = overrides.conversation_id;
+  return snap;
+}
+
+function updateMissingLoraProgress() {
+  const pending = state.pendingMissingLoraAction;
+  const el = $("missing-lora-banner");
+  if (!pending || !pending.autoStarted || !el || el.classList.contains("hidden")) return;
+  const needed = pending.filenames || [];
+  if (!needed.length) return;
+  let totalDone = 0;
+  let totalSize = 0;
+  for (const fn of needed) {
+    const dl = state.downloads.find((d) => d.filename === fn);
+    if (!dl) continue;
+    totalDone += Number(dl.bytes_done || 0);
+    totalSize += Number(dl.bytes_total || dl.expected_size || 0);
+  }
+  const pct = totalSize > 0 ? Math.min(100, Math.round((totalDone / totalSize) * 100)) : 0;
+  const lbl = el.querySelector("#missing-lora-progress-lbl");
+  if (lbl) lbl.textContent = `${pct}%`;
+}
+
+function showMissingLoraBanner(missingInfo, overrides = {}, opts = {}) {
   const el = $("missing-lora-banner");
   if (!el || !missingInfo) return;
+  const autoStarted = !!opts.autoStarted;
+  const downloads = Array.isArray(opts.downloads) ? opts.downloads : [];
+  const errMsg = String(opts.error || "");
   const expectedNames = Object.values(missingInfo.expected_filenames || {}).join(", ");
   const curRank = state.krea2.preferred_lora_rank || "full";
   el.classList.remove("hidden");
+
+  if (autoStarted) {
+    el.innerHTML = `
+      <span class="missing-lora-msg">↓ Downloading Edit LoRA: <code>${escapeHtml(expectedNames || missingInfo.profile)}</code> (<span id="missing-lora-progress-lbl">0%</span> · auto-starting generation when ready)</span>
+      <button type="button" class="mini-action" id="btn-view-lora-transfers">View Transfers</button>
+      <button type="button" class="mini-action" id="btn-dismiss-missing-lora">Cancel Wait</button>
+    `;
+    updateMissingLoraProgress();
+    $("btn-view-lora-transfers")?.addEventListener("click", () => {
+      switchTab("models");
+      switchHubSubtab("transfers");
+    });
+    $("btn-dismiss-missing-lora")?.addEventListener("click", async () => {
+      for (const dl of downloads) {
+        if (dl?.id && dl.status !== "done") {
+          api(`/api/downloads/${encodeURIComponent(dl.id)}/cancel`, { method: "POST" }).catch(() => {});
+        }
+      }
+      state.pendingMissingLoraAction = null;
+      hideMissingLoraBanner();
+    });
+    return;
+  }
+
   el.innerHTML = `
-    <span class="missing-lora-msg">⚠ Missing Edit LoRA: <code>${escapeHtml(expectedNames || missingInfo.profile)}</code></span>
+    <span class="missing-lora-msg">⚠ ${errMsg ? escapeHtml(errMsg) : `Missing Edit LoRA: <code>${escapeHtml(expectedNames || missingInfo.profile)}</code>`}</span>
     <select class="preset-select" id="missing-lora-rank-sel" title="Choose LoRA rank to fetch">
       <option value="full"${curRank === "full" ? " selected" : ""}>Full Rank (default)</option>
       <option value="r128"${curRank === "r128" ? " selected" : ""}>r128 (balanced)</option>
@@ -3516,7 +3937,8 @@ function showMissingLoraBanner(missingInfo, overrides = {}) {
       const match = candidates.find((f) => f.rank === rank) || candidates[0];
       if (match) filesToGet.push(match.filename);
     }
-    state.pendingMissingLoraAction = { overrides, filenames: filesToGet };
+    const snapOverrides = _snapshotPendingOverrides(overrides);
+    state.pendingMissingLoraAction = { overrides: snapOverrides, filenames: filesToGet, missingInfo, autoStarted: false };
     try {
       const res = await api("/api/downloads/recipe", {
         method: "POST",
@@ -3528,8 +3950,16 @@ function showMissingLoraBanner(missingInfo, overrides = {}) {
           bind_stack_id: state.activeImageStackId,
         }),
       });
-      (res.downloads || []).forEach(upsertDownloadInState);
+      const resDls = res.downloads || [];
+      resDls.forEach(upsertDownloadInState);
       renderTransferPill();
+      if (resDls.length && resDls.every((d) => d.status === "done")) {
+        state.pendingMissingLoraAction = null;
+        hideMissingLoraBanner();
+        await triggerGenerate(snapOverrides);
+        return;
+      }
+      if (btn) btn.textContent = "Downloading in background…";
     } catch (err) {
       state.pendingMissingLoraAction = null;
       alert(`Failed to start LoRA download: ${err.message || err}`);
@@ -3548,6 +3978,7 @@ async function triggerGenerate(overrides = {}) {
     alert("Enter or enhance a prompt first.");
     return;
   }
+  const snapOverrides = _snapshotPendingOverrides(overrides, body);
   try {
     const data = await api("/api/generate", {
       method: "POST",
@@ -3555,11 +3986,23 @@ async function triggerGenerate(overrides = {}) {
       body: JSON.stringify(body),
     });
     if (data.status === "downloading_edit_loras") {
-      (data.downloads || []).forEach(upsertDownloadInState);
+      const dls = data.downloads || [];
+      dls.forEach(upsertDownloadInState);
       renderTransferPill();
-      const fnames = (data.downloads || []).map((d) => d.filename);
-      state.pendingMissingLoraAction = { overrides, filenames: fnames };
-      showMissingLoraBanner(data.missing_lora, overrides);
+      const fnames = dls.map((d) => d.filename);
+      if (dls.length && dls.every((d) => d.status === "done")) {
+        state.pendingMissingLoraAction = null;
+        hideMissingLoraBanner();
+        await triggerGenerate(snapOverrides);
+        return;
+      }
+      state.pendingMissingLoraAction = {
+        overrides: snapOverrides,
+        filenames: fnames,
+        missingInfo: data.missing_lora,
+        autoStarted: true,
+      };
+      showMissingLoraBanner(data.missing_lora, snapOverrides, { autoStarted: true, downloads: dls });
       return;
     }
     hideMissingLoraBanner();
@@ -3583,7 +4026,7 @@ async function triggerGenerate(overrides = {}) {
     renderQueueDrawer();
   } catch (err) {
     if (err?.status === 409 && err?.data?.code === "missing_edit_lora") {
-      showMissingLoraBanner(err.data.missing_lora, overrides);
+      showMissingLoraBanner(err.data.missing_lora, snapOverrides);
       return;
     }
     alert(`Render submit failed: ${err.message || err}`);
@@ -3898,6 +4341,21 @@ function connectWs() {
       upsertDownloadInState(msg.download);
       renderTransferPill();
       renderHubDownloads();
+      updateMissingLoraProgress();
+      if ((msg.type === "download_error" || msg.type === "download_cancelled") && state.pendingMissingLoraAction) {
+        const pending = state.pendingMissingLoraAction;
+        if ((pending.filenames || []).includes(msg.download.filename)) {
+          state.pendingMissingLoraAction = null;
+          const failMsg = msg.type === "download_cancelled"
+            ? `LoRA download cancelled (${msg.download.filename}).`
+            : `LoRA download failed (${msg.download.filename}): ${msg.download.error || "network error"}`;
+          if (pending.missingInfo) {
+            showMissingLoraBanner(pending.missingInfo, pending.overrides, { error: failMsg });
+          } else {
+            hideMissingLoraBanner();
+          }
+        }
+      }
     } else if (msg.type === "download_done" && msg.download) {
       upsertDownloadInState(msg.download);
       if (msg.discovered_models && state.bootstrap?.config) {
@@ -3999,8 +4457,12 @@ function populateSelectors() {
   if ($("set-theme")) {
     $("set-theme").innerHTML = THEMES
       .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)} — ${escapeHtml(t.tag)}</option>`)
-      .join("");
+      .join("") + `<option value="custom">Custom… — User palette &amp; geometry</option>`;
     $("set-theme").value = state.theme;
+  }
+  if ($("set-config-path-display") && b.paths?.config_path) {
+    $("set-config-path-display").textContent = b.paths.config_path;
+    $("set-config-path-display").title = b.paths.config_path;
   }
 
   populateModelDropdowns(cfg.discovered_models, cfg.comfy);
@@ -4037,8 +4499,8 @@ function populateSelectors() {
   state.h3SnapMode = gen.h3_snap_mode || "nearest";
   const imgAr = getActiveImageAdapter() === "minimax_h3_image" ? state.h3_image.aspect_ratio : state.krea2.aspect_ratio;
   state.aspectRatio = state.activeModality === "image"
-    ? (ALL_ASPECT_RATIOS.includes(imgAr) ? imgAr : "16:9")
-    : (ALL_ASPECT_RATIOS.includes(gen.aspect_ratio) ? gen.aspect_ratio : "9:16");
+    ? (isValidAspectRatioStr(imgAr) ? imgAr : "16:9")
+    : (isValidAspectRatioStr(gen.aspect_ratio) ? gen.aspect_ratio : "9:16");
   state.steps = clampSteps(gen.steps ?? 6);
   state.cfg = Number(gen.cfg ?? 1.0);
   state.seed = Number.isFinite(Number(gen.seed)) ? Math.trunc(Number(gen.seed)) : 0;
@@ -4052,11 +4514,15 @@ function populateSelectors() {
   state.pipAutoOpen = !!(cfg.live_preview?.pip_auto_open ?? cfg.ui?.pip_auto_open ?? false);
   pip.setAutoOpen(state.pipAutoOpen);
   const uiCfg = cfg.ui || {};
+  if (uiCfg.custom_theme && typeof uiCfg.custom_theme === "object" && Object.keys(uiCfg.custom_theme).length) {
+    state.customTheme = normalizeCustomThemeConfig(uiCfg.custom_theme);
+  }
   if (uiCfg.theme) state.theme = uiCfg.theme;
   if (uiCfg.chat_display) state.chatDisplayMode = uiCfg.chat_display;
   if (typeof uiCfg.video_muted === "boolean") state.videoMuted = uiCfg.video_muted;
   try {
     localStorage.setItem("keystone_theme", state.theme);
+    localStorage.setItem("keystone_custom_theme", JSON.stringify(normalizeCustomThemeConfig(state.customTheme)));
     localStorage.setItem("keystone_chat_display", state.chatDisplayMode);
     localStorage.setItem("keystone_video_muted", state.videoMuted ? "1" : "0");
     if (uiCfg.sidebar_collapsed !== undefined) {
@@ -4107,6 +4573,10 @@ function wireUI() {
     try { localStorage.setItem("keystone_sidebar_collapsed", collapsed ? "1" : "0"); } catch {}
     scheduleAutoSave();
   });
+
+  $("btn-open-output-folder")?.addEventListener("click", () => openSystemPath("output"));
+  $("btn-open-config-path")?.addEventListener("click", () => openSystemPath("config"));
+  $("btn-open-state-path")?.addEventListener("click", () => openSystemPath("state"));
 
   $("btn-new-chat").addEventListener("click", async () => {
     const conv = await api("/api/conversations", {
@@ -4186,8 +4656,17 @@ function wireUI() {
     }
   }
   if ($("set-theme")) {
-    $("set-theme").addEventListener("change", (e) => applyTheme(e.target.value, true));
+    $("set-theme").addEventListener("change", (e) => {
+      const val = e.target.value;
+      if (val === "custom") {
+        openCustomThemeModal();
+        return;
+      }
+      applyTheme(val, true);
+    });
   }
+  $("btn-customize-theme")?.addEventListener("click", () => openCustomThemeModal());
+  wireCustomThemeModal();
 
   $("btn-refresh-models").addEventListener("click", async () => {
     const btn = $("btn-refresh-models");
@@ -4803,6 +5282,10 @@ function wireUI() {
     if (picker) { picker.remove(); return; }
     if ($("fs-modal") && !$("fs-modal").classList.contains("hidden")) {
       $("fs-modal").classList.add("hidden");
+      return;
+    }
+    if ($("custom-theme-modal") && !$("custom-theme-modal").classList.contains("hidden")) {
+      closeCustomThemeModal(false);
       return;
     }
     if ($("stack-editor-modal") && !$("stack-editor-modal").classList.contains("hidden")) {
@@ -5516,11 +5999,12 @@ async function patchStackField(stackId, dotPath, value) {
 }
 
 function switchHubSubtab(sub) {
-  state.hubSubtab = sub || "installed";
+  const valid = ["installed", "recipes", "hf", "transfers"];
+  state.hubSubtab = valid.includes(sub) ? sub : "installed";
   document.querySelectorAll("#hub-subtab-seg [data-hub-tab]").forEach((b) => {
     b.classList.toggle("active", b.dataset.hubTab === state.hubSubtab);
   });
-  ["installed", "hf", "transfers"].forEach((k) => {
+  valid.forEach((k) => {
     $(`hub-pane-${k}`)?.classList.toggle("hidden", k !== state.hubSubtab);
   });
 }
@@ -5855,8 +6339,9 @@ function renderHfTokenStatus() {
   const label = st.vault_locked
     ? "Vault locked"
     : (st.configured ? `Saved (${st.hint || "encrypted"})` : "Not configured");
-  const txt = $("hf-token-status-text");
-  if (txt) txt.textContent = label;
+  document.querySelectorAll(".hf-token-status-text").forEach((el) => {
+    el.textContent = label;
+  });
   const setBadge = $("set-hf-token-status");
   if (setBadge) {
     setBadge.textContent = label;
@@ -5870,7 +6355,13 @@ function renderHfRecipes() {
   const host = $("hf-recipes-grid");
   if (!host) return;
   host.innerHTML = "";
-  for (const rec of state.hfRecipes || []) {
+  const catFilter = state.hfRecipeCategory || "all";
+  const list = (state.hfRecipes || []).filter((rec) => {
+    if (catFilter === "all") return true;
+    const cat = String(rec.category || rec.modality || "").toLowerCase();
+    return cat === catFilter.toLowerCase();
+  });
+  for (const rec of list) {
     const card = document.createElement("div");
     card.className = "hf-recipe-card";
     const fit = rec.vram_fit || { status: "fits", label: "Fits" };
@@ -6151,7 +6642,16 @@ function bindModelsHubUI() {
   });
   $("btn-hub-rescan")?.addEventListener("click", () => $("btn-refresh-models")?.click());
   $("btn-new-stack")?.addEventListener("click", () => openStackEditor({}));
-  $("btn-hf-token-settings")?.addEventListener("click", () => openSettingsModal("vault"));
+  document.querySelectorAll(".btn-hf-token-settings").forEach((btn) => {
+    btn.addEventListener("click", () => openSettingsModal("vault"));
+  });
+  document.querySelectorAll("#hf-recipe-cat-seg [data-recipe-cat]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.hfRecipeCategory = btn.dataset.recipeCat || "all";
+      document.querySelectorAll("#hf-recipe-cat-seg [data-recipe-cat]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderHfRecipes();
+    });
+  });
   $("btn-close-stack-editor")?.addEventListener("click", () => $("stack-editor-modal")?.classList.add("hidden"));
   $("btn-se-cancel")?.addEventListener("click", () => $("stack-editor-modal")?.classList.add("hidden"));
   $("se-adapter")?.addEventListener("change", (e) => {
@@ -6177,5 +6677,173 @@ function bindModelsHubUI() {
   $("btn-hf-search")?.addEventListener("click", () => runHfSearchOrInspect());
   $("hf-search-input")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") runHfSearchOrInspect();
+  });
+}
+
+async function openSystemPath(target) {
+  try {
+    const res = await api("/api/system/open-path", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target }),
+    });
+    if (!res.opened && res.path) {
+      alert(`Folder location: ${res.path}`);
+    }
+  } catch (err) {
+    alert(`Could not open ${target} folder: ${err.message || err}`);
+  }
+}
+
+let _ctPrevState = null;
+let _ctWorking = null;
+const _CT_COLOR_FIELDS = [
+  ["bg", "Background"],
+  ["bg_elev", "Elevated / Sidebar"],
+  ["bg_card", "Card Surface"],
+  ["border", "Borders & Rules"],
+  ["text", "Primary Text"],
+  ["text_dim", "Muted Text"],
+  ["accent", "Primary Accent"],
+  ["text_on_accent", "Text on Accent"],
+  ["green", "Success / Ready"],
+  ["amber", "Warning / VRAM"],
+  ["red", "Error / Stop"],
+];
+
+function _renderCustomThemeFields(cfg) {
+  const grid = $("ct-color-grid");
+  if (!grid) return;
+  grid.innerHTML = _CT_COLOR_FIELDS.map(([key, label]) => `
+    <div class="ct-color-field">
+      <span>${escapeHtml(label)}</span>
+      <div class="ct-color-inputs">
+        <input type="color" data-ct-color="${escapeHtml(key)}" value="${escapeHtml(cfg[key])}" />
+        <input type="text" data-ct-hex="${escapeHtml(key)}" value="${escapeHtml(cfg[key])}" maxlength="7" />
+      </div>
+    </div>
+  `).join("");
+  if ($("ct-scheme")) $("ct-scheme").value = cfg.scheme;
+  if ($("ct-font")) $("ct-font").value = cfg.font;
+  if ($("ct-radius")) $("ct-radius").value = String(cfg.radius);
+  if ($("ct-radius-val")) $("ct-radius-val").textContent = String(cfg.radius);
+  if ($("ct-border-w")) $("ct-border-w").value = String(cfg.border_w);
+  if ($("ct-blur")) $("ct-blur").checked = cfg.blur !== false;
+
+  const previewWorking = () => {
+    document.documentElement.dataset.theme = "custom";
+    _ctWorking = applyCustomThemeVars(_ctWorking);
+  };
+  grid.querySelectorAll("[data-ct-color]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const k = inp.dataset.ctColor;
+      _ctWorking[k] = inp.value;
+      const hexInp = grid.querySelector(`[data-ct-hex="${k}"]`);
+      if (hexInp) hexInp.value = inp.value;
+      previewWorking();
+    });
+  });
+  grid.querySelectorAll("[data-ct-hex]").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const k = inp.dataset.ctHex;
+      const val = inp.value.trim();
+      if (/^#[0-9a-fA-F]{6}$/.test(val)) {
+        _ctWorking[k] = val;
+        const colInp = grid.querySelector(`[data-ct-color="${k}"]`);
+        if (colInp) colInp.value = val;
+        previewWorking();
+      } else {
+        inp.value = _ctWorking[k];
+      }
+    });
+  });
+}
+
+function openCustomThemeModal() {
+  const modal = $("custom-theme-modal");
+  if (!modal) return;
+  _ctPrevState = {
+    theme: state.theme,
+    customTheme: normalizeCustomThemeConfig(state.customTheme),
+  };
+  const hasSavedCustom = state.customTheme && Object.keys(state.customTheme).length > 0;
+  const seedKey = state.theme !== "custom" && CUSTOM_THEME_PRESET_TOKENS[state.theme]
+    ? state.theme
+    : "keystone";
+  _ctWorking = normalizeCustomThemeConfig(
+    hasSavedCustom ? state.customTheme : CUSTOM_THEME_PRESET_TOKENS[seedKey]
+  );
+
+  const presetSel = $("ct-base-preset");
+  if (presetSel) {
+    presetSel.innerHTML = THEMES
+      .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}</option>`)
+      .join("");
+    presetSel.value = seedKey;
+  }
+  _renderCustomThemeFields(_ctWorking);
+  document.documentElement.dataset.theme = "custom";
+  _ctWorking = applyCustomThemeVars(_ctWorking);
+  modal.classList.remove("hidden");
+}
+
+function closeCustomThemeModal(save = false) {
+  const modal = $("custom-theme-modal");
+  if (!modal) return;
+  modal.classList.add("hidden");
+  if (save) {
+    state.customTheme = normalizeCustomThemeConfig(_ctWorking);
+    applyTheme("custom", true);
+    flashSettingsApplied();
+  } else if (_ctPrevState) {
+    state.customTheme = normalizeCustomThemeConfig(_ctPrevState.customTheme);
+    applyTheme(_ctPrevState.theme, false);
+  }
+  _ctPrevState = null;
+}
+
+function wireCustomThemeModal() {
+  if (!$("custom-theme-modal")) return;
+  $("btn-close-custom-theme")?.addEventListener("click", () => closeCustomThemeModal(false));
+  $("btn-ct-cancel")?.addEventListener("click", () => closeCustomThemeModal(false));
+  $("btn-ct-apply")?.addEventListener("click", () => closeCustomThemeModal(true));
+  $("btn-ct-reset")?.addEventListener("click", () => {
+    _ctWorking = normalizeCustomThemeConfig(CUSTOM_THEME_DEFAULTS);
+    _renderCustomThemeFields(_ctWorking);
+    document.documentElement.dataset.theme = "custom";
+    _ctWorking = applyCustomThemeVars(_ctWorking);
+  });
+  $("btn-ct-load-preset")?.addEventListener("click", () => {
+    const pid = $("ct-base-preset")?.value || "keystone";
+    _ctWorking = normalizeCustomThemeConfig(CUSTOM_THEME_PRESET_TOKENS[pid] || CUSTOM_THEME_DEFAULTS);
+    _renderCustomThemeFields(_ctWorking);
+    document.documentElement.dataset.theme = "custom";
+    _ctWorking = applyCustomThemeVars(_ctWorking);
+  });
+  $("ct-scheme")?.addEventListener("change", (e) => {
+    if (!_ctWorking) return;
+    _ctWorking.scheme = e.target.value === "light" ? "light" : "dark";
+    _ctWorking = applyCustomThemeVars(_ctWorking);
+  });
+  $("ct-font")?.addEventListener("change", (e) => {
+    if (!_ctWorking) return;
+    _ctWorking.font = e.target.value;
+    _ctWorking = applyCustomThemeVars(_ctWorking);
+  });
+  $("ct-radius")?.addEventListener("input", (e) => {
+    if (!_ctWorking) return;
+    _ctWorking.radius = Number(e.target.value);
+    if ($("ct-radius-val")) $("ct-radius-val").textContent = String(_ctWorking.radius);
+    _ctWorking = applyCustomThemeVars(_ctWorking);
+  });
+  $("ct-border-w")?.addEventListener("change", (e) => {
+    if (!_ctWorking) return;
+    _ctWorking.border_w = Number(e.target.value);
+    _ctWorking = applyCustomThemeVars(_ctWorking);
+  });
+  $("ct-blur")?.addEventListener("change", (e) => {
+    if (!_ctWorking) return;
+    _ctWorking.blur = !!e.target.checked;
+    _ctWorking = applyCustomThemeVars(_ctWorking);
   });
 }

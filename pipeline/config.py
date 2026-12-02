@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import struct
@@ -40,6 +41,61 @@ H3_ASPECT_RATIOS: tuple[str, ...] = (
     "3:1",
     "1:1",
 )
+
+
+def parse_aspect_ratio_wh(ar: str | None, fallback: str = "16:9") -> tuple[str, float, float]:
+    """Parse any positive 'W:H' ratio (preset or reference-synced) within [0.2, 5.0] bounds."""
+    fb = fallback if fallback in H3_ASPECT_RATIOS else "16:9"
+    fb_w, fb_h = (float(x) for x in fb.split(":", 1))
+    raw = str(ar or "").strip()
+    if ":" not in raw:
+        return fb, fb_w, fb_h
+    left, right = raw.split(":", 1)
+    try:
+        w = float(left.strip())
+        h = float(right.strip())
+    except (TypeError, ValueError):
+        return fb, fb_w, fb_h
+    if not (math.isfinite(w) and math.isfinite(h)) or w <= 0.0 or h <= 0.0:
+        return fb, fb_w, fb_h
+    ratio = w / h
+    if ratio < 0.2 or ratio > 5.0:
+        return fb, fb_w, fb_h
+    if raw in H3_ASPECT_RATIOS:
+        return raw, w, h
+    if w.is_integer() and h.is_integer():
+        return f"{int(w)}:{int(h)}", w, h
+    return raw, w, h
+
+
+def is_valid_aspect_ratio(ar: str | None) -> bool:
+    """Return True if *ar* is a valid positive 'W:H' ratio string within [0.2, 5.0]."""
+    raw = str(ar or "").strip()
+    if ":" not in raw:
+        return False
+    left, right = raw.split(":", 1)
+    try:
+        w = float(left.strip())
+        h = float(right.strip())
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(w) and math.isfinite(h)) or w <= 0.0 or h <= 0.0:
+        return False
+    return 0.2 <= (w / h) <= 5.0
+
+
+def nearest_h3_aspect_ratio(w: float, h: float) -> str:
+    """Return the H3_ASPECT_RATIOS preset closest in log aspect ratio to w/h."""
+    target = (w / h) if (w > 0 and h > 0) else (16.0 / 9.0)
+    best = "16:9"
+    best_err = float("inf")
+    for cand in H3_ASPECT_RATIOS:
+        cw, ch = (float(x) for x in cand.split(":", 1))
+        err = abs(math.log((cw / ch) / target))
+        if err < best_err:
+            best_err = err
+            best = cand
+    return best
 
 HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
     "auto": {
@@ -602,6 +658,7 @@ class LivePreviewConfig:
 class UIConfig:
     pip_auto_open: bool = False
     theme: str = "keystone"
+    custom_theme: dict[str, Any] = field(default_factory=dict)
     chat_display: str = "auto"
     sidebar_collapsed: bool = False
     video_muted: bool = False
@@ -1250,6 +1307,8 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
             cfg.ui.chat_display = "auto"
         if not isinstance(cfg.ui.theme, str) or not cfg.ui.theme:
             cfg.ui.theme = "keystone"
+        if not isinstance(cfg.ui.custom_theme, dict):
+            cfg.ui.custom_theme = {}
 
     cfg.model_stores.comfy_model_dirs = _normalize_dir_list(cfg.model_stores.comfy_model_dirs)
     cfg.model_stores.llm_model_dirs = _normalize_dir_list(cfg.model_stores.llm_model_dirs)
