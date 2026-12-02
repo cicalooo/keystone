@@ -1013,6 +1013,17 @@
                 </div>
               </div>
             </div>
+
+            <div class="settings-section">
+              <h4>Reset Studio Data</h4>
+              <div class="settings-danger-box">
+                <div class="settings-danger-copy">
+                  <strong>Remove Data &amp; Reset</strong>
+                  <p class="muted">Resets all settings (<code>config.json</code>, model stacks, theme, HF token) and deletes chat, job, and cached upload history. <strong>Downloaded model files and rendered outputs are NOT removed.</strong></p>
+                </div>
+                <button type="button" class="danger-btn" id="btn-open-reset-modal">Remove Data &amp; Reset</button>
+              </div>
+            </div>
           </div>
 
           <!-- Settings Tab 2: Live Preview (Separated by Modality) -->
@@ -1170,6 +1181,27 @@
         <div class="modal-footer">
           <span class="muted" style="margin-right:auto;font-size:11.5px;">All changes auto-save to config.json</span>
           <button class="create-btn" id="btn-save-settings">Done</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Remove Data & Reset Confirmation Modal -->
+    <div class="modal-backdrop hidden" id="reset-confirm-modal" role="dialog" aria-modal="true" aria-label="Remove Data and Reset Confirmation">
+      <div class="modal">
+        <div class="modal-header">
+          <h3>Remove Data &amp; Reset Studio?</h3>
+          <button type="button" class="icon-btn" id="btn-close-reset-modal">✕</button>
+        </div>
+        <div class="modal-body">
+          <p class="muted" style="margin-top:0;">This resets Keystone Studio back to a clean default state for testing or re-setup.</p>
+          <ul class="reset-summary-list">
+            <li><strong class="reset-del">Will be removed / reset:</strong> <code>config.json</code>, <code>stacks.json</code>, custom theme, model folder paths, saved HF token, download queue history, all conversations, jobs, and cached reference uploads.</li>
+            <li><strong class="reset-keep">Will NOT be touched:</strong> All model weights on disk (<code>diffusion_models/</code>, <code>loras/</code>, <code>text_encoders/</code>, <code>vae/</code>, LLM GGUFs) and rendered files in <code>output/</code>.</li>
+          </ul>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="mini-action" id="btn-cancel-reset">Cancel</button>
+          <button type="button" class="danger-btn" id="btn-confirm-reset">Remove Data &amp; Reset</button>
         </div>
       </div>
     </div>

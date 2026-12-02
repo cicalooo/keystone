@@ -1131,7 +1131,10 @@ function buildSettingsPayload() {
   };
 }
 
+let _studioResetInFlight = false;
+
 async function flushAutoSave() {
+  if (_studioResetInFlight) return;
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
@@ -1158,6 +1161,7 @@ async function flushAutoSave() {
 }
 
 function scheduleAutoSave(immediate = false) {
+  if (_studioResetInFlight) return;
   updateActiveBadges();
   if (state.saveTimer) clearTimeout(state.saveTimer);
   if (immediate) {
@@ -4379,6 +4383,13 @@ function connectWs() {
           triggerGenerate(pending.overrides).catch(() => {});
         }
       }
+    } else if (msg.type === "studio_reset") {
+      if (!_studioResetInFlight) {
+        try {
+          Object.keys(localStorage).filter((k) => k.startsWith("keystone_")).forEach((k) => localStorage.removeItem(k));
+        } catch {}
+        window.location.reload();
+      }
     }
   };
   ws.onclose = () => setTimeout(connectWs, 2000);
@@ -4577,6 +4588,50 @@ function wireUI() {
   $("btn-open-output-folder")?.addEventListener("click", () => openSystemPath("output"));
   $("btn-open-config-path")?.addEventListener("click", () => openSystemPath("config"));
   $("btn-open-state-path")?.addEventListener("click", () => openSystemPath("state"));
+
+  $("btn-open-reset-modal")?.addEventListener("click", () => {
+    $("reset-confirm-modal")?.classList.remove("hidden");
+  });
+  const closeResetModal = () => $("reset-confirm-modal")?.classList.add("hidden");
+  $("btn-close-reset-modal")?.addEventListener("click", closeResetModal);
+  $("btn-cancel-reset")?.addEventListener("click", closeResetModal);
+  $("reset-confirm-modal")?.addEventListener("click", (e) => {
+    if (e.target?.id === "reset-confirm-modal") closeResetModal();
+  });
+  $("btn-confirm-reset")?.addEventListener("click", async () => {
+    const btn = $("btn-confirm-reset");
+    _studioResetInFlight = true;
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Resetting…";
+    }
+    try {
+      await api("/api/system/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: true }),
+      });
+      try {
+        Object.keys(localStorage)
+          .filter((k) => k.startsWith("keystone_"))
+          .forEach((k) => localStorage.removeItem(k));
+      } catch {}
+      closeResetModal();
+      $("settings-modal")?.classList.add("hidden");
+      window.location.reload();
+    } catch (err) {
+      _studioResetInFlight = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Remove Data & Reset";
+      }
+      alert(`Reset failed: ${err.message || err}`);
+    }
+  });
 
   $("btn-new-chat").addEventListener("click", async () => {
     const conv = await api("/api/conversations", {
@@ -5282,6 +5337,10 @@ function wireUI() {
     if (picker) { picker.remove(); return; }
     if ($("fs-modal") && !$("fs-modal").classList.contains("hidden")) {
       $("fs-modal").classList.add("hidden");
+      return;
+    }
+    if ($("reset-confirm-modal") && !$("reset-confirm-modal").classList.contains("hidden")) {
+      $("reset-confirm-modal").classList.add("hidden");
       return;
     }
     if ($("custom-theme-modal") && !$("custom-theme-modal").classList.contains("hidden")) {

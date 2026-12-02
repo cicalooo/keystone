@@ -290,6 +290,23 @@ class DownloadManager:
                 pass
         self._tasks.clear()
 
+    async def reset_all(self) -> int:
+        """Cancel active downloads, clear manifest & incomplete .part files, never touching model files."""
+        await self.close()
+        cleared = len(self._jobs)
+        for job in list(self._jobs.values()):
+            if job.get("status") != "done" and job.get("part_path"):
+                try:
+                    Path(str(job["part_path"])).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._jobs.clear()
+        try:
+            self.manifest_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return cleared
+
     async def _run_download(self, dl_id: str) -> None:
         job = self._jobs.get(dl_id)
         if not job:

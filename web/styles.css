@@ -3780,3 +3780,60 @@ html, body {
   background: var(--bg-input);
   color: var(--text-strong);
 }
+
+.settings-danger-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: var(--border-w) solid var(--red-border);
+  background: var(--red-soft);
+}
+.settings-danger-copy {
+  flex: 1;
+  min-width: 220px;
+}
+.settings-danger-copy strong {
+  color: var(--red-text);
+  font-size: 12.5px;
+}
+.settings-danger-copy p {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.danger-btn {
+  background: var(--red-soft);
+  border: var(--border-w) solid var(--red-border);
+  color: var(--red-text);
+  border-radius: var(--radius-sm);
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.danger-btn:hover:not(:disabled) {
+  background: var(--red);
+  border-color: var(--red);
+  color: #ffffff;
+}
+.danger-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.reset-summary-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.reset-del { color: var(--red-text); }
+.reset-keep { color: var(--green-text); }

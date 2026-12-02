@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from .berth import BerthClient, ensure_berth_stack
+from .berth import BerthClient, ensure_berth_stack, write_berth_toml
 from .comfy_client import ComfyAPIClient, EventHandler
 from .config import (
     ATTENTION_PRESETS,
@@ -27,6 +27,7 @@ from .stacks import (
     get_stack,
     load_stacks,
     save_stacks,
+    stacks_file_path,
 )
 from .vision_llm import (
     H3_IMAGE_PROMPT_PRESETS,
@@ -94,6 +95,50 @@ class KeystonePipeline:
 
     def save_config(self) -> Path:
         return save_pipeline_config(self.config)
+
+    def reset_to_defaults(self) -> PipelineConfig:
+        """Reset config.json and stacks.json to fresh defaults while preserving model files."""
+        cfg_path = Path(self.config.config_path).expanduser()
+        state_dir = str(Path(self.config.state_dir).expanduser())
+        comfy_root = str(self.config.comfy.comfy_root)
+        host = str(self.config.host or "127.0.0.1")
+        port = int(self.config.port or 8190)
+
+        for p in (cfg_path, stacks_file_path(self.config)):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        seed_cfg = PipelineConfig(
+            host=host,
+            port=port,
+            state_dir=state_dir,
+            config_path=str(cfg_path),
+        )
+        seed_cfg.comfy.comfy_root = comfy_root
+        seed_cfg.comfy.extra_model_paths_file = str(Path(state_dir) / "extra_model_paths.yaml")
+        seed_cfg.berth.config_file = str(Path(state_dir) / "berth.toml")
+        save_pipeline_config(seed_cfg, cfg_path)
+
+        fresh_cfg = load_pipeline_config(cfg_path)
+        self.config = fresh_cfg
+        self.berth.pipeline_config = fresh_cfg
+        self.berth.config = fresh_cfg.berth
+        self.berth.llm_config = fresh_cfg.llm
+        self.berth.comfy_direct_url = fresh_cfg.comfy.direct_url.rstrip("/")
+        self.llm.config = fresh_cfg.llm
+        self.comfy.config = fresh_cfg.comfy
+        self.stacks = load_stacks(fresh_cfg, fresh_cfg.discovered_models)
+        try:
+            self.sync_extra_model_paths()
+        except OSError:
+            pass
+        try:
+            write_berth_toml(fresh_cfg)
+        except Exception:
+            pass
+        return fresh_cfg
 
     async def bootstrap(self) -> dict[str, Any]:
         berth_status = await self.berth.get_status()

@@ -290,3 +290,103 @@ def test_server_stacks_hf_token_and_krea2_endpoints(tmp_path):
             assert all(len(st.list_messages(c["id"])) == 0 for c in convs)
 
     asyncio.run(_run())
+
+
+def test_system_reset_clears_history_and_settings_preserves_models(tmp_path):
+    async def _run():
+        import re
+        from unittest.mock import AsyncMock
+        from aiohttp.test_utils import TestClient, TestServer
+        from PIL import Image
+        from pipeline.loader import load_pipeline
+        from server.app import STREAM_TOKEN_HEADER, create_app
+        from server.store import StudioStore
+        from server.vault import MemoryKeyring, VaultManager
+
+        store_dir = tmp_path / "models"
+        (store_dir / "diffusion_models").mkdir(parents=True)
+        model_file = store_dir / "diffusion_models" / "krea2_turbo_int8_convrot.safetensors"
+        hdr = b"\x08\x00\x00\x00\x00\x00\x00\x00" + b"{}"
+        model_file.write_bytes(hdr)
+
+        comfy_root = tmp_path / "comfy"
+        out_dir = comfy_root / "output"
+        out_dir.mkdir(parents=True)
+        rendered_file = out_dir / "keep_output.png"
+        Image.new("RGB", (32, 32), (10, 20, 30)).save(rendered_file)
+
+        state_dir = tmp_path / "state"
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text(json.dumps({
+            "state_dir": str(state_dir),
+            "comfy": {"comfy_root": str(comfy_root)},
+            "model_stores": {"comfy_model_dirs": [str(store_dir)], "llm_model_dirs": []},
+        }), encoding="utf-8")
+
+        pipe = load_pipeline(cfg_file)
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
+
+        vault = VaultManager(state_dir / "vault.json", keyring=MemoryKeyring())
+        st = StudioStore(state_dir / "studio.db", vault=vault)
+        app = create_app(pipeline=pipe, store=st)
+
+        # Populate settings, HF token, conversation/message/job, media cache, & download record
+        conv = st.create_conversation(title="To be wiped")
+        msg = st.add_message(conv["id"], "user", "hello")
+        st.create_job(
+            prompt_id="pid_wipe",
+            conversation_id=conv["id"],
+            message_id=msg["id"],
+            aspect_ratio="16:9",
+            duration=0.0,
+            mode="KREA2_T2I",
+            attention_preset="krea2_turbo_cfg1",
+            cache_preset="off",
+        )
+        media_cache = state_dir / "media" / "cached_upload.png"
+        media_cache.parent.mkdir(parents=True, exist_ok=True)
+        media_cache.write_bytes(b"png")
+
+        async with TestClient(TestServer(app)) as client:
+            tok = re.search(
+                r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"',
+                await (await client.get("/")).text(),
+            ).group(1)
+            hdrs = {STREAM_TOKEN_HEADER: tok}
+
+            await client.post("/api/hf/token", json={"token": "hf_reset_secret_123456"}, headers=hdrs)
+            await client.post(
+                "/api/settings",
+                json={"ui": {"theme": "cyanotype"}, "krea2": {"steps": 12}},
+                headers=hdrs,
+            )
+
+            # Unconfirmed reset is rejected (HTTP 400)
+            r_bad = await client.post("/api/system/reset", json={"confirm": False}, headers=hdrs)
+            assert r_bad.status == 400
+            assert len(st.list_conversations()) == 1
+
+            # Confirmed reset clears history & settings cleanly while preserving model + output files
+            r_ok = await client.post("/api/system/reset", json={"confirm": True}, headers=hdrs)
+            assert r_ok.status == 200
+            d_ok = await r_ok.json()
+            assert d_ok["ok"] is True
+            assert d_ok["deleted"]["conversations"] == 1
+            assert d_ok["deleted"]["messages"] == 1
+            assert d_ok["deleted"]["jobs"] == 1
+            assert d_ok["removed_media_files"] >= 1
+            assert st.list_conversations() == []
+            assert st.list_jobs() == []
+            assert st.has_secret("hf_token")["configured"] is False
+            assert not media_cache.exists()
+            assert pipe.config.ui.theme == "keystone"
+            assert pipe.config.krea2.steps == 8
+            assert str(store_dir.resolve()) not in pipe.config.model_stores.comfy_model_dirs
+
+            # Model weights & rendered outputs MUST still exist intact
+            assert model_file.is_file()
+            assert rendered_file.is_file()
+
+    asyncio.run(_run())

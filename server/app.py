@@ -2658,6 +2658,58 @@ class StudioServer:
 
         return web.json_response({"ok": True, "opened": opened, "target": target, "path": str(target_dir)})
 
+    async def handle_reset_data(self, request: web.Request) -> web.Response:
+        """Reset Keystone settings, stacks, chat/job history, and cached media without removing model files."""
+        if deny := self._check_stream_access(request, require_unlocked=True):
+            return deny
+        body = await request.json() if request.can_read_body else {}
+        if body.get("confirm") is not True:
+            return web.json_response(
+                {"error": "Explicit confirmation required (confirm: true)."},
+                status=400,
+            )
+
+        if self._active_chat_cancel:
+            self._active_chat_cancel.set()
+        self._last_prompt_id = None
+        self._job_timing.clear()
+
+        cleared_downloads = await self.downloads.reset_all()
+        deleted_rows = self.store.reset_all()
+
+        removed_media = 0
+        for cache_root in (self.media_dir, self.thumb_dir):
+            root_res = cache_root.resolve()
+            if not root_res.is_dir():
+                continue
+            for item in list(root_res.iterdir()):
+                try:
+                    resolved = item.resolve()
+                    if not resolved.is_relative_to(root_res):
+                        continue
+                    if resolved.is_file() or item.is_symlink():
+                        item.unlink(missing_ok=True)
+                        removed_media += 1
+                except OSError:
+                    pass
+
+        fresh_cfg = self.pipeline.reset_to_defaults()
+        LOGGER.info(
+            "[reset] Studio reset complete (db=%s, media=%d, downloads=%d; models & outputs preserved)",
+            deleted_rows,
+            removed_media,
+            cleared_downloads,
+        )
+        await self.broadcast({"type": "studio_reset"})
+        return web.json_response({
+            "ok": True,
+            "deleted": deleted_rows,
+            "cleared_downloads": cleared_downloads,
+            "removed_media_files": removed_media,
+            "config": fresh_cfg.to_dict(),
+            "stacks": self.pipeline.get_stacks_with_readiness(),
+        })
+
     async def handle_update_model_stores(self, request: web.Request) -> web.Response:
         if deny := self._check_stream_access(request, require_unlocked=False):
             return deny
@@ -2843,6 +2895,7 @@ def create_app(
     app.router.add_post("/api/downloads/{id}/cancel", srv.handle_cancel_download)
     app.router.add_get("/api/fs/browse", srv.handle_fs_browse)
     app.router.add_post("/api/system/open-path", srv.handle_open_path)
+    app.router.add_post("/api/system/reset", srv.handle_reset_data)
     app.router.add_post("/api/model-stores", srv.handle_update_model_stores)
     app.router.add_post("/api/llm/apply", srv.handle_apply_llm)
     app.router.add_post("/api/settings", srv.handle_update_settings)

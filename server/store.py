@@ -626,3 +626,20 @@ class StudioStore:
         pt = self._dec("secrets", clean_key, "value", str(row["value"] or ""))
         hint = f"{pt[:5]}…{pt[-4:]}" if len(pt) > 10 else "••••"
         return {"configured": bool(pt), "hint": hint, "updated_at": float(row["updated_at"])}
+
+    def reset_all(self) -> dict[str, int]:
+        """Wipe all conversations, messages, jobs, attachments, and secrets while keeping vault DEK intact."""
+        if not self.vault.is_unlocked:
+            raise VaultLockedError("Vault is locked.")
+        counts: dict[str, int] = {}
+        for tbl in ("messages", "jobs", "conversations", "attachments", "secrets"):
+            row = self._conn.execute(f"SELECT COUNT(*) AS n FROM {tbl}").fetchone()
+            counts[tbl] = int(row["n"] or 0) if row else 0
+            self._conn.execute(f"DELETE FROM {tbl}")
+        self._conn.commit()
+        try:
+            self._conn.execute("VACUUM")
+        except Exception:
+            pass
+        self._enforce_file_perms()
+        return counts
