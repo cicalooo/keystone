@@ -1,0 +1,237 @@
+"""Unit tests for Model Stacks, legacy config.json migration, Krea 2 LoRA discovery & schema filtering."""
+from __future__ import annotations
+
+import json
+import struct
+import sys
+from pathlib import Path
+
+KEYSTONE_ROOT = Path(__file__).resolve().parent.parent
+if str(KEYSTONE_ROOT) not in sys.path:
+    sys.path.insert(0, str(KEYSTONE_ROOT))
+
+from pipeline.config import discover_local_models, load_pipeline_config
+from pipeline.stacks import (
+    DEFAULT_H3_STACK_ID,
+    DEFAULT_KREA2_STACK_ID,
+    bind_downloaded_asset_to_stacks,
+    build_stack_override_schema,
+    evaluate_stack_readiness,
+    load_stacks,
+)
+
+
+def _touch(p: Path, data: bytes | None = None) -> Path:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if data is None and p.suffix == ".safetensors":
+        hdr = json.dumps({"__metadata__": {"format": "pt"}}).encode("utf-8")
+        data = struct.pack("<Q", len(hdr)) + hdr
+    p.write_bytes(data if data is not None else b"{}")
+    return p
+
+
+def test_discovery_classifies_krea2_and_skips_part_files(tmp_path):
+    store = tmp_path / "models"
+    _touch(store / "diffusion_models" / "minimax_h3_ref2va.safetensors")
+    _touch(store / "diffusion_models" / "krea2_turbo_int8_convrot.safetensors")
+    _touch(store / "diffusion_models" / "krea2_turbo_fp8_scaled.safetensors.part")
+    _touch(store / "text_encoders" / "qwen3vl_4b_int8_convrot.safetensors")
+    _touch(store / "vae" / "qwen_image_vae.safetensors")
+    _touch(store / "loras" / "krea2_identity_edit_v2_r64.safetensors")
+    _touch(store / "loras" / "krea2_identity_edit_v2.safetensors")
+    _touch(store / "loras" / "krea2_general_edit_v2_r128.safetensors")
+    _touch(store / "loras" / "krea2_identity_edit_v1_2.safetensors")
+    _touch(store / "loras" / "krea2_style_reference.safetensors")
+    _touch(store / "loras" / "incomplete_edit.safetensors.part")
+
+    from pipeline.config import ModelStoreConfig
+
+    disc = discover_local_models(model_stores=ModelStoreConfig(comfy_model_dirs=[str(store)], llm_model_dirs=[]))
+    assert "krea2_turbo_int8_convrot.safetensors" in disc["krea2_unets"]
+    assert all(not u.endswith(".part") for u in disc["all_unets"])
+    assert all(not l.endswith(".part") for l in disc["loras"])
+    assert disc["krea2_clips"] == ["qwen3vl_4b_int8_convrot.safetensors"]
+    assert disc["krea2_vaes"] == ["qwen_image_vae.safetensors"]
+    # Full rank sorts before _r64
+    assert disc["krea2_edit_loras"]["identity_v2"] == [
+        "krea2_identity_edit_v2.safetensors",
+        "krea2_identity_edit_v2_r64.safetensors",
+    ]
+    assert disc["krea2_edit_loras"]["general_v2"] == ["krea2_general_edit_v2_r128.safetensors"]
+    assert disc["krea2_edit_loras"]["identity_v1_2"] == ["krea2_identity_edit_v1_2.safetensors"]
+    assert disc["krea2_style_loras"] == ["krea2_style_reference.safetensors"]
+
+
+def test_stacks_migration_readiness_schema_and_autobind(tmp_path):
+    store = tmp_path / "models"
+    _touch(store / "diffusion_models" / "h3_base.safetensors")
+    _touch(store / "diffusion_models" / "krea2_turbo_int8_convrot.safetensors")
+    _touch(store / "text_encoders" / "minimax_clip.safetensors")
+    _touch(store / "text_encoders" / "qwen3vl_4b_int8_convrot.safetensors")
+    _touch(store / "vae" / "minimax_h3_sol_vae.safetensors")
+    _touch(store / "vae" / "minimax_h3_audio_vae.safetensors")
+    _touch(store / "vae" / "qwen_image_vae.safetensors")
+
+    cfg_path = tmp_path / "config.json"
+    state_dir = tmp_path / "state"
+    cfg_path.write_text(json.dumps({
+        "state_dir": str(state_dir),
+        "model_stores": {"comfy_model_dirs": [str(store)], "llm_model_dirs": []},
+        "comfy": {
+            "comfy_root": str(tmp_path / "no_comfy"),
+            "default_unet": "h3_base.safetensors",
+            "default_clip": "minimax_clip.safetensors",
+            "default_video_vae": "minimax_h3_sol_vae.safetensors",
+            "default_audio_vae": "minimax_h3_audio_vae.safetensors",
+        },
+    }), encoding="utf-8")
+
+    cfg = load_pipeline_config(cfg_path)
+    assert cfg.krea2.preferred_lora_rank == "full"
+    stacks = load_stacks(cfg, cfg.discovered_models)
+    assert (state_dir / "stacks.json").is_file()
+    by_id = {s["id"]: s for s in stacks}
+    assert DEFAULT_H3_STACK_ID in by_id and DEFAULT_KREA2_STACK_ID in by_id
+    assert by_id[DEFAULT_H3_STACK_ID]["components"]["unet"] == "h3_base.safetensors"
+
+    k2 = by_id[DEFAULT_KREA2_STACK_ID]
+    assert k2["components"]["unet"] == "krea2_turbo_int8_convrot.safetensors"
+    readiness = evaluate_stack_readiness(k2, cfg.discovered_models)
+    assert readiness["ready"] is True
+    assert len(readiness["missing_loras"]) == 3
+
+    schema = build_stack_override_schema(k2, cfg.discovered_models)
+    keys = {f["key"] for f in schema["fields"]}
+    assert "components.vae" in keys
+    assert "components.audio_vae" not in keys
+    assert schema["cfg_locked"] == 1.0
+
+    # Auto-bind newly downloaded Edit LoRA
+    _touch(store / "loras" / "krea2_identity_edit_v2.safetensors")
+    cfg.discovered_models = discover_local_models(model_stores=cfg.model_stores)
+    stacks2, bound = bind_downloaded_asset_to_stacks(
+        cfg, stacks, filename="krea2_identity_edit_v2.safetensors", subdir="loras"
+    )
+    assert bound is True
+    k2_after = next(s for s in stacks2 if s["id"] == DEFAULT_KREA2_STACK_ID)
+    assert k2_after["components"]["edit_loras"]["identity_v2"] == "krea2_identity_edit_v2.safetensors"
+    assert evaluate_stack_readiness(k2_after, cfg.discovered_models)["edit_ready"] is True
+
+
+def test_comfy_ram_flags_and_native_preview_routing(tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from pipeline.berth import build_comfyui_command, resolve_comfy_launch_flags
+    from pipeline.config import PipelineConfig
+    from server.app import StudioServer
+    from server.store import StudioStore
+    from server.vault import MemoryKeyring, VaultManager
+
+    cfg = PipelineConfig(state_dir=str(tmp_path / "state"))
+
+    # Auto on 16 GiB RAM -> cache-none + disable pinning
+    low = resolve_comfy_launch_flags(cfg, total_ram_gb=16.0, vram_gib=12.0)
+    assert "--cache-none" in low["flags"]
+    assert "--disable-pinned-memory" in low["flags"]
+    assert "--preview-method" in low["flags"]
+    assert low["preview_method"] == "auto"
+
+    # Auto on 64 GiB RAM + 24 GiB VRAM -> bounded cache-ram + disable pinning
+    mid = resolve_comfy_launch_flags(cfg, total_ram_gb=64.0, vram_gib=24.0)
+    assert "--cache-ram" in mid["flags"]
+    assert "--disable-pinned-memory" in mid["flags"]
+    assert mid["effective_cache_mode"] == "ram"
+
+    # Auto on 128 GiB RAM + 24 GiB VRAM -> pinning kept enabled
+    high = resolve_comfy_launch_flags(cfg, total_ram_gb=128.0, vram_gib=24.0)
+    assert "--cache-ram" in high["flags"]
+    assert "--disable-pinned-memory" not in high["flags"]
+
+    # Performance profile -> cache-lru + pinning enabled
+    cfg.comfy.ram_profile = "performance"
+    perf = resolve_comfy_launch_flags(cfg, total_ram_gb=64.0, vram_gib=24.0)
+    assert "--cache-lru" in perf["flags"]
+    assert "--disable-pinned-memory" not in perf["flags"]
+
+    # Krea 2 native preview disabled
+    cfg.comfy.ram_profile = "balanced"
+    cfg.krea2.native_preview_enabled = False
+    off_prev = resolve_comfy_launch_flags(cfg, total_ram_gb=64.0, vram_gib=24.0)
+    idx = off_prev["flags"].index("--preview-method")
+    assert off_prev["flags"][idx + 1] == "none"
+
+    cmd = build_comfyui_command(cfg)
+    assert "--preview-method" in cmd
+    assert "--disable-pinned-memory" in cmd
+
+    # Verify StudioServer.on_comfy_event separates MiniMax H3 TAEHV vs Krea 2 ComfyUI Native preview
+    async def _check_preview_routing():
+        from pipeline.loader import load_pipeline
+
+        vault = VaultManager(tmp_path / "v.json", keyring=MemoryKeyring())
+        store = StudioStore(tmp_path / "studio.db", vault=vault)
+        try:
+            cfg_file = tmp_path / "cfg_preview.json"
+            cfg_file.write_text(json.dumps({
+                "state_dir": str(tmp_path / "pstate"),
+                "comfy": {"comfy_root": str(tmp_path / "no_comfy")},
+                "model_stores": {"comfy_model_dirs": [], "llm_model_dirs": []},
+            }), encoding="utf-8")
+            pipe = load_pipeline(cfg_file)
+            pipe_cfg = pipe.config
+            srv = StudioServer(pipe, store)
+            sent: list[dict] = []
+            srv.broadcast = AsyncMock(side_effect=lambda payload: sent.append(payload))
+
+            conv = store.create_conversation(title="prev test")
+            msg_img = store.add_message(conv["id"], "assistant", "img")
+            store.create_job(
+                prompt_id="pid_krea2",
+                conversation_id=conv["id"],
+                message_id=msg_img["id"],
+                aspect_ratio="16:9",
+                duration=1,
+                mode="KREA2_T2I",
+                attention_preset="krea2_turbo",
+                cache_preset="off",
+                meta={"adapter": "krea2_turbo_kredit"},
+            )
+            msg_vid = store.add_message(conv["id"], "assistant", "vid")
+            store.create_job(
+                prompt_id="pid_h3",
+                conversation_id=conv["id"],
+                message_id=msg_vid["id"],
+                aspect_ratio="9:16",
+                duration=5,
+                mode="T2VA",
+                attention_preset="curveattn_vsa_chunked",
+                cache_preset="off",
+                meta={"adapter": "minimax_h3"},
+            )
+
+            # Fallback frame during H3 job when KeystoneLivePreview enabled -> suppressed
+            srv._last_prompt_id = "pid_h3"
+            await srv.on_comfy_event({"type": "latent_preview_fallback", "data": {"mime": "image/jpeg", "image": "abc"}})
+            assert len(sent) == 0
+
+            # KeystoneLivePreview event during H3 job -> forwarded with keystone_taehv source
+            await srv.on_comfy_event({"type": "keystone_live_preview", "data": {"prompt_id": "pid_h3", "mime": "video/mp4", "image": "xyz", "step": 2, "total": 6}})
+            assert len(sent) == 1
+            assert sent[0]["payload"]["source"] == "keystone_taehv"
+
+            # Native preview frame during Krea 2 job -> forwarded with comfy_native source
+            srv._last_prompt_id = "pid_krea2"
+            await srv.on_comfy_event({"type": "latent_preview_fallback", "data": {"mime": "image/jpeg", "image": "imgb64"}})
+            assert len(sent) == 2
+            assert sent[1]["prompt_id"] == "pid_krea2"
+            assert sent[1]["payload"]["source"] == "comfy_native"
+            assert sent[1]["payload"]["modality"] == "image"
+
+            # Native preview disabled in Krea 2 settings -> suppressed
+            pipe_cfg.krea2.native_preview_enabled = False
+            await srv.on_comfy_event({"type": "latent_preview_fallback", "data": {"mime": "image/jpeg", "image": "imgb64"}})
+            assert len(sent) == 2
+        finally:
+            store.close()
+
+    asyncio.run(_check_preview_routing())

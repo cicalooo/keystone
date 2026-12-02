@@ -394,3 +394,44 @@ def test_vault_rotate_reencrypts_store_and_survives_relock(tmp_path):
             assert needle not in raw
     finally:
         st2.close()
+
+
+
+def test_vault_hf_token_secret_encryption_lock_and_rotation(tmp_path):
+    kr = MemoryKeyring()
+    vault_file = tmp_path / "vault.json"
+    db_file = tmp_path / "studio.db"
+    vault = VaultManager(vault_file, keyring=kr)
+    st = StudioStore(db_file, vault=vault)
+    try:
+        secret_tok = "hf_test_token_SECRET_987654321"
+        st.set_secret("hf_token", secret_tok)
+        assert st.get_secret("hf_token") == secret_tok
+        status = st.has_secret("hf_token")
+        assert status["configured"] is True
+        assert secret_tok not in status["hint"]
+        assert secret_tok.encode("utf-8") not in db_file.read_bytes()
+
+        # Lock enforces VaultLockedError on get_secret and has_secret
+        vault.lock()
+        try:
+            st.get_secret("hf_token")
+            raise AssertionError("Expected VaultLockedError on get_secret while locked")
+        except VaultLockedError:
+            pass
+        try:
+            st.has_secret("hf_token")
+            raise AssertionError("Expected VaultLockedError on has_secret while locked")
+        except VaultLockedError:
+            pass
+
+        # Unlock + rotate DEK re-encrypts secrets cleanly
+        vault.unlock_or_init()
+        old_id = vault.dek_id
+        new_id = vault.rotate_dek()
+        assert new_id != old_id
+        st.reencrypt_all()
+        assert st.get_secret("hf_token") == secret_tok
+        assert secret_tok.encode("utf-8") not in db_file.read_bytes()
+    finally:
+        st.close()

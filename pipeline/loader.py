@@ -10,6 +10,7 @@ from .config import (
     ATTENTION_PRESETS,
     CACHE_PRESETS,
     H3GenerationRequest,
+    Krea2GenerationRequest,
     PipelineConfig,
     discover_local_models,
     load_pipeline_config,
@@ -17,7 +18,15 @@ from .config import (
     write_comfy_extra_model_paths,
 )
 from .h3_workflow import build_h3_workflow, validate_workflow_against_object_info
-from .vision_llm import PROMPT_PRESETS, VisionLLMClient, load_vision_llm
+from .krea2_workflow import KREA2_EDIT_PROFILES, build_krea2_workflow
+from .stacks import (
+    evaluate_stack_readiness,
+    get_active_stack,
+    get_stack,
+    load_stacks,
+    save_stacks,
+)
+from .vision_llm import KREA2_PROMPT_PRESETS, PROMPT_PRESETS, VisionLLMClient, load_vision_llm
 
 
 class KeystonePipeline:
@@ -34,6 +43,7 @@ class KeystonePipeline:
         self.berth = berth
         self.llm = llm
         self.comfy = comfy
+        self.stacks: list[dict[str, Any]] = load_stacks(config, config.discovered_models)
 
     async def start(self) -> None:
         await self.comfy.start_ws_listener()
@@ -52,7 +62,21 @@ class KeystonePipeline:
             llm_config=self.config.llm,
         )
         self.config.discovered_models = discovered
+        self.stacks = load_stacks(self.config, discovered)
         return discovered
+
+    def get_stacks_with_readiness(self) -> list[dict[str, Any]]:
+        disc = self.config.discovered_models or {}
+        out: list[dict[str, Any]] = []
+        for st in self.stacks:
+            item = dict(st)
+            item["readiness"] = evaluate_stack_readiness(st, disc)
+            out.append(item)
+        return out
+
+    def save_stacks(self, stacks: list[dict[str, Any]]) -> Path:
+        self.stacks = list(stacks)
+        return save_stacks(self.config, self.stacks)
 
     def sync_extra_model_paths(self) -> Path:
         return write_comfy_extra_model_paths(
@@ -70,11 +94,23 @@ class KeystonePipeline:
             "config": self.config.to_dict(),
             "berth": berth_status,
             "comfy": comfy_caps,
+            "stacks": self.get_stacks_with_readiness(),
+            "active_modality": self.config.active_modality,
+            "active_video_stack_id": self.config.active_video_stack_id,
+            "active_image_stack_id": self.config.active_image_stack_id,
+            "krea2_edit_profiles": {
+                k: {"label": v["label"], "description": v["description"], "default_boost": v["default_boost"]}
+                for k, v in KREA2_EDIT_PROFILES.items()
+            },
             "attention_presets": ATTENTION_PRESETS,
             "cache_presets": CACHE_PRESETS,
             "prompt_presets": {
                 k: {"label": v["label"], "system_prompt": v["system_prompt"]}
                 for k, v in PROMPT_PRESETS.items()
+            },
+            "image_prompt_presets": {
+                k: {"label": v["label"], "system_prompt": v["system_prompt"]}
+                for k, v in KREA2_PROMPT_PRESETS.items()
             },
         }
 
@@ -94,6 +130,43 @@ class KeystonePipeline:
                 }
             )
         return build_h3_workflow(req, self.config)
+
+    def build_krea2_workflow(
+        self,
+        req: Krea2GenerationRequest,
+        *,
+        stack_id: str | None = None,
+        stage_paths: bool = False,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        if stage_paths:
+            req = Krea2GenerationRequest(
+                **{
+                    **req.__dict__,
+                    "ref_images": [self.comfy.stage_media(Path(p)) for p in req.ref_images[:2]],
+                }
+            )
+        stack = get_stack(self.stacks, stack_id) or get_active_stack(self.config, self.stacks, modality="image")
+        return build_krea2_workflow(req, self.config, stack=stack)
+
+    async def create_image(
+        self,
+        req: Krea2GenerationRequest,
+        *,
+        stack_id: str | None = None,
+        stage_paths: bool = True,
+    ) -> dict[str, Any]:
+        """Acquire Berth ComfyUI turn, build Krea 2 Turbo graph, and submit."""
+        turn = await self.berth.acquire_comfy_turn()
+        graph, meta = self.build_krea2_workflow(req, stack_id=stack_id, stage_paths=stage_paths)
+        submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
+        prompt_id = await self.comfy.submit_workflow(graph, submit_url=submit_url)
+        return {
+            "prompt_id": prompt_id,
+            "client_id": self.comfy.client_id,
+            "turn": turn,
+            "meta": meta,
+            "workflow": graph,
+        }
 
     async def validate_workflow(self, graph: dict[str, dict[str, Any]]) -> list[str]:
         node_types = sorted({n["class_type"] for n in graph.values()})

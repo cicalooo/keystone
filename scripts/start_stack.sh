@@ -199,6 +199,7 @@ if ss -tln 2>/dev/null | grep -q ":8188 "; then
     ss -tlnp 2>/dev/null | grep ":8188 " >&2 || true
   fi
 else
+  mapfile -t COMFY_DYNAMIC_FLAGS < <("$VENV_PY" -m pipeline.berth --print-comfy-flags 2>/dev/null || printf '%s\n' --cache-ram 8 32 --disable-pinned-memory --vram-headroom 1 --preview-method auto --preview-size 512)
   (
     exec 9>&-
     cd "$COMFY_DIR"
@@ -208,14 +209,14 @@ else
         --base-directory "$COMFY_DIR" \
         --extra-model-paths-config "$EXTRA_YAML" \
         --offline --disable-partner-nodes --disable-metadata --disable-manager-ui \
-        --log-stdout --cache-ram 8 32 --disable-pinned-memory --vram-headroom 1 \
+        --log-stdout "${COMFY_DYNAMIC_FLAGS[@]}" \
         --listen 127.0.0.1 --port 8188
     else
       exec "$VENV_PY" "$COMFY_DIR/main.py" \
         --base-directory "$COMFY_DIR" \
         --extra-model-paths-config "$EXTRA_YAML" \
         --offline --disable-partner-nodes --disable-metadata --disable-manager-ui \
-        --log-stdout --cache-ram 8 32 --disable-pinned-memory --vram-headroom 1 \
+        --log-stdout "${COMFY_DYNAMIC_FLAGS[@]}" \
         --listen 127.0.0.1 --port 8188
     fi
   ) >"$LOG_DIR/comfyui.log" 2>&1 &

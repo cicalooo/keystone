@@ -472,6 +472,13 @@ class ComfyConfig:
     default_video_vae: str = ""
     default_audio_vae: str = ""
     default_tae_decoder: str = "auto"
+    ram_profile: str = "auto"  # auto | conservative | balanced | performance | custom
+    cache_mode: str = "auto"  # auto | ram | lru | none
+    cache_ram_active_gb: float = 0.0
+    cache_ram_inactive_gb: float = 0.0
+    cache_lru_size: int = 2
+    disable_pinned_memory: str = "auto"  # auto | on | off
+    vram_headroom_gb: float = 1.0
 
 
 @dataclass
@@ -602,11 +609,30 @@ class UIConfig:
 
 
 @dataclass
+class Krea2Config:
+    auto_download_edit_loras: str = "ask"  # ask | auto
+    preferred_lora_rank: str = "full"  # full | r128 | r64
+    native_preview_enabled: bool = True
+    native_preview_method: str = "auto"  # auto | latent2rgb | taesd | none
+    native_preview_size: int = 512
+    megapixels: float = 1.0
+    aspect_ratio: str = "16:9"
+    steps: int = 8
+    batch_size: int = 1
+    sampler_name: str = "euler"
+    scheduler: str = "simple"
+    loras: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
 class PipelineConfig:
     host: str = "127.0.0.1"
     port: int = 8190
     state_dir: str = str(STATE_DIR_DEFAULT)
     config_path: str = str(KEYSTONE_ROOT_DEFAULT / "config.json")
+    active_modality: str = "video"  # video | image
+    active_video_stack_id: str = "minimax_h3_default"
+    active_image_stack_id: str = "krea2_turbo_studio"
     model_stores: ModelStoreConfig = field(default_factory=ModelStoreConfig)
     berth: BerthConfig = field(default_factory=BerthConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
@@ -615,12 +641,47 @@ class PipelineConfig:
     cf3090: Keystone3090Config = field(default_factory=Keystone3090Config)
     attention: AttentionConfig = field(default_factory=AttentionConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
+    krea2: Krea2Config = field(default_factory=Krea2Config)
     live_preview: LivePreviewConfig = field(default_factory=LivePreviewConfig)
     ui: UIConfig = field(default_factory=UIConfig)
     discovered_models: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class Krea2GenerationRequest:
+    prompt: str
+    mode: str = "KREA2_T2I"  # KREA2_T2I | KREA2_EDIT
+    aspect_ratio: str = "16:9"
+    megapixels: float = 1.0
+    steps: int = 8
+    seed: int = 0
+    batch_size: int = 1
+    sampler_name: str = "euler"
+    scheduler: str = "simple"
+    unet_name: str | None = None
+    unet_weight_dtype: str | None = None
+    compute_dtype: str | None = None
+    enable_fp16_accumulation: bool | None = None
+    clip_name: str | None = None
+    clip_device: str | None = None
+    vae_name: str | None = None
+    edit_profile: str = "identity_v2_restage"
+    edit_loras: dict[str, str] = field(default_factory=dict)
+    hybrid_strength: float = 0.6
+    ref_boost: float | None = None
+    ref_boost_first: float = 1.0
+    grounding_px: int = 768
+    fit_mode: str = "fit"
+    ref_position: str = "auto (recipe)"
+    ref_position_first: str = "auto (recipe)"
+    bypass_edit: bool = False
+    ref_images: list[str] = field(default_factory=list)
+    loras: list[dict[str, Any]] = field(default_factory=list)
+    lora_quantized_layers: str | None = None
+    filename_prefix: str = "image/keystone"
 
 
 @dataclass
@@ -795,7 +856,7 @@ def discover_local_models(
                 if not d.is_dir():
                     continue
                 for p in sorted(d.rglob("*")):
-                    if not p.is_file() or p.suffix.lower() not in exts:
+                    if not p.is_file() or p.name.endswith((".part", ".tmp")) or p.suffix.lower() not in exts:
                         continue
                     rel = str(p.relative_to(d))
                     if rel in seen:
@@ -816,8 +877,48 @@ def discover_local_models(
         low = name.lower()
         return any(k in low for k in ("h3", "mmh3", "mm3", "minimax", "dmd"))
 
+    def _is_krea2_unet(name: str) -> bool:
+        low = name.lower()
+        return "krea" in low and not _is_h3_unet(name)
+
+    def _is_krea2_clip(name: str) -> bool:
+        low = name.lower()
+        return any(k in low for k in ("qwen3vl_4b", "qwen3_vl_4b", "qwen3-vl-4b", "krea2"))
+
+    def _is_krea2_vae(name: str) -> bool:
+        low = name.lower()
+        return "qwen_image_vae" in low or "krea2" in low
+
+    def _classify_krea2_edit_lora(name: str) -> str | None:
+        low = Path(name).name.lower()
+        if "identity_edit_v2" in low:
+            return "identity_v2"
+        if "general_edit_v2" in low:
+            return "general_v2"
+        if "identity_edit_v1_2" in low or "identity_edit_v1.2" in low:
+            return "identity_v1_2"
+        return None
+
+    def _lora_rank_key(name: str) -> tuple[int, str]:
+        low = Path(name).name.lower()
+        if "_r128" in low:
+            return (1, low)
+        if "_r64" in low:
+            return (2, low)
+        if "_r32" in low:
+            return (3, low)
+        return (0, low)
+
+    def _is_krea2_style_lora(name: str) -> bool:
+        low = name.lower()
+        return "krea" in low and _classify_krea2_edit_lora(name) is None
+
     raw_unets = _scan_comfy_dirs(("diffusion_models", "unet"), (".safetensors",), check_quant=True)
     h3_unets = [u for u in raw_unets if _is_h3_unet(u)]
+    krea2_unets = sorted(
+        [u for u in raw_unets if _is_krea2_unet(u)],
+        key=lambda n: (0 if "turbo" in n.lower() else 1, n.lower()),
+    )
     other_unets = [u for u in raw_unets if not _is_h3_unet(u)]
     all_unets = h3_unets + other_unets
 
@@ -828,6 +929,10 @@ def discover_local_models(
             0 if "minimax_h3" in n.lower() else (1 if "qwen3vl" in n.lower() else 2),
             n.lower(),
         ),
+    )
+    krea2_clips = sorted(
+        [c for c in raw_clips if _is_krea2_clip(c)],
+        key=lambda n: (0 if "qwen3vl_4b" in n.lower() else 1, n.lower()),
     )
 
     raw_vaes = _scan_comfy_dirs(("vae",), (".safetensors",), check_quant=True)
@@ -842,10 +947,26 @@ def discover_local_models(
         raw_vaes,
         key=lambda n: (0 if "audio_vae" in n.lower() else 1, n.lower()),
     )
+    krea2_vaes = sorted(
+        [v for v in raw_vaes if _is_krea2_vae(v)],
+        key=lambda n: (0 if "qwen_image_vae" in n.lower() else 1, n.lower()),
+    )
 
     taes = _scan_comfy_dirs(("vae_approx",), (".safetensors", ".pth"))
     raw_loras = _scan_comfy_dirs(("loras",), (".safetensors",))
     h3_loras = [l for l in raw_loras if _is_h3_lora(l)]
+    krea2_edit_loras: dict[str, list[str]] = {
+        "identity_v2": [],
+        "general_v2": [],
+        "identity_v1_2": [],
+    }
+    for l in raw_loras:
+        cls = _classify_krea2_edit_lora(l)
+        if cls:
+            krea2_edit_loras[cls].append(l)
+    for cls in krea2_edit_loras:
+        krea2_edit_loras[cls].sort(key=_lora_rank_key)
+    krea2_style_loras = [l for l in raw_loras if _is_krea2_style_lora(l)]
     loras = h3_loras + [l for l in raw_loras if not _is_h3_lora(l)]
 
     # Scan LLM directories recursively for .gguf and mmproj
@@ -857,7 +978,7 @@ def discover_local_models(
         if not root.is_dir():
             continue
         for p in sorted(root.rglob("*")):
-            if not p.is_file():
+            if not p.is_file() or p.name.endswith((".part", ".tmp")):
                 continue
             suf = p.suffix.lower()
             if suf != ".gguf":
@@ -892,14 +1013,19 @@ def discover_local_models(
 
     return {
         "h3_unets": h3_unets or all_unets,
+        "krea2_unets": krea2_unets,
         "all_unets": all_unets,
         "text_encoders": clips,
+        "krea2_clips": krea2_clips,
         "vaes": raw_vaes,
         "video_vaes": video_vaes,
         "audio_vaes": audio_vaes,
+        "krea2_vaes": krea2_vaes,
         "tae_decoders": taes,
         "loras": loras,
         "h3_loras": h3_loras,
+        "krea2_edit_loras": krea2_edit_loras,
+        "krea2_style_loras": krea2_style_loras,
         "llms_gguf": [i["rel"] for i in llm_gguf_items],
         "mmprojs": [i["rel"] for i in mmproj_items],
         "llm_gguf_items": llm_gguf_items,
@@ -990,9 +1116,11 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
             except OSError:
                 pass
             raw = {}
-        for key in ("host", "port", "state_dir"):
+        for key in ("host", "port", "state_dir", "active_modality", "active_video_stack_id", "active_image_stack_id"):
             if key in raw:
                 setattr(cfg, key, raw[key])
+        if cfg.active_modality not in ("video", "image"):
+            cfg.active_modality = "video"
         for section, cls_inst in (
             ("model_stores", cfg.model_stores),
             ("berth", cfg.berth),
@@ -1002,6 +1130,7 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
             ("cf3090", cfg.cf3090),
             ("attention", cfg.attention),
             ("generation", cfg.generation),
+            ("krea2", cfg.krea2),
             ("live_preview", cfg.live_preview),
             ("ui", cfg.ui),
         ):
@@ -1010,6 +1139,22 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
                 for k, v in sub.items():
                     if hasattr(cls_inst, k):
                         setattr(cls_inst, k, v)
+        if cfg.krea2.preferred_lora_rank not in ("full", "r128", "r64"):
+            cfg.krea2.preferred_lora_rank = "full"
+        if cfg.krea2.auto_download_edit_loras not in ("ask", "auto"):
+            cfg.krea2.auto_download_edit_loras = "ask"
+        if cfg.krea2.native_preview_method not in ("auto", "latent2rgb", "taesd", "none"):
+            cfg.krea2.native_preview_method = "auto"
+        try:
+            cfg.krea2.native_preview_size = max(128, min(1024, int(cfg.krea2.native_preview_size or 512)))
+        except (TypeError, ValueError):
+            cfg.krea2.native_preview_size = 512
+        if cfg.comfy.ram_profile not in ("auto", "conservative", "balanced", "performance", "custom"):
+            cfg.comfy.ram_profile = "auto"
+        if cfg.comfy.cache_mode not in ("auto", "ram", "lru", "none"):
+            cfg.comfy.cache_mode = "auto"
+        if cfg.comfy.disable_pinned_memory not in ("auto", "on", "off"):
+            cfg.comfy.disable_pinned_memory = "auto"
         if cfg.ui.chat_display not in ("auto", "open", "collapsed"):
             cfg.ui.chat_display = "auto"
         if not isinstance(cfg.ui.theme, str) or not cfg.ui.theme:

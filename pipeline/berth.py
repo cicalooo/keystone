@@ -173,11 +173,141 @@ def build_llama_server_command(llm: LLMConfig) -> list[str]:
     return cmd
 
 
+def _fmt_gb_arg(val: float) -> str:
+    v = round(float(val), 1)
+    return str(int(v)) if v.is_integer() else str(v)
+
+
+def resolve_comfy_launch_flags(
+    config: PipelineConfig,
+    *,
+    total_ram_gb: float | None = None,
+    vram_gib: float | None = None,
+) -> dict[str, Any]:
+    """Compute hardware-agnostic ComfyUI RAM, pinned-memory, and native preview launch flags."""
+    ram_gb = float(
+        total_ram_gb
+        if total_ram_gb is not None
+        else (read_ram_telemetry().get("total_gb") or 64.0)
+    )
+    vram = float(
+        vram_gib
+        if vram_gib is not None
+        else (config.hardware.vram_gib or 24.0)
+    )
+    comfy = config.comfy
+    krea2 = config.krea2
+    profile = str(getattr(comfy, "ram_profile", "auto") or "auto").lower()
+    if profile not in ("auto", "conservative", "balanced", "performance", "custom"):
+        profile = "auto"
+
+    cache_flags: list[str] = []
+    disable_pinning = True
+    effective_cache_mode = "ram"
+
+    def _auto_ram_thresholds() -> tuple[float, float]:
+        if ram_gb > 96.0:
+            active = 10.0
+            inactive = round(min(48.0, ram_gb * 0.30), 1)
+            return active, inactive
+        active = round(min(10.0, max(4.0, ram_gb * 0.15)), 1)
+        inactive = round(min(40.0, max(12.0, ram_gb * 0.50)), 1)
+        return active, inactive
+
+    if profile == "conservative":
+        effective_cache_mode = "none"
+        cache_flags = ["--cache-none"]
+        disable_pinning = True
+    elif profile == "balanced":
+        effective_cache_mode = "ram"
+        act, inact = _auto_ram_thresholds()
+        cache_flags = ["--cache-ram", _fmt_gb_arg(act), _fmt_gb_arg(inact)]
+        disable_pinning = True
+    elif profile == "performance":
+        effective_cache_mode = "lru"
+        lru_n = max(1, min(32, int(getattr(comfy, "cache_lru_size", 4) or 4)))
+        cache_flags = ["--cache-lru", str(lru_n)]
+        disable_pinning = False
+    elif profile == "custom":
+        cmode = str(getattr(comfy, "cache_mode", "auto") or "auto").lower()
+        if cmode == "none":
+            effective_cache_mode = "none"
+            cache_flags = ["--cache-none"]
+        elif cmode == "lru":
+            effective_cache_mode = "lru"
+            lru_n = max(1, min(32, int(getattr(comfy, "cache_lru_size", 2) or 2)))
+            cache_flags = ["--cache-lru", str(lru_n)]
+        else:
+            effective_cache_mode = "ram"
+            auto_act, auto_inact = _auto_ram_thresholds()
+            act = float(getattr(comfy, "cache_ram_active_gb", 0.0) or 0.0)
+            inact = float(getattr(comfy, "cache_ram_inactive_gb", 0.0) or 0.0)
+            act = act if act > 0 else auto_act
+            inact = inact if inact > 0 else auto_inact
+            if inact < act:
+                inact = act
+            cache_flags = ["--cache-ram", _fmt_gb_arg(act), _fmt_gb_arg(inact)]
+
+        pin_cfg = str(getattr(comfy, "disable_pinned_memory", "auto") or "auto").lower()
+        if pin_cfg == "on":
+            disable_pinning = True
+        elif pin_cfg == "off":
+            disable_pinning = False
+        else:
+            disable_pinning = ram_gb <= 96.0 or ram_gb < (vram * 4.0)
+    else:
+        # auto profile: adapt to host RAM & GPU VRAM ratio
+        if ram_gb <= 24.0:
+            effective_cache_mode = "none"
+            cache_flags = ["--cache-none"]
+            disable_pinning = True
+        else:
+            effective_cache_mode = "ram"
+            act, inact = _auto_ram_thresholds()
+            cache_flags = ["--cache-ram", _fmt_gb_arg(act), _fmt_gb_arg(inact)]
+            if ram_gb <= 96.0:
+                disable_pinning = True
+            else:
+                disable_pinning = ram_gb < (vram * 4.0)
+
+    flags: list[str] = list(cache_flags)
+    if disable_pinning:
+        flags.append("--disable-pinned-memory")
+
+    headroom = max(0.0, min(16.0, float(getattr(comfy, "vram_headroom_gb", 1.0) or 1.0)))
+    flags += ["--vram-headroom", _fmt_gb_arg(headroom)]
+
+    preview_enabled = bool(getattr(krea2, "native_preview_enabled", True))
+    preview_method = str(getattr(krea2, "native_preview_method", "auto") or "auto").lower()
+    preview_size = max(128, min(1024, int(getattr(krea2, "native_preview_size", 512) or 512)))
+    if preview_enabled and preview_method in ("auto", "latent2rgb", "taesd"):
+        flags += ["--preview-method", preview_method, "--preview-size", str(preview_size)]
+        effective_preview = preview_method
+    else:
+        flags += ["--preview-method", "none"]
+        effective_preview = "none"
+
+    summary = " ".join(flags)
+    return {
+        "flags": flags,
+        "summary": summary,
+        "ram_profile": profile,
+        "effective_cache_mode": effective_cache_mode,
+        "disable_pinned_memory": disable_pinning,
+        "preview_method": effective_preview,
+        "preview_size": preview_size,
+        "vram_headroom_gb": headroom,
+        "total_ram_gb": round(ram_gb, 1),
+        "vram_gib": round(vram, 1),
+    }
+
+
 def build_comfyui_command(config: PipelineConfig) -> list[str]:
     comfy_root = Path(config.comfy.comfy_root)
     venv_py = KEYSTONE_ROOT_DEFAULT / ".venv" / "bin" / "python"
     py_bin = str(venv_py) if venv_py.is_file() else sys.executable
     extra_yaml = str(Path(config.comfy.extra_model_paths_file))
+    resolved = resolve_comfy_launch_flags(config)
     cmd = [
         py_bin,
         str(comfy_root / "main.py"),
@@ -190,12 +320,7 @@ def build_comfyui_command(config: PipelineConfig) -> list[str]:
         "--disable-metadata",
         "--disable-manager-ui",
         "--log-stdout",
-        "--cache-ram",
-        "8",
-        "32",
-        "--disable-pinned-memory",
-        "--vram-headroom",
-        "1",
+        *resolved["flags"],
         "--listen",
         "127.0.0.1",
         "--port",
@@ -823,9 +948,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="keystone Berth & ComfyUI config generator")
     parser.add_argument("--config", default=None, help="Path to keystone config.json")
     parser.add_argument("--write-config", action="store_true", help="Write berth.toml and extra_model_paths.yaml")
+    parser.add_argument("--print-comfy-flags", action="store_true", help="Print resolved ComfyUI memory & preview CLI flags (one per line)")
     ns = parser.parse_args()
     cfg = load_pipeline_config(ns.config)
-    if ns.write_config:
+    if ns.print_comfy_flags:
+        for flag in resolve_comfy_launch_flags(cfg)["flags"]:
+            print(flag)
+    elif ns.write_config:
         p = write_berth_toml(cfg)
         print(f"Wrote {p} and {cfg.comfy.extra_model_paths_file}")
     else:

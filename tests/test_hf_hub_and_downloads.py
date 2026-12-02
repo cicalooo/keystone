@@ -1,0 +1,256 @@
+"""Unit tests for HF Hub recipes, companion reuse, repo parsing & resumable .part downloads."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import struct
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+KEYSTONE_ROOT = Path(__file__).resolve().parent.parent
+if str(KEYSTONE_ROOT) not in sys.path:
+    sys.path.insert(0, str(KEYSTONE_ROOT))
+
+from pipeline.config import ModelStoreConfig, PipelineConfig
+from pipeline.hf_hub import (
+    compute_vram_fit,
+    load_curated_recipes,
+    parse_hf_repo_input,
+    suggest_subdir_for_file,
+)
+from pipeline.stacks import load_stacks
+from server.downloads import DownloadManager
+
+
+def test_hf_recipes_companion_reuse_and_routing():
+    repo_id, file_path = parse_hf_repo_input("https://huggingface.co/Comfy-Org/Krea-2/blob/main/split_files/vae/qwen_image_vae.safetensors")
+    assert repo_id == "Comfy-Org/Krea-2"
+    assert file_path == "split_files/vae/qwen_image_vae.safetensors"
+    assert suggest_subdir_for_file("krea2_identity_edit_v2.safetensors", "conradlocke/krea2-identity-edit") == "loras"
+    assert suggest_subdir_for_file("Qwen3VL-Q4_K_M.gguf", "user/repo") == "llm"
+
+    assert compute_vram_fit(16.0, 24.0)["status"] == "fits"
+    assert compute_vram_fit(23.0, 24.0)["status"] == "tight"
+    assert compute_vram_fit(30.0, 24.0)["status"] == "exceeds"
+
+    disc = {
+        "all_unets": [],
+        "text_encoders": ["qwen3vl_4b_int8_convrot.safetensors"],
+        "vaes": ["qwen_image_vae.safetensors"],
+        "loras": ["krea2_identity_edit_v2.safetensors"],
+    }
+    recipes = load_curated_recipes(disc, gpu_vram_gib=24.0)
+    int8_rec = next(r for r in recipes if r["id"] == "krea2_turbo_int8")
+    by_fn = {f["filename"]: f for f in int8_rec["files"]}
+    assert by_fn["qwen3vl_4b_int8_convrot.safetensors"]["installed"] is True
+    assert by_fn["qwen_image_vae.safetensors"]["installed"] is True
+    assert by_fn["krea2_turbo_int8_convrot.safetensors"]["installed"] is False
+
+
+def _valid_safetensors_bytes() -> bytes:
+    hdr = json.dumps({"__metadata__": {"format": "pt"}}).encode("utf-8")
+    return struct.pack("<Q", len(hdr)) + hdr
+
+
+def test_download_manager_part_verification_and_autobind(tmp_path):
+    from aiohttp import web
+
+    store_dir = tmp_path / "models"
+    state_dir = tmp_path / "state"
+    (store_dir / "loras").mkdir(parents=True, exist_ok=True)
+
+    cfg = PipelineConfig(
+        state_dir=str(state_dir),
+        model_stores=ModelStoreConfig(comfy_model_dirs=[str(store_dir)], llm_model_dirs=[]),
+    )
+    cfg.discovered_models = {"all_unets": [], "text_encoders": [], "vaes": [], "loras": [], "krea2_edit_loras": {}}
+    stacks = load_stacks(cfg, cfg.discovered_models)
+
+    reload_calls = []
+
+    class FakeComfy:
+        async def is_reachable(self):
+            return True
+
+        async def reload_model_paths(self, yaml_path):
+            reload_calls.append(str(yaml_path))
+            return {"ok": True}
+
+    class FakePipeline:
+        def __init__(self):
+            self.config = cfg
+            self.stacks = stacks
+            self.comfy = FakeComfy()
+
+        def refresh_models(self):
+            from pipeline.config import discover_local_models
+            self.config.discovered_models = discover_local_models(model_stores=self.config.model_stores)
+            return self.config.discovered_models
+
+        def sync_extra_model_paths(self):
+            return state_dir / "extra_model_paths.yaml"
+
+        def get_stacks_with_readiness(self):
+            return self.stacks
+
+    good_bytes = _valid_safetensors_bytes()
+    good_sha = hashlib.sha256(good_bytes).hexdigest()
+    bad_bytes = b"\x10\x00\x00\x00\x00\x00\x00\x00NOT_JSON_HEADER"
+
+    async def _run():
+        app = web.Application()
+        app.router.add_get("/good.safetensors", lambda _req: web.Response(body=good_bytes))
+        app.router.add_get("/bad.safetensors", lambda _req: web.Response(body=bad_bytes))
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+
+        events = []
+
+        async def broadcast(ev):
+            events.append(ev)
+
+        pipe = FakePipeline()
+        dm = DownloadManager(pipeline=pipe, state_dir=state_dir, broadcast=broadcast)
+        try:
+            # 1. Valid download commits atomically, hot-reloads ComfyUI, and auto-binds stack
+            j1 = await dm.enqueue(
+                repo_id="conradlocke/krea2-identity-edit",
+                repo_path="krea2_identity_edit_v2.safetensors",
+                subdir="loras",
+                filename="krea2_identity_edit_v2.safetensors",
+                url=f"http://127.0.0.1:{port}/good.safetensors",
+                expected_sha256=good_sha,
+                expected_size=len(good_bytes),
+                bind_stack_id="krea2_turbo_studio",
+                bind_slot="edit_loras.identity_v2",
+            )
+            await dm._tasks[j1["id"]]
+            assert dm.get_job(j1["id"])["status"] == "done"
+            assert (store_dir / "loras" / "krea2_identity_edit_v2.safetensors").is_file()
+            assert not (store_dir / "loras" / "krea2_identity_edit_v2.safetensors.part").exists()
+            assert len(reload_calls) == 1
+            k2 = next(s for s in pipe.stacks if s["id"] == "krea2_turbo_studio")
+            assert k2["components"]["edit_loras"]["identity_v2"] == "krea2_identity_edit_v2.safetensors"
+
+            # 2. SHA-256 mismatch rejects commit and leaves final path absent
+            j2 = await dm.enqueue(
+                repo_id="conradlocke/krea2-identity-edit",
+                repo_path="bad.safetensors",
+                subdir="loras",
+                filename="bad.safetensors",
+                url=f"http://127.0.0.1:{port}/good.safetensors",
+                expected_sha256="0" * 64,
+                expected_size=len(good_bytes),
+            )
+            await dm._tasks[j2["id"]]
+            assert dm.get_job(j2["id"])["status"] == "error"
+            assert not (store_dir / "loras" / "bad.safetensors").exists()
+        finally:
+            await dm.close()
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+
+def test_server_stacks_hf_token_and_krea2_endpoints(tmp_path):
+    import re
+    from unittest.mock import AsyncMock
+    from aiohttp.test_utils import TestClient, TestServer
+    from PIL import Image
+
+    from pipeline.loader import load_pipeline
+    from server.app import STREAM_TOKEN_HEADER, create_app
+    from server.store import StudioStore
+    from server.vault import MemoryKeyring, VaultManager
+
+    async def _run():
+        store_dir = tmp_path / "models"
+        (store_dir / "diffusion_models").mkdir(parents=True, exist_ok=True)
+        (store_dir / "text_encoders").mkdir(parents=True, exist_ok=True)
+        (store_dir / "vae").mkdir(parents=True, exist_ok=True)
+        (store_dir / "loras").mkdir(parents=True, exist_ok=True)
+        hdr = _valid_safetensors_bytes()
+        (store_dir / "diffusion_models" / "krea2_turbo_int8_convrot.safetensors").write_bytes(hdr)
+        (store_dir / "text_encoders" / "qwen3vl_4b_int8_convrot.safetensors").write_bytes(hdr)
+        (store_dir / "vae" / "qwen_image_vae.safetensors").write_bytes(hdr)
+
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text(json.dumps({
+            "state_dir": str(tmp_path / "state"),
+            "model_stores": {"comfy_model_dirs": [str(store_dir)], "llm_model_dirs": []},
+        }), encoding="utf-8")
+
+        pipe = load_pipeline(cfg_file)
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
+
+        vault = VaultManager(tmp_path / "state" / "vault.json", keyring=MemoryKeyring())
+        st = StudioStore(tmp_path / "state" / "studio.db", vault=vault)
+        app = create_app(pipeline=pipe, store=st)
+
+        async with TestClient(TestServer(app)) as client:
+            idx = await client.get("/")
+            html = await idx.text()
+            tok = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', html).group(1)
+            hdrs = {STREAM_TOKEN_HEADER: tok}
+
+            # Stacks & schema
+            r_stacks = await client.get("/api/stacks", headers=hdrs)
+            assert r_stacks.status == 200
+            d_stacks = await r_stacks.json()
+            assert any(s["id"] == "krea2_turbo_studio" for s in d_stacks["stacks"])
+
+            r_schema = await client.get("/api/stacks/krea2_turbo_studio/schema", headers=hdrs)
+            assert r_schema.status == 200
+            d_schema = await r_schema.json()
+            assert d_schema["schema"]["cfg_locked"] == 1.0
+
+            # HF recipes & Vault HF_TOKEN
+            r_rec = await client.get("/api/hf/recipes", headers=hdrs)
+            assert r_rec.status == 200
+            assert any(r["id"] == "krea2_edit_loras" for r in (await r_rec.json())["recipes"])
+
+            r_tok = await client.post("/api/hf/token", json={"token": "hf_test_1234567890"}, headers=hdrs)
+            assert r_tok.status == 200
+            assert (await r_tok.json())["hf_token"]["configured"] is True
+
+            # Image workflow preview (T2I)
+            r_prev = await client.post(
+                "/api/workflow/preview",
+                json={"modality": "image", "mode": "KREA2_T2I", "prompt": "Editorial studio portrait"},
+                headers=hdrs,
+            )
+            assert r_prev.status == 200
+            d_prev = await r_prev.json()
+            assert d_prev["meta"]["cfg"] == 1.0
+            assert d_prev["meta"]["mode"] == "KREA2_T2I"
+
+            # Image generate with missing Edit LoRA returns 409 missing_edit_lora
+            img_path = tmp_path / "ref.png"
+            Image.new("RGB", (64, 64), (120, 80, 40)).save(img_path)
+            att = st.save_attachment({
+                "filename": "ref.png", "kind": "image", "mime": "image/png", "path": str(img_path),
+            })
+            r_gen = await client.post(
+                "/api/generate",
+                json={
+                    "modality": "image",
+                    "mode": "KREA2_EDIT",
+                    "prompt": "Make her wear a blue blazer",
+                    "attachment_ids": [att["id"]],
+                },
+                headers=hdrs,
+            )
+            assert r_gen.status == 409
+            d_gen = await r_gen.json()
+            assert d_gen["code"] == "missing_edit_lora"
+            assert d_gen["missing_lora"]["preferred_rank"] == "full"
+
+    asyncio.run(_run())

@@ -20,7 +20,7 @@ import av
 from aiohttp import WSMsgType, web
 from PIL import Image
 
-from pipeline import H3GenerationRequest, load_pipeline
+from pipeline import H3GenerationRequest, Krea2GenerationRequest, load_pipeline
 from pipeline.config import (
     GENERATION_PRESETS,
     H3_ASPECT_RATIOS,
@@ -29,9 +29,20 @@ from pipeline.config import (
     discover_local_models,
     save_pipeline_config,
 )
-from pipeline.berth import write_berth_toml
-from pipeline.vision_llm import apply_attachment_trims
+from pipeline.berth import resolve_comfy_launch_flags, write_berth_toml
+from pipeline.hf_hub import inspect_repo_files, load_curated_recipes, search_models
+from pipeline.krea2_workflow import KREA2_EDIT_PROFILES, MissingEditLoraError
+from pipeline.stacks import (
+    build_stack_override_schema,
+    delete_stack,
+    evaluate_stack_readiness,
+    get_active_stack,
+    get_stack,
+    upsert_stack,
+)
+from pipeline.vision_llm import KREA2_PROMPT_PRESETS, apply_attachment_trims
 from pipeline.loader import KeystonePipeline
+from server.downloads import DownloadManager
 from server.store import StudioStore
 from server.vault import VaultError, VaultLockedError
 
@@ -227,6 +238,30 @@ class StudioServer:
         self._last_prompt_id: str | None = None
         self._job_timing: dict[str, dict[str, Any]] = {}
         self._unlock_failures: dict[str, list[float]] = {}
+        self.downloads = DownloadManager(
+            pipeline=pipeline,
+            state_dir=self.state_dir,
+            broadcast=self.broadcast,
+            token_lookup=self._get_hf_token,
+        )
+
+    def _get_hf_token(self) -> str | None:
+        if not self.vault.is_unlocked:
+            return None
+        try:
+            return self.store.get_secret("hf_token")
+        except VaultError:
+            return None
+
+    def _hf_token_status(self) -> dict[str, Any]:
+        if not self.vault.is_unlocked:
+            return {"configured": False, "hint": "", "vault_locked": True}
+        try:
+            st = self.store.has_secret("hf_token")
+            st["vault_locked"] = False
+            return st
+        except VaultError:
+            return {"configured": False, "hint": "", "vault_locked": True}
 
     def _mint_stream_session(self) -> tuple[str, str]:
         sid = secrets.token_urlsafe(32)
@@ -431,6 +466,9 @@ class StudioServer:
                     )
                 except VaultLockedError:
                     pass
+            enriched = dict(data)
+            enriched.setdefault("source", "keystone_taehv")
+            enriched.setdefault("modality", "video")
             await self.broadcast(
                 {
                     "type": "live_preview",
@@ -438,7 +476,7 @@ class StudioServer:
                     "job_id": job["id"] if job else "",
                     "message_id": job["message_id"] if job else "",
                     "conversation_id": job["conversation_id"] if job else "",
-                    "payload": data,
+                    "payload": enriched,
                 }
             )
 
@@ -450,6 +488,32 @@ class StudioServer:
                 job = None
             if job and job.get("status") in ("done", "cancelled", "error"):
                 return
+            is_krea2 = bool(
+                job
+                and (
+                    str(job.get("mode") or "").upper().startswith("KREA2")
+                    or (job.get("meta") or {}).get("adapter") == "krea2_turbo_kredit"
+                )
+            )
+            cfg = self.pipeline.config
+            if is_krea2:
+                if not getattr(cfg.krea2, "native_preview_enabled", True) or str(getattr(cfg.krea2, "native_preview_method", "auto")) == "none":
+                    return
+                enriched = dict(data)
+                enriched["source"] = "comfy_native"
+                enriched["modality"] = "image"
+                if job:
+                    if enriched.get("step") is None and job.get("step") is not None:
+                        enriched["step"] = int(job["step"])
+                    if enriched.get("total") is None and job.get("total_steps") is not None:
+                        enriched["total"] = int(job["total_steps"])
+            else:
+                # MiniMax H3 uses KeystoneLivePreview (TAEHV 24fps); avoid overwriting video preview with static fallback frames
+                if getattr(cfg.live_preview, "enabled", True):
+                    return
+                enriched = dict(data)
+                enriched.setdefault("source", "latent_fallback")
+                enriched.setdefault("modality", "video")
             await self.broadcast(
                 {
                     "type": "live_preview",
@@ -457,7 +521,7 @@ class StudioServer:
                     "job_id": job["id"] if job else "",
                     "message_id": job["message_id"] if job else "",
                     "conversation_id": job["conversation_id"] if job else "",
-                    "payload": data,
+                    "payload": enriched,
                 }
             )
 
@@ -685,6 +749,9 @@ class StudioServer:
         data["hardware_profiles"] = HARDWARE_PROFILES
         data["generation_presets"] = GENERATION_PRESETS
         data["vault"] = self.vault.status()
+        data["hf_token"] = self._hf_token_status()
+        data["downloads"] = self.downloads.list_jobs()
+        data["comfy_launch"] = resolve_comfy_launch_flags(self.pipeline.config)
         if self.vault.is_unlocked:
             data["conversations"] = self.store.list_conversations()
             data["jobs"] = self.store.list_jobs(limit=50)
@@ -945,17 +1012,22 @@ class StudioServer:
         has_explicit_att_ids = "attachment_ids" in body and body.get("attachment_ids") is not None
         att_ids = list(body.get("attachment_ids") or []) if has_explicit_att_ids else []
         preset = str(body.get("preset") or cfg.generation.prompt_preset or "auto_official")
-        mode = str(body.get("mode") or cfg.generation.mode or "REF2VA").upper()
+        raw_mode = str(body.get("mode") or cfg.generation.mode or "REF2VA").upper()
+        modality = str(body.get("modality") or ("image" if raw_mode in ("KREA2_T2I", "KREA2_EDIT") else cfg.active_modality) or "video").lower()
+        edit_profile = str(body.get("edit_profile") or "identity_v2_restage")
+        mode = raw_mode
         duration = round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2)
-        aspect_ratio = str(body.get("aspect_ratio") or cfg.generation.aspect_ratio or "9:16")
+        aspect_ratio = str(body.get("aspect_ratio") or (cfg.krea2.aspect_ratio if modality == "image" else cfg.generation.aspect_ratio) or "9:16")
         try:
-            megapixels = round(max(0.1, min(2.0, float(body.get("megapixels") if body.get("megapixels") is not None else cfg.cf3090.megapixels))), 2)
+            default_mp = cfg.krea2.megapixels if modality == "image" else cfg.cf3090.megapixels
+            megapixels = round(max(0.1, min(2.0, float(body.get("megapixels") if body.get("megapixels") is not None else default_mp))), 2)
         except (TypeError, ValueError, AttributeError):
-            megapixels = 0.4
+            megapixels = 1.0 if modality == "image" else 0.4
         try:
-            steps = max(1, min(50, int(body.get("steps") if body.get("steps") is not None else cfg.generation.steps)))
+            default_st = cfg.krea2.steps if modality == "image" else cfg.generation.steps
+            steps = max(1, min(50, int(body.get("steps") if body.get("steps") is not None else default_st)))
         except (TypeError, ValueError):
-            steps = 6
+            steps = 8 if modality == "image" else 6
         snap_raw = str(body.get("h3_snap_mode") or cfg.generation.h3_snap_mode or "nearest").lower()
         h3_snap = snap_raw if snap_raw in ("nearest", "down", "up") else "nearest"
         if snap_raw == "ceil":
@@ -990,13 +1062,22 @@ class StudioServer:
         if trims:
             attachments = apply_attachment_trims(attachments, trims)
 
-        if attachments and mode == "T2VA":
-            mode = "REF2VA"
-        elif not attachments and mode in ("REF2VA", "I2VA", "V2V_GUIDE"):
-            mode = "T2VA"
+        if modality == "image":
+            has_img_ref = any(a.get("kind") == "image" for a in attachments)
+            if has_img_ref and mode != "KREA2_T2I":
+                mode = "KREA2_EDIT"
+            else:
+                mode = "KREA2_T2I"
+            if preset not in KREA2_PROMPT_PRESETS:
+                preset = "krea2_auto"
+        else:
+            if attachments and mode == "T2VA":
+                mode = "REF2VA"
+            elif not attachments and mode in ("REF2VA", "I2VA", "V2V_GUIDE"):
+                mode = "T2VA"
         use_video_audio = bool(body.get("use_video_audio", cfg.generation.use_video_audio))
         has_video_ref = any(a.get("kind") == "video" for a in attachments)
-        if mode == "REF2VA" and has_video_ref:
+        if modality == "video" and mode == "REF2VA" and has_video_ref:
             low_txt = user_text.lower()
             wants_swap_or_pin = bool(
                 re.search(
@@ -1059,6 +1140,8 @@ class StudioServer:
                 default_steps=steps,
                 default_snap=h3_snap,
                 use_video_audio=use_video_audio,
+                modality=modality,
+                edit_profile=edit_profile,
                 cancel_event=cancel_ev,
             ):
                 if ev["type"] == "done":
@@ -1185,11 +1268,112 @@ class StudioServer:
         )
         return req, attachments
 
+    def _krea2_request_from_body(self, body: dict[str, Any]) -> tuple[Krea2GenerationRequest, list[dict[str, Any]], str | None]:
+        cfg = self.pipeline.config
+        att_ids = list(body.get("attachment_ids") or [])
+        attachments = self.store.get_attachments(att_ids)
+        if not attachments and body.get("message_id"):
+            msg = self.store.get_message(str(body["message_id"]))
+            if msg and msg.get("attachments"):
+                attachments = msg["attachments"]
+        requested_mode = str(body.get("mode") or "").upper()
+        if not attachments and body.get("conversation_id") and requested_mode != "KREA2_T2I":
+            conv = self.store.get_conversation(str(body["conversation_id"]))
+            if conv and conv.get("ref_attachments"):
+                attachments = list(conv["ref_attachments"])
+
+        ref_images = [a["path"] for a in attachments if a.get("kind") == "image"][:2]
+        stack_id = body.get("stack_id") or cfg.active_image_stack_id
+        stack = get_stack(self.pipeline.stacks, stack_id) or get_active_stack(cfg, self.pipeline.stacks, modality="image")
+        ed = (stack or {}).get("edit_defaults") or {}
+        raw_ar = str(body.get("aspect_ratio") or cfg.krea2.aspect_ratio or "16:9")
+        if raw_ar not in H3_ASPECT_RATIOS:
+            raw_ar = "16:9"
+        mp_val = round(max(0.1, min(2.0, float(body.get("megapixels") if body.get("megapixels") is not None else cfg.krea2.megapixels))), 2)
+        steps_val = max(1, min(50, int(body.get("steps") if body.get("steps") is not None else cfg.krea2.steps)))
+        batch_val = max(1, min(4, int(body.get("batch_size") or body.get("batch_count") or cfg.krea2.batch_size or 1)))
+        edit_profile = str(body.get("edit_profile") or ed.get("active_profile") or "identity_v2_restage")
+        if edit_profile not in KREA2_EDIT_PROFILES:
+            edit_profile = "identity_v2_restage"
+        bypass_edit = bool(body.get("bypass_edit", ed.get("bypass_edit", False)))
+        eff_mode = "KREA2_EDIT" if (ref_images and not bypass_edit and requested_mode != "KREA2_T2I") else "KREA2_T2I"
+        loras_in = body["loras"] if "loras" in body and body["loras"] is not None else cfg.krea2.loras
+        req = Krea2GenerationRequest(
+            prompt=str(body.get("prompt") or "").strip(),
+            mode=eff_mode,
+            aspect_ratio=raw_ar,
+            megapixels=mp_val,
+            steps=steps_val,
+            seed=int(body["seed"]) if body.get("seed") is not None else int(cfg.generation.seed),
+            batch_size=batch_val,
+            sampler_name=str(body.get("sampler_name") or cfg.krea2.sampler_name or "euler"),
+            scheduler=str(body.get("scheduler") or cfg.krea2.scheduler or "simple"),
+            unet_name=body.get("unet_name") or None,
+            unet_weight_dtype=body.get("unet_weight_dtype") or None,
+            compute_dtype=body.get("compute_dtype") or None,
+            enable_fp16_accumulation=(
+                bool(body["enable_fp16_accumulation"])
+                if "enable_fp16_accumulation" in body and body["enable_fp16_accumulation"] is not None
+                else None
+            ),
+            clip_name=body.get("clip_name") or None,
+            clip_device=body.get("clip_device") or None,
+            vae_name=body.get("vae_name") or None,
+            edit_profile=edit_profile,
+            edit_loras=dict(body.get("edit_loras") or {}),
+            hybrid_strength=float(body.get("hybrid_strength") if body.get("hybrid_strength") is not None else ed.get("hybrid_strength", 0.6)),
+            ref_boost=float(body["ref_boost"]) if body.get("ref_boost") is not None else None,
+            ref_boost_first=float(body.get("ref_boost_first") if body.get("ref_boost_first") is not None else ed.get("ref_boost_first", 1.0)),
+            grounding_px=int(body.get("grounding_px") if body.get("grounding_px") is not None else ed.get("grounding_px", 768)),
+            fit_mode=str(body.get("fit_mode") or ed.get("fit_mode") or "fit"),
+            ref_position=str(body.get("ref_position") or ed.get("ref_position") or "auto (recipe)"),
+            ref_position_first=str(body.get("ref_position_first") or ed.get("ref_position_first") or "auto (recipe)"),
+            bypass_edit=bypass_edit,
+            ref_images=ref_images,
+            loras=list(loras_in or []),
+            lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
+        )
+        return req, attachments, (stack.get("id") if stack else None)
+
+    def _missing_lora_payload(self, exc: MissingEditLoraError) -> dict[str, Any]:
+        cfg = self.pipeline.config
+        recipes = load_curated_recipes(cfg.discovered_models, cfg.hardware.vram_gib)
+        edit_rec = next((r for r in recipes if r.get("id") == exc.recipe_id), None)
+        files = []
+        if edit_rec:
+            for f in edit_rec.get("files") or []:
+                slot_name = str(f.get("slot") or "")
+                if slot_name.startswith("edit_loras."):
+                    short_slot = slot_name.split(".", 1)[1]
+                    if short_slot in exc.missing_slots:
+                        files.append(f)
+        return {
+            "profile": exc.profile,
+            "missing_slots": exc.missing_slots,
+            "expected_filenames": exc.expected_filenames,
+            "recipe_id": exc.recipe_id,
+            "repo_id": (edit_rec or {}).get("repo") or "conradlocke/krea2-identity-edit",
+            "preferred_rank": cfg.krea2.preferred_lora_rank,
+            "files": files,
+        }
+
     async def handle_workflow_preview(self, request: web.Request) -> web.Response:
         denied = self._check_stream_access(request)
         if denied:
             return denied
         body = await request.json()
+        raw_mode = str(body.get("mode") or "").upper()
+        is_image = str(body.get("modality") or "").lower() == "image" or raw_mode in ("KREA2_T2I", "KREA2_EDIT")
+        if is_image:
+            k2_req, _, stack_id = self._krea2_request_from_body(body)
+            try:
+                graph, meta = self.pipeline.build_krea2_workflow(k2_req, stack_id=stack_id, stage_paths=False)
+            except MissingEditLoraError as exc:
+                return web.json_response(
+                    {"error": str(exc), "code": "missing_edit_lora", "missing_lora": self._missing_lora_payload(exc)},
+                    status=409,
+                )
+            return web.json_response({"workflow": graph, "meta": meta})
         req, _ = self._request_from_body(body)
         graph, meta = self.pipeline.build_workflow(req, stage_paths=False)
         return web.json_response({"workflow": graph, "meta": meta})
@@ -1199,6 +1383,111 @@ class StudioServer:
         if denied:
             return denied
         body = await request.json()
+        raw_mode = str(body.get("mode") or "").upper()
+        is_image = str(body.get("modality") or "").lower() == "image" or raw_mode in ("KREA2_T2I", "KREA2_EDIT")
+
+        if is_image:
+            k2_req, attachments, stack_id = self._krea2_request_from_body(body)
+            if not k2_req.prompt:
+                return web.json_response({"error": "Prompt is required."}, status=400)
+            cid = str(body.get("conversation_id") or "")
+            mid = str(body.get("message_id") or "")
+            if not cid or not self.store.get_conversation(cid):
+                conv = self.store.create_conversation(title=k2_req.prompt[:48], h3_mode=k2_req.mode)
+                cid = conv["id"]
+
+            created_message = None
+            if not mid:
+                for a in attachments:
+                    a["url"] = f"/api/media/{a['id']}"
+                    a["thumb_url"] = f"/api/media/{a['id']}/thumb"
+                u_msg = self.store.add_message(cid, "user", k2_req.prompt, attachments=attachments)
+                created_message = self.store.add_message(
+                    cid,
+                    "assistant",
+                    k2_req.prompt,
+                    h3_meta={
+                        "modality": "image",
+                        "mode": k2_req.mode,
+                        "edit_profile": k2_req.edit_profile if k2_req.mode == "KREA2_EDIT" else "none",
+                        "aspect_ratio": k2_req.aspect_ratio,
+                        "enhanced_prompt": k2_req.prompt,
+                    },
+                    attachments=attachments,
+                    parent_id=u_msg["id"],
+                )
+                mid = created_message["id"]
+
+            try:
+                result = await self.pipeline.create_image(k2_req, stack_id=stack_id, stage_paths=True)
+            except MissingEditLoraError as exc:
+                payload = self._missing_lora_payload(exc)
+                if self.pipeline.config.krea2.auto_download_edit_loras == "auto":
+                    pref = self.pipeline.config.krea2.preferred_lora_rank or "full"
+                    enqueued = []
+                    for slot in exc.missing_slots:
+                        fname = exc.expected_filenames.get(slot)
+                        match = next(
+                            (f for f in payload["files"] if f.get("filename") == fname),
+                            next((f for f in payload["files"] if f.get("rank") == pref and f.get("slot") == f"edit_loras.{slot}"), None),
+                        )
+                        if match:
+                            dl = await self.downloads.enqueue(
+                                repo_id=payload["repo_id"],
+                                repo_path=str(match["repo_path"]),
+                                subdir="loras",
+                                filename=str(match["filename"]),
+                                url=str(match["url"]),
+                                expected_size=int(float(match.get("size_gb") or 0) * (1024 ** 3)),
+                                bind_stack_id=stack_id or self.pipeline.config.active_image_stack_id,
+                                bind_slot=f"edit_loras.{slot}",
+                            )
+                            enqueued.append(dl)
+                    return web.json_response(
+                        {
+                            "status": "downloading_edit_loras",
+                            "code": "missing_edit_lora",
+                            "missing_lora": payload,
+                            "downloads": enqueued,
+                            "conversation_id": cid,
+                            "message": created_message,
+                        },
+                        status=202,
+                    )
+                return web.json_response(
+                    {"error": str(exc), "code": "missing_edit_lora", "missing_lora": payload},
+                    status=409,
+                )
+
+            m = result["meta"]
+            LOGGER.info(
+                "[comfy] Queued %s | %s %dx%d %s | %s | EditLoRAs=%d",
+                result["prompt_id"][:8],
+                k2_req.mode,
+                int(m.get("width", 0)),
+                int(m.get("height", 0)),
+                k2_req.aspect_ratio,
+                Path(str(m.get("unet", ""))).stem,
+                len(m.get("injected_edit_loras") or []),
+            )
+            job = self.store.create_job(
+                prompt_id=result["prompt_id"],
+                conversation_id=cid,
+                message_id=mid,
+                aspect_ratio=k2_req.aspect_ratio,
+                duration=0.0,
+                mode=k2_req.mode,
+                attention_preset="krea2_turbo_cfg1",
+                cache_preset="off",
+                batch_index=1,
+                batch_total=1,
+                total_steps=k2_req.steps,
+                workflow=result["workflow"],
+                meta=result["meta"],
+            )
+            await self.broadcast({"type": "job_queued", "job": job})
+            return web.json_response({"jobs": [job], "conversation_id": cid, "message": created_message})
+
         req, attachments = self._request_from_body(body)
         if not req.prompt:
             return web.json_response({"error": "Prompt is required."}, status=400)
@@ -1403,16 +1692,27 @@ class StudioServer:
                 cfg.comfy.default_tae_decoder, discovered["tae_decoders"], "taehv"
             )
         cfg.live_preview.tae_decoder = cfg.comfy.default_tae_decoder
-        return web.json_response({"discovered_models": discovered, "config": cfg.to_dict()})
+        return web.json_response({
+            "discovered_models": discovered,
+            "stacks": self.pipeline.get_stacks_with_readiness(),
+            "config": cfg.to_dict(),
+        })
 
     async def handle_update_settings(self, request: web.Request) -> web.Response:
         body = await request.json()
         cfg = self.pipeline.config
+        if "active_modality" in body and str(body["active_modality"]).lower() in ("video", "image"):
+            cfg.active_modality = str(body["active_modality"]).lower()
+        if "active_video_stack_id" in body and body["active_video_stack_id"]:
+            cfg.active_video_stack_id = str(body["active_video_stack_id"])
+        if "active_image_stack_id" in body and body["active_image_stack_id"]:
+            cfg.active_image_stack_id = str(body["active_image_stack_id"])
         for sec_name, target in (
             ("hardware", cfg.hardware),
             ("attention", cfg.attention),
             ("cf3090", cfg.cf3090),
             ("generation", cfg.generation),
+            ("krea2", cfg.krea2),
             ("live_preview", cfg.live_preview),
             ("ui", cfg.ui),
             ("llm", cfg.llm),
@@ -1505,6 +1805,50 @@ class StudioServer:
                         except (TypeError, ValueError):
                             pass
                         continue
+                    if sec_name == "krea2":
+                        if k == "native_preview_enabled":
+                            setattr(target, k, bool(v))
+                            continue
+                        if k == "native_preview_method":
+                            m = str(v or "auto").lower()
+                            if m in ("auto", "latent2rgb", "taesd", "none"):
+                                setattr(target, k, m)
+                            continue
+                        if k == "native_preview_size":
+                            try:
+                                setattr(target, k, max(128, min(1024, int(v))))
+                            except (TypeError, ValueError):
+                                pass
+                            continue
+                    if sec_name == "comfy":
+                        if k == "ram_profile":
+                            rp = str(v or "auto").lower()
+                            if rp in ("auto", "conservative", "balanced", "performance", "custom"):
+                                setattr(target, k, rp)
+                            continue
+                        if k == "cache_mode":
+                            cm = str(v or "auto").lower()
+                            if cm in ("auto", "ram", "lru", "none"):
+                                setattr(target, k, cm)
+                            continue
+                        if k == "disable_pinned_memory":
+                            pm = str(v or "auto").lower()
+                            if pm in ("auto", "on", "off"):
+                                setattr(target, k, pm)
+                            continue
+                        if k in ("cache_ram_active_gb", "cache_ram_inactive_gb", "vram_headroom_gb"):
+                            try:
+                                cap = 16.0 if k == "vram_headroom_gb" else 512.0
+                                setattr(target, k, round(max(0.0, min(cap, float(v))), 1))
+                            except (TypeError, ValueError):
+                                pass
+                            continue
+                        if k == "cache_lru_size":
+                            try:
+                                setattr(target, k, max(1, min(32, int(v))))
+                            except (TypeError, ValueError):
+                                pass
+                            continue
                     setattr(target, k, v)
         lp_sub = body.get("live_preview") if isinstance(body.get("live_preview"), dict) else {}
         ui_sub = body.get("ui") if isinstance(body.get("ui"), dict) else {}
@@ -1513,7 +1857,342 @@ class StudioServer:
         elif "pip_auto_open" in ui_sub:
             cfg.live_preview.pip_auto_open = bool(cfg.ui.pip_auto_open)
         save_pipeline_config(cfg)
-        return web.json_response({"ok": True, "config": cfg.to_dict()})
+        if isinstance(body.get("comfy"), dict) or any(
+            k in (body.get("krea2") or {}) for k in ("native_preview_enabled", "native_preview_method", "native_preview_size")
+        ):
+            try:
+                write_berth_toml(cfg)
+            except Exception as exc:
+                LOGGER.warning("Failed to refresh berth.toml after settings update: %s", exc)
+        return web.json_response({
+            "ok": True,
+            "config": cfg.to_dict(),
+            "comfy_launch": resolve_comfy_launch_flags(cfg),
+        })
+
+    # ---------- Stacks, Hugging Face Hub & Downloads ----------
+
+    async def handle_list_stacks(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        cfg = self.pipeline.config
+        return web.json_response({
+            "stacks": self.pipeline.get_stacks_with_readiness(),
+            "active_modality": cfg.active_modality,
+            "active_video_stack_id": cfg.active_video_stack_id,
+            "active_image_stack_id": cfg.active_image_stack_id,
+        })
+
+    async def handle_upsert_stack(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        body = await request.json()
+        cfg = self.pipeline.config
+        if not isinstance(body, dict) or not str(body.get("id") or "").strip():
+            return web.json_response({"error": "Stack object with non-empty 'id' is required."}, status=400)
+        stacks = upsert_stack(cfg, self.pipeline.stacks, body)
+        self.pipeline.stacks = stacks
+        if body.get("activate"):
+            mod = str(body.get("modality") or cfg.active_modality).lower()
+            cfg.active_modality = mod if mod in ("video", "image") else cfg.active_modality
+            if cfg.active_modality == "image":
+                cfg.active_image_stack_id = str(body["id"])
+            else:
+                cfg.active_video_stack_id = str(body["id"])
+            save_pipeline_config(cfg)
+        return web.json_response({
+            "ok": True,
+            "stacks": self.pipeline.get_stacks_with_readiness(),
+            "active_modality": cfg.active_modality,
+            "active_video_stack_id": cfg.active_video_stack_id,
+            "active_image_stack_id": cfg.active_image_stack_id,
+        })
+
+    async def handle_patch_stack(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        sid = request.match_info["id"]
+        existing = get_stack(self.pipeline.stacks, sid)
+        if not existing:
+            return web.json_response({"error": f"Stack '{sid}' not found."}, status=404)
+        body = await request.json()
+        updated = dict(existing)
+        for sec in ("components", "loader", "edit_defaults", "defaults"):
+            if isinstance(body.get(sec), dict):
+                merged = dict(updated.get(sec) or {})
+                for k, v in body[sec].items():
+                    if sec == "components" and k == "edit_loras" and isinstance(v, dict):
+                        el = dict(merged.get("edit_loras") or {})
+                        el.update(v)
+                        merged["edit_loras"] = el
+                    else:
+                        merged[k] = v
+                updated[sec] = merged
+        for scalar in ("name", "engine_badge", "est_vram_gib"):
+            if scalar in body:
+                updated[scalar] = body[scalar]
+        self.pipeline.stacks = upsert_stack(self.pipeline.config, self.pipeline.stacks, updated)
+        cfg = self.pipeline.config
+        cfg_dirty = False
+        if body.get("activate"):
+            mod = str(updated.get("modality") or "video")
+            cfg.active_modality = mod
+            if mod == "image":
+                cfg.active_image_stack_id = sid
+            else:
+                cfg.active_video_stack_id = sid
+            cfg_dirty = True
+        if updated.get("adapter") == "minimax_h3" and sid == cfg.active_video_stack_id:
+            comps = updated.get("components") or {}
+            ldr = updated.get("loader") or {}
+            if comps.get("unet"):
+                cfg.comfy.default_unet = str(comps["unet"])
+                cfg_dirty = True
+            if comps.get("clip"):
+                cfg.comfy.default_clip = str(comps["clip"])
+                cfg_dirty = True
+            if comps.get("video_vae"):
+                cfg.comfy.default_video_vae = str(comps["video_vae"])
+                cfg_dirty = True
+            if comps.get("audio_vae"):
+                cfg.comfy.default_audio_vae = str(comps["audio_vae"])
+                cfg_dirty = True
+            if ldr.get("unet_weight_dtype"):
+                cfg.comfy.unet_weight_dtype = str(ldr["unet_weight_dtype"])
+                cfg_dirty = True
+            if ldr.get("compute_dtype"):
+                cfg.comfy.compute_dtype = str(ldr["compute_dtype"])
+                cfg_dirty = True
+            if ldr.get("clip_device"):
+                cfg.comfy.clip_device = str(ldr["clip_device"])
+                cfg_dirty = True
+            if "enable_fp16_accumulation" in ldr:
+                cfg.comfy.enable_fp16_accumulation = bool(ldr["enable_fp16_accumulation"])
+                cfg_dirty = True
+        if cfg_dirty:
+            save_pipeline_config(cfg)
+        return web.json_response({
+            "ok": True,
+            "stack": {**updated, "readiness": evaluate_stack_readiness(updated, cfg.discovered_models or {})},
+            "stacks": self.pipeline.get_stacks_with_readiness(),
+            "active_modality": cfg.active_modality,
+            "active_video_stack_id": cfg.active_video_stack_id,
+            "active_image_stack_id": cfg.active_image_stack_id,
+        })
+
+    async def handle_delete_stack(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        sid = request.match_info["id"]
+        existing = get_stack(self.pipeline.stacks, sid)
+        if not existing:
+            return web.json_response({"error": f"Stack '{sid}' not found."}, status=404)
+        if existing.get("builtin"):
+            return web.json_response({"error": "Built-in stacks cannot be deleted."}, status=400)
+        stacks, deleted = delete_stack(self.pipeline.config, self.pipeline.stacks, sid)
+        self.pipeline.stacks = stacks
+        cfg = self.pipeline.config
+        cfg_dirty = False
+        if cfg.active_image_stack_id == sid:
+            fallback_img = get_active_stack(cfg, stacks, "image")
+            cfg.active_image_stack_id = fallback_img["id"] if fallback_img else ""
+            cfg_dirty = True
+        if cfg.active_video_stack_id == sid:
+            fallback_vid = get_active_stack(cfg, stacks, "video")
+            cfg.active_video_stack_id = fallback_vid["id"] if fallback_vid else ""
+            cfg_dirty = True
+        if cfg_dirty:
+            save_pipeline_config(cfg)
+        return web.json_response({
+            "ok": deleted,
+            "stacks": self.pipeline.get_stacks_with_readiness(),
+            "active_modality": cfg.active_modality,
+            "active_video_stack_id": cfg.active_video_stack_id,
+            "active_image_stack_id": cfg.active_image_stack_id,
+        })
+
+    async def handle_stack_schema(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        sid = request.match_info["id"]
+        st = get_stack(self.pipeline.stacks, sid)
+        if not st:
+            return web.json_response({"error": f"Stack '{sid}' not found."}, status=404)
+        obj_info = None
+        if await self.pipeline.comfy.is_reachable():
+            try:
+                obj_info = await self.pipeline.comfy.get_object_info(
+                    ["KeystoneDiffusionModelLoader", "KeystoneKrea2Edit", "KeystoneKrea2EditOptions"]
+                )
+            except Exception:
+                obj_info = None
+        schema = build_stack_override_schema(st, self.pipeline.config.discovered_models or {}, obj_info)
+        return web.json_response({"schema": schema, "stack": st})
+
+    async def handle_hf_recipes(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        cfg = self.pipeline.config
+        recipes = load_curated_recipes(cfg.discovered_models, cfg.hardware.vram_gib)
+        return web.json_response({"recipes": recipes})
+
+    async def handle_hf_search(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        q = request.query.get("q", "")
+        category = request.query.get("category", "all")
+        limit = int(request.query.get("limit", "20") or 20)
+        try:
+            results = await search_models(q, category=category, limit=limit, token=self._get_hf_token())
+            return web.json_response({"results": results})
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=401)
+        except Exception as exc:
+            return web.json_response({"error": f"Hugging Face search failed: {exc}"}, status=502)
+
+    async def handle_hf_repo(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        repo = request.query.get("repo", "")
+        cfg = self.pipeline.config
+        try:
+            data = await inspect_repo_files(
+                repo,
+                discovered=cfg.discovered_models,
+                gpu_vram_gib=cfg.hardware.vram_gib,
+                token=self._get_hf_token(),
+            )
+            return web.json_response(data)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=401)
+        except FileNotFoundError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except Exception as exc:
+            return web.json_response({"error": f"Failed to inspect repo: {exc}"}, status=502)
+
+    async def handle_hf_token_status(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        return web.json_response(self._hf_token_status())
+
+    async def handle_hf_token_set(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=True):
+            return deny
+        body = await request.json()
+        token = str(body.get("token") or "").strip()
+        if not token:
+            return web.json_response({"error": "Token is required."}, status=400)
+        try:
+            self.store.set_secret("hf_token", token)
+        except VaultLockedError as exc:
+            return web.json_response({"error": str(exc)}, status=423)
+        return web.json_response({"ok": True, "hf_token": self._hf_token_status()})
+
+    async def handle_hf_token_delete(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=True):
+            return deny
+        self.store.delete_secret("hf_token")
+        return web.json_response({"ok": True, "hf_token": self._hf_token_status()})
+
+    async def handle_list_downloads(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        return web.json_response({"downloads": self.downloads.list_jobs()})
+
+    async def handle_enqueue_download(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        body = await request.json()
+        repo_id = str(body.get("repo_id") or "").strip()
+        repo_path = str(body.get("repo_path") or "").strip()
+        subdir = str(body.get("subdir") or "diffusion_models").strip()
+        if not repo_id or not repo_path:
+            return web.json_response({"error": "repo_id and repo_path are required."}, status=400)
+        job = await self.downloads.enqueue(
+            repo_id=repo_id,
+            repo_path=repo_path,
+            subdir=subdir,
+            filename=body.get("filename"),
+            url=body.get("url"),
+            expected_sha256=str(body.get("sha256") or ""),
+            expected_size=int(body.get("size_bytes") or 0),
+            bind_stack_id=body.get("bind_stack_id"),
+            bind_slot=body.get("bind_slot"),
+        )
+        return web.json_response({"ok": True, "download": job})
+
+    async def handle_enqueue_recipe(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        body = await request.json()
+        recipe_id = str(body.get("recipe_id") or "").strip()
+        rank = str(body.get("rank") or self.pipeline.config.krea2.preferred_lora_rank or "full").lower()
+        selected_filenames = set(body.get("filenames") or [])
+        cfg = self.pipeline.config
+        recipes = load_curated_recipes(cfg.discovered_models, cfg.hardware.vram_gib)
+        rec = next((r for r in recipes if r.get("id") == recipe_id), None)
+        if not rec:
+            return web.json_response({"error": f"Recipe '{recipe_id}' not found."}, status=404)
+
+        stack_tmpl = rec.get("stack_template")
+        target_stack_id = str(body.get("bind_stack_id") or (stack_tmpl or {}).get("id") or "")
+        if stack_tmpl and body.get("register_stack", True) and not get_stack(self.pipeline.stacks, target_stack_id):
+            new_stack = {
+                **stack_tmpl,
+                "est_vram_gib": rec.get("est_vram_gib", 16.5),
+                "components": {},
+                "loader": {"unet_weight_dtype": "default", "compute_dtype": "bf16", "clip_device": "default", "enable_fp16_accumulation": True},
+            }
+            self.pipeline.stacks = upsert_stack(cfg, self.pipeline.stacks, new_stack)
+
+        enqueued = []
+        for f in rec.get("files") or []:
+            fname = str(f.get("filename") or "")
+            if selected_filenames and fname not in selected_filenames:
+                continue
+            if not selected_filenames:
+                if f.get("installed"):
+                    continue
+                if f.get("rank") and f.get("rank") != rank and f.get("slot") != "edit_loras.identity_v1_2":
+                    continue
+            dl = await self.downloads.enqueue(
+                repo_id=str(rec.get("repo") or ""),
+                repo_path=str(f.get("repo_path") or ""),
+                subdir=str(f.get("subdir") or "diffusion_models"),
+                filename=fname,
+                url=str(f.get("url") or ""),
+                expected_size=int(float(f.get("size_gb") or 0) * (1024 ** 3)),
+                bind_stack_id=target_stack_id or cfg.active_image_stack_id,
+                bind_slot=str(f.get("slot") or ""),
+            )
+            enqueued.append(dl)
+        return web.json_response({"ok": True, "downloads": enqueued, "stacks": self.pipeline.get_stacks_with_readiness()})
+
+    async def handle_pause_download(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        job = await self.downloads.pause(request.match_info["id"])
+        if not job:
+            return web.json_response({"error": "Download not found."}, status=404)
+        return web.json_response({"ok": True, "download": job})
+
+    async def handle_resume_download(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        job = await self.downloads.resume(request.match_info["id"])
+        if not job:
+            return web.json_response({"error": "Download not found."}, status=404)
+        return web.json_response({"ok": True, "download": job})
+
+    async def handle_cancel_download(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        job = await self.downloads.cancel(request.match_info["id"])
+        if not job:
+            return web.json_response({"error": "Download not found."}, status=404)
+        return web.json_response({"ok": True, "download": job})
 
     async def handle_get_settings(self, request: web.Request) -> web.Response:
         if deny := self._check_stream_access(request, require_unlocked=False):
@@ -1765,6 +2444,23 @@ def create_app(
     app.router.add_post("/api/berth/park-comfy", srv.handle_berth_park_comfy)
     app.router.add_post("/api/berth/stop-llm", srv.handle_berth_stop_llm)
     app.router.add_get("/api/models", srv.handle_refresh_models)
+    app.router.add_get("/api/stacks", srv.handle_list_stacks)
+    app.router.add_post("/api/stacks", srv.handle_upsert_stack)
+    app.router.add_patch("/api/stacks/{id}", srv.handle_patch_stack)
+    app.router.add_delete("/api/stacks/{id}", srv.handle_delete_stack)
+    app.router.add_get("/api/stacks/{id}/schema", srv.handle_stack_schema)
+    app.router.add_get("/api/hf/recipes", srv.handle_hf_recipes)
+    app.router.add_get("/api/hf/search", srv.handle_hf_search)
+    app.router.add_get("/api/hf/repo", srv.handle_hf_repo)
+    app.router.add_get("/api/hf/token", srv.handle_hf_token_status)
+    app.router.add_post("/api/hf/token", srv.handle_hf_token_set)
+    app.router.add_delete("/api/hf/token", srv.handle_hf_token_delete)
+    app.router.add_get("/api/downloads", srv.handle_list_downloads)
+    app.router.add_post("/api/downloads", srv.handle_enqueue_download)
+    app.router.add_post("/api/downloads/recipe", srv.handle_enqueue_recipe)
+    app.router.add_post("/api/downloads/{id}/pause", srv.handle_pause_download)
+    app.router.add_post("/api/downloads/{id}/resume", srv.handle_resume_download)
+    app.router.add_post("/api/downloads/{id}/cancel", srv.handle_cancel_download)
     app.router.add_get("/api/fs/browse", srv.handle_fs_browse)
     app.router.add_post("/api/model-stores", srv.handle_update_model_stores)
     app.router.add_post("/api/llm/apply", srv.handle_apply_llm)
@@ -1789,6 +2485,7 @@ def create_app(
                 await srv._telemetry_task
             except asyncio.CancelledError:
                 pass
+        await srv.downloads.close()
         await pipe.close()
         st.close()
 

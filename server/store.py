@@ -124,6 +124,12 @@ class StudioStore:
                 finished_at REAL NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS secrets (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_jobs_prompt ON jobs(prompt_id);
             CREATE INDEX IF NOT EXISTS idx_jobs_conv ON jobs(conversation_id, created_at);
@@ -144,13 +150,15 @@ class StudioStore:
             ("messages", ("content", "reasoning", "h3_meta_json", "attachments_json", "metrics_json")),
             ("jobs", ("workflow_json", "meta_json", "outputs_json", "error")),
             ("attachments", ("filename",)),
+            ("secrets", ("value",)),
         )
         migrated_fields = 0
         for table, columns in specs:
+            id_col = "key" if table == "secrets" else "id"
             col_sql = ", ".join(columns)
-            rows = self._conn.execute(f"SELECT id, {col_sql} FROM {table}").fetchall()
+            rows = self._conn.execute(f"SELECT {id_col} AS row_id, {col_sql} FROM {table}").fetchall()
             for r in rows:
-                row_id = str(r["id"])
+                row_id = str(r["row_id"])
                 updates: dict[str, str] = {}
                 for col in columns:
                     val = r[col]
@@ -159,7 +167,7 @@ class StudioStore:
                         migrated_fields += 1
                 if updates:
                     set_sql = ", ".join(f"{k} = ?" for k in updates)
-                    self._conn.execute(f"UPDATE {table} SET {set_sql} WHERE id = ?", (*updates.values(), row_id))
+                    self._conn.execute(f"UPDATE {table} SET {set_sql} WHERE {id_col} = ?", (*updates.values(), row_id))
         if migrated_fields > 0:
             self._conn.commit()
             # Truncate WAL and rebuild database file so zero plaintext pages linger on disk
@@ -177,13 +185,15 @@ class StudioStore:
             ("messages", ("content", "reasoning", "h3_meta_json", "attachments_json", "metrics_json")),
             ("jobs", ("workflow_json", "meta_json", "outputs_json", "error")),
             ("attachments", ("filename",)),
+            ("secrets", ("value",)),
         )
         reencrypted = 0
         for table, columns in specs:
+            id_col = "key" if table == "secrets" else "id"
             col_sql = ", ".join(columns)
-            rows = self._conn.execute(f"SELECT id, {col_sql} FROM {table}").fetchall()
+            rows = self._conn.execute(f"SELECT {id_col} AS row_id, {col_sql} FROM {table}").fetchall()
             for r in rows:
-                row_id = str(r["id"])
+                row_id = str(r["row_id"])
                 updates: dict[str, str] = {}
                 for col in columns:
                     val = r[col]
@@ -193,7 +203,7 @@ class StudioStore:
                         reencrypted += 1
                 if updates:
                     set_sql = ", ".join(f"{k} = ?" for k in updates)
-                    self._conn.execute(f"UPDATE {table} SET {set_sql} WHERE id = ?", (*updates.values(), row_id))
+                    self._conn.execute(f"UPDATE {table} SET {set_sql} WHERE {id_col} = ?", (*updates.values(), row_id))
         if reencrypted > 0:
             self._conn.commit()
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -574,3 +584,45 @@ class StudioStore:
         self._conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", (*updates.values(), jid))
         self._conn.commit()
         return self.get_job(jid)
+
+    # ---------- Encrypted Secrets (e.g. HF_TOKEN) ----------
+
+    def set_secret(self, key: str, plaintext: str) -> None:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            raise ValueError("Secret key is required.")
+        if not plaintext:
+            self.delete_secret(clean_key)
+            return
+        enc_val = self._enc("secrets", clean_key, "value", plaintext)
+        now = time.time()
+        self._conn.execute(
+            """INSERT INTO secrets (key, value, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
+            (clean_key, enc_val, now),
+        )
+        self._conn.commit()
+        self._enforce_file_perms()
+
+    def get_secret(self, key: str) -> str | None:
+        clean_key = str(key or "").strip()
+        row = self._conn.execute("SELECT value FROM secrets WHERE key = ?", (clean_key,)).fetchone()
+        if not row:
+            return None
+        return self._dec("secrets", clean_key, "value", str(row["value"] or ""))
+
+    def delete_secret(self, key: str) -> bool:
+        cur = self._conn.execute("DELETE FROM secrets WHERE key = ?", (str(key or "").strip(),))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def has_secret(self, key: str) -> dict[str, Any]:
+        clean_key = str(key or "").strip()
+        row = self._conn.execute("SELECT value, updated_at FROM secrets WHERE key = ?", (clean_key,)).fetchone()
+        if not row:
+            return {"configured": False, "hint": ""}
+        if not self.vault.is_unlocked:
+            raise VaultLockedError("Vault is locked.")
+        pt = self._dec("secrets", clean_key, "value", str(row["value"] or ""))
+        hint = f"{pt[:5]}…{pt[-4:]}" if len(pt) > 10 else "••••"
+        return {"configured": bool(pt), "hint": hint, "updated_at": float(row["updated_at"])}
