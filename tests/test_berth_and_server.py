@@ -421,3 +421,99 @@ def test_llm_switch_restarts_daemon_not_just_gateway(tmp_path):
             old.kill()
         except Exception:
             pass
+
+
+def test_start_stack_watchdog_does_not_fire_while_parent_alive(tmp_path):
+    """Watchdog in start_stack.sh must keep FD 0 attached to the exec 9> pipe, never
+    to an inline heredoc (which would hit immediate EOF and kill berthd at t=0.8s)."""
+    import subprocess
+    import sys
+    import time
+
+    script_txt = (STUDIO_ROOT / "scripts" / "start_stack.sh").read_text(encoding="utf-8")
+    assert 'exec 9> >("$VENV_PY" -u -c "$WD_PY_CODE"' in script_txt
+    for line in script_txt.splitlines():
+        if "exec 9>" in line:
+            assert "<<'WD_PY'" not in line
+
+    start_tok = 'WD_PY_CODE="$(cat <<\'WD_PY\'\n'
+    end_tok = "\nWD_PY\n)\""
+    i0 = script_txt.index(start_tok) + len(start_tok)
+    i1 = script_txt.index(end_tok, i0)
+    wd_py_code = script_txt[i0:i1]
+
+    marker = tmp_path / "stopped.marker"
+    early_marker = tmp_path / "early.marker"
+    wd_pid_file = tmp_path / "watchdog.pid"
+    wd_log = tmp_path / "watchdog.log"
+    stop_script = tmp_path / "fake_stop.sh"
+    stop_script.write_text(f"#!/usr/bin/env bash\ntouch {str(marker)!r}\n", encoding="utf-8")
+    stop_script.chmod(0o755)
+
+    bash_script = f"""set -euo pipefail
+exec 9> >({sys.executable!r} -u -c "$WD_PY_CODE" {str(stop_script)!r} {str(wd_pid_file)!r} "$$" {str(wd_log)!r})
+sleep 1.5
+if [ -e {str(marker)!r} ]; then
+  touch {str(early_marker)!r}
+fi
+exec 9>&-
+"""
+    import os
+    env = dict(os.environ, WD_PY_CODE=wd_py_code)
+    proc = subprocess.run(["bash", "-c", bash_script], env=env, capture_output=True, text=True, check=True)
+    assert proc.returncode == 0
+    assert not early_marker.exists(), "Watchdog fired spuriously while parent was still alive!"
+
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline and not marker.exists():
+        time.sleep(0.1)
+    assert marker.is_file(), "Watchdog did not run stop_script after pipe close & parent exit"
+
+
+def test_reload_llm_engine_revives_missing_daemon_when_gateway_managed(tmp_path):
+    """When berth-gateway is managed/alive without a berth-daemon pidfile, reload_llm_engine
+    must start berth-daemon alongside restarting the gateway so leases stay protected."""
+    import os
+    import shutil
+    import subprocess
+
+    from pipeline.berth import BerthClient
+
+    state = tmp_path / "state"
+    (state / "pids").mkdir(parents=True)
+    (state / "logs").mkdir(parents=True)
+
+    fake = tmp_path / "fake-berth"
+    fake.write_text('#!/bin/sh\nif [ "$1" = "status" ]; then echo "{}"; fi\nexit 0\n')
+    fake.chmod(0o755)
+
+    sleep_bin = shutil.which("sleep") or "/bin/sleep"
+    gw_sleeper = tmp_path / "berth-gateway-sleeper"
+    os.symlink(sleep_bin, gw_sleeper)
+    gw = subprocess.Popen([str(gw_sleeper), "60"])
+    try:
+        (state / "pids" / "berth-gateway.pid").write_text(f"{gw.pid}\n")
+        assert not (state / "pids" / "berth-daemon.pid").exists()
+
+        cfg = load_pipeline_config(tmp_path / "nonexistent.json")
+        cfg.state_dir = str(state)
+        cfg.berth.berth_bin = str(fake)
+        cfg.berth.config_file = str(tmp_path / "berth.toml")
+        cfg.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        client = BerthClient(cfg)
+
+        async def _run():
+            try:
+                return await client.reload_llm_engine()
+            finally:
+                await client.close()
+
+        res = asyncio.run(_run())
+        assert res["ok"] is True
+        assert res["daemon_reloaded"] is True
+        assert (state / "pids" / "berth-daemon.pid").is_file()
+    finally:
+        try:
+            gw.kill()
+        except Exception:
+            pass

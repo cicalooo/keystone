@@ -700,7 +700,13 @@ class BerthClient:
             return None
         return pid
 
-    async def _restart_berth_proc(self, name: str, args: list[str]) -> int | None:
+    async def _restart_berth_proc(
+        self,
+        name: str,
+        args: list[str],
+        *,
+        allow_start: bool = False,
+    ) -> int | None:
         """SIGTERM the pidfile-owned berth proc, then spawn a fresh one on the current toml.
 
         Returns the new pid, or None when there is nothing safe to restart. Never kills
@@ -728,7 +734,7 @@ class BerthClient:
                         pass
             except OSError:
                 pass
-        elif not pid_file.is_file():
+        elif not allow_start and not pid_file.is_file():
             return None
         try:
             log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -761,7 +767,16 @@ class BerthClient:
         daemon_reloaded = False
         gw_reloaded = False
         if ok:
-            if await self._restart_berth_proc("berth-daemon", ["daemon", "-config", str(toml_path)]) is not None:
+            gateway_pid_file = Path(self.pipeline_config.state_dir) / "pids" / "berth-gateway.pid"
+            gateway_managed = gateway_pid_file.is_file() or await self.is_gateway_reachable()
+            if (
+                await self._restart_berth_proc(
+                    "berth-daemon",
+                    ["daemon", "-config", str(toml_path)],
+                    allow_start=gateway_managed,
+                )
+                is not None
+            ):
                 for _ in range(10):
                     if await self.query_berth_cli_status() is not None:
                         daemon_reloaded = True
@@ -913,7 +928,21 @@ class BerthClient:
         """Ensure LLM releases VRAM before ComfyUI starts MiniMax H3 generation."""
         async with self._turn_lock:
             if await self.is_gateway_reachable():
-                if not await self._engine_holds_active_lease(self.config.comfy_engine_name):
+                cli_status = await self.query_berth_cli_status()
+                daemon_up = isinstance(cli_status, dict)
+                if not daemon_up:
+                    LOGGER.error(
+                        "Berth gateway is reachable but berthd is unreachable — GPU leases are UNPROTECTED "
+                        "and llama-server may still hold VRAM! Restart stack cleanly with stop_stack.sh --all && start_stack.sh."
+                    )
+                    holds_lease = False
+                else:
+                    holds_lease = any(
+                        (lease.get("engine") or lease.get("as") or lease.get("name") or "") == self.config.comfy_engine_name
+                        and (lease.get("state") or "") == "active"
+                        for lease in (cli_status.get("leases") or [])
+                    )
+                if not holds_lease:
                     sess = await self._get_session()
                     try:
                         async with sess.post(
@@ -926,7 +955,11 @@ class BerthClient:
                     except Exception as exc:
                         LOGGER.warning("Berth switch to comfyui failed: %s", exc)
                 self._active_holder = self.config.comfy_engine_name
-                return {"mode": "berth_gateway", "comfy_url": self.config.comfyui_proxy_url}
+                return {
+                    "mode": "berth_gateway",
+                    "comfy_url": self.config.comfyui_proxy_url,
+                    "berth_daemon_up": daemon_up,
+                }
 
             await self.stop_managed_llm()
             wait_res = await self.wait_vram_free(min_free_gib=18.5, timeout_s=12.0)

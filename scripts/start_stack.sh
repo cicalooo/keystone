@@ -119,8 +119,10 @@ trap cleanup EXIT INT TERM HUP
 # Detached pipe-backed watchdog: if start_stack.sh is force-killed (SIGKILL on
 # abrupt terminal close) and cleanup() never runs, pipe EOF / parent death
 # triggers stop_stack.sh --all --fast automatically.
-exec 9> >("$VENV_PY" -u - "$KEYSTONE_DIR/scripts/stop_stack.sh" "$PID_DIR/watchdog.pid" "$$" "$LOG_DIR/watchdog.log" <<'WD_PY'
-import os, selectors, signal, subprocess, sys, time
+# IMPORTANT: pass code via -c so FD 0 stays attached to the exec 9> >(...) pipe
+# (a heredoc on the same command replaces FD 0 and triggers immediate EOF teardown).
+WD_PY_CODE="$(cat <<'WD_PY'
+import os, selectors, signal, stat, subprocess, sys, time
 
 os.setsid()
 for sig in (signal.SIGHUP, signal.SIGPIPE, signal.SIGINT):
@@ -140,15 +142,20 @@ def parent_alive(pid: int) -> bool:
     except OSError:
         return False
 
-sel = selectors.DefaultSelector()
-sel.register(0, selectors.EVENT_READ)
+is_pipe = stat.S_ISFIFO(os.fstat(0).st_mode)
+sel = selectors.DefaultSelector() if is_pipe else None
+if sel is not None:
+    sel.register(0, selectors.EVENT_READ)
 try:
     while True:
-        events = sel.select(timeout=0.5)
-        if events:
-            data = os.read(0, 64)
-            if not data:
-                break
+        if sel is not None:
+            events = sel.select(timeout=0.5)
+            if events:
+                data = os.read(0, 64)
+                if not data:
+                    break
+        else:
+            time.sleep(0.5)
         if not parent_alive(parent_pid):
             break
     time.sleep(0.8)
@@ -160,17 +167,28 @@ try:
         with open(log_path, "ab") as lf:
             subprocess.run([stop_script, "--all", "--fast"], stdout=lf, stderr=lf, check=False)
 finally:
-    sel.close()
+    if sel is not None:
+        sel.close()
 WD_PY
-)
+)"
+exec 9> >("$VENV_PY" -u -c "$WD_PY_CODE" "$KEYSTONE_DIR/scripts/stop_stack.sh" "$PID_DIR/watchdog.pid" "$$" "$LOG_DIR/watchdog.log")
 
+BERTH_SOCK="${BERTH_SOCKET:-/run/user/$(id -u)/berth.sock}"
 if [ -x "$BERTH_BIN" ]; then
   if pgrep -u "$USER" -f "berth daemon" >/dev/null 2>&1; then
     BERTH_D_STATE="running"
   else
     "$BERTH_BIN" daemon -config "$BERTH_CFG" 9>&- >"$LOG_DIR/berth-daemon.log" 2>&1 &
-    register_pid "berth-daemon" "$!"
-    sleep 0.8
+    BERTH_D_PID="$!"
+    register_pid "berth-daemon" "$BERTH_D_PID"
+    for _ in $(seq 1 50); do
+      [ -S "$BERTH_SOCK" ] && break
+      kill -0 "$BERTH_D_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    if [ ! -S "$BERTH_SOCK" ]; then
+      echo "[keystone] WARNING: berth-daemon did not create $BERTH_SOCK — GPU leases will be UNPROTECTED; check $LOG_DIR/berth-daemon.log" >&2
+    fi
     BERTH_D_STATE="started"
   fi
 
