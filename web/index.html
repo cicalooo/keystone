@@ -26,6 +26,9 @@
         <button class="tab-btn" data-tab="berth" role="tab">
           <span class="dot dot-amber" id="dot-berth"></span> Berth
         </button>
+        <button class="tab-btn" data-tab="models" role="tab">
+          <span class="icon">◫</span> Models
+        </button>
       </nav>
 
       <div class="topbar-telemetry">
@@ -56,6 +59,10 @@
           <span id="vault-btn-label">Vault</span>
         </button>
         <button class="stop-btn" id="btn-global-stop" title="Stop active LLM generation or ComfyUI render">■</button>
+        <button class="transfer-pill hidden" id="btn-transfer-pill" title="Active Hugging Face downloads — click to view Transfers">
+          <span class="dot dot-amber"></span>
+          <span id="transfer-pill-text">↓ 0%</span>
+        </button>
         <button class="queue-btn" id="btn-queue-drawer" title="Show ComfyUI & Berth job queue">
           <span>≡ Queue</span>
           <span class="queue-badge" id="queue-count">0</span>
@@ -135,86 +142,102 @@
               </div>
             </div>
 
-            <!-- Flyout 1: Models, Loader Precision & ComfyUI Folders -->
-            <div class="pipe-flyout hidden" id="flyout-models" role="dialog" aria-label="Model Selections & Folders">
+            <!-- Flyout 1: Slim Model Stack Switcher & Collapsible Stack Overrides -->
+            <div class="pipe-flyout hidden" id="flyout-models" role="dialog" aria-label="Model Stacks & Overrides">
               <div class="pipe-drawer-head">
-                <strong>Models &amp; Loader</strong>
+                <strong>Model Stacks</strong>
                 <span class="pipe-drawer-note" id="comfy-store-summary"></span>
-                <button type="button" class="mini-action" id="btn-refresh-models" title="Rescan configured model store folders">↻ Rescan</button>
+                <button type="button" class="mini-action" id="btn-refresh-models" title="Rescan configured model store folders">↻</button>
               </div>
 
-              <div class="tuning-grid flyout-form-grid">
-                <label class="tune-field">
-                  <span>Mode</span>
-                  <select id="pipe-mode">
-                    <option value="REF2VA">REF2VA</option>
-                    <option value="I2VA">I2VA</option>
-                    <option value="T2VA">T2VA</option>
-                    <option value="V2V_GUIDE">V2V_GUIDE</option>
-                  </select>
-                </label>
-                <label class="tune-field tune-field-wide">
-                  <span>UNET</span>
-                  <select id="pipe-unet"></select>
-                </label>
-                <label class="tune-field tune-field-wide">
-                  <span>CLIP</span>
-                  <select id="pipe-clip"></select>
-                </label>
-                <label class="tune-field tune-field-wide">
-                  <span>Video VAE</span>
-                  <select id="pipe-vvae"></select>
-                </label>
-                <label class="tune-field tune-field-wide">
-                  <span>Audio VAE</span>
-                  <select id="pipe-avae"></select>
-                </label>
+              <div class="stack-switcher-toolbar">
+                <div class="chat-display-seg" id="stack-modality-filter" role="group" aria-label="Filter stacks by modality">
+                  <button type="button" class="chat-display-btn active" data-stack-filter="all">All</button>
+                  <button type="button" class="chat-display-btn" data-stack-filter="video">Video</button>
+                  <button type="button" class="chat-display-btn" data-stack-filter="image">Image</button>
+                </div>
+                <input type="text" id="stack-search-input" class="stack-search-input" placeholder="Filter stacks..." autocomplete="off" />
               </div>
 
-              <div class="tuning-grid tuning-sampler-row">
-                <label class="tune-field">
-                  <span>UNET Dtype</span>
-                  <select id="pipe-unet-dtype">
-                    <option value="default">default</option>
-                    <option value="fp8_e4m3fn">fp8_e4m3fn</option>
-                    <option value="fp8_e4m3fn_fast">fp8_e4m3fn_fast</option>
-                    <option value="fp8_e5m2">fp8_e5m2</option>
-                    <option value="fp16">fp16</option>
-                    <option value="bf16">bf16</option>
-                    <option value="fp32">fp32</option>
-                  </select>
-                </label>
-                <label class="tune-field" title="KeystoneDiffusionModelLoader compute_dtype">
-                  <span>Compute Dtype</span>
-                  <select id="pipe-compute-dtype">
-                    <option value="default">default</option>
-                    <option value="fp16">fp16</option>
-                    <option value="bf16">bf16</option>
-                    <option value="fp32">fp32</option>
-                  </select>
-                </label>
-                <label class="tune-field">
-                  <span>CLIP Device</span>
-                  <select id="pipe-clip-device">
-                    <option value="default">default</option>
-                    <option value="cpu">cpu</option>
-                  </select>
-                </label>
-                <label class="tune-check" title="KeystoneDiffusionModelLoader enable_fp16_accumulation (also syncs CurveAttn/SmallBig disable_fp16_accum)">
-                  <input type="checkbox" id="pipe-fp16-accum" />
-                  FP16 Accumulation
-                </label>
-              </div>
+              <div class="stack-cards-list" id="flyout-stack-cards"></div>
 
-              <div class="flyout-subsection">
-                <div class="section-head-row">
-                  <strong>ComfyUI Model Store Folders</strong>
-                  <div class="inline-actions">
-                    <button type="button" class="mini-action" id="btn-add-comfy-dir">Browse &amp; Add Folder…</button>
-                    <button type="button" class="mini-action" id="btn-rescan-stores">↻ Rescan &amp; Hot-Reload</button>
+              <details class="stack-overrides-drawer" id="stack-overrides-drawer">
+                <summary>Stack Overrides <span class="muted" id="stack-override-summary"></span></summary>
+                <div class="stack-overrides-body">
+                  <!-- Dynamic schema overrides (Krea 2 / H3) -->
+                  <div class="tuning-grid flyout-form-grid hidden" id="stack-schema-overrides"></div>
+
+                  <!-- Classic H3 explicit selectors (shown for video stacks) -->
+                  <div id="h3-explicit-overrides">
+                    <div class="tuning-grid flyout-form-grid">
+                      <label class="tune-field">
+                        <span>Mode</span>
+                        <select id="pipe-mode">
+                          <option value="REF2VA">REF2VA</option>
+                          <option value="I2VA">I2VA</option>
+                          <option value="T2VA">T2VA</option>
+                          <option value="V2V_GUIDE">V2V_GUIDE</option>
+                        </select>
+                      </label>
+                      <label class="tune-field tune-field-wide">
+                        <span>UNET</span>
+                        <select id="pipe-unet"></select>
+                      </label>
+                      <label class="tune-field tune-field-wide">
+                        <span>CLIP</span>
+                        <select id="pipe-clip"></select>
+                      </label>
+                      <label class="tune-field tune-field-wide">
+                        <span>Video VAE</span>
+                        <select id="pipe-vvae"></select>
+                      </label>
+                      <label class="tune-field tune-field-wide">
+                        <span>Audio VAE</span>
+                        <select id="pipe-avae"></select>
+                      </label>
+                    </div>
+
+                    <div class="tuning-grid tuning-sampler-row">
+                      <label class="tune-field">
+                        <span>UNET Dtype</span>
+                        <select id="pipe-unet-dtype">
+                          <option value="default">default</option>
+                          <option value="fp8_e4m3fn">fp8_e4m3fn</option>
+                          <option value="fp8_e4m3fn_fast">fp8_e4m3fn_fast</option>
+                          <option value="fp8_e5m2">fp8_e5m2</option>
+                          <option value="fp16">fp16</option>
+                          <option value="bf16">bf16</option>
+                          <option value="fp32">fp32</option>
+                        </select>
+                      </label>
+                      <label class="tune-field" title="KeystoneDiffusionModelLoader compute_dtype">
+                        <span>Compute Dtype</span>
+                        <select id="pipe-compute-dtype">
+                          <option value="default">default</option>
+                          <option value="fp16">fp16</option>
+                          <option value="bf16">bf16</option>
+                          <option value="fp32">fp32</option>
+                        </select>
+                      </label>
+                      <label class="tune-field">
+                        <span>CLIP Device</span>
+                        <select id="pipe-clip-device">
+                          <option value="default">default</option>
+                          <option value="cpu">cpu</option>
+                        </select>
+                      </label>
+                      <label class="tune-check" title="KeystoneDiffusionModelLoader enable_fp16_accumulation (also syncs CurveAttn/SmallBig disable_fp16_accum)">
+                        <input type="checkbox" id="pipe-fp16-accum" />
+                        FP16 Accumulation
+                      </label>
+                    </div>
                   </div>
                 </div>
-                <div class="dir-list" id="comfy-dirs-list"></div>
+              </details>
+
+              <div class="flyout-footer">
+                <button type="button" class="mini-action" id="btn-flyout-search-hf">+ Search Hugging Face</button>
+                <button type="button" class="create-btn btn-sm" id="btn-open-model-hub">Open Model Hub</button>
               </div>
             </div>
 
@@ -418,10 +441,14 @@
                   <span>Steps</span>
                   <input type="number" min="1" max="50" step="1" id="pipe-steps" />
                 </label>
-                <label class="tune-field">
+                <label class="tune-field" id="wrap-pipe-cfg">
                   <span>CFG</span>
                   <input type="number" step="0.5" min="1" max="8" id="pipe-cfg" />
                 </label>
+                <div class="tune-field hidden" id="wrap-krea2-cfg-lock" title="Krea 2 Turbo runs locked at CFG 1.0">
+                  <span>CFG</span>
+                  <span class="cfg-lock-pill">1.0 (Turbo Locked)</span>
+                </div>
                 <label class="tune-field">
                   <span>Megapixels</span>
                   <input type="number" step="0.1" min="0.1" max="2.0" id="pipe-mp" />
@@ -553,6 +580,7 @@
 
           <!-- Flexible 2-Row Composer Dock -->
           <div class="composer-wrap" id="drop-zone">
+            <div class="missing-lora-banner hidden" id="missing-lora-banner"></div>
             <div class="attachment-strip" id="attachment-strip"></div>
             <div class="aspect-flyout hidden" id="aspect-flyout" role="dialog" aria-label="Aspect Ratio"></div>
             <div class="composer-bar">
@@ -561,11 +589,23 @@
               </div>
               <div class="composer-controls-row">
                 <div class="composer-left">
+                  <div class="chat-display-seg" id="modality-seg" role="group" aria-label="Generation Modality" title="Switch between MiniMax H3 Video and Krea 2 Turbo Image">
+                    <button type="button" class="chat-display-btn active" data-modality="video">Video</button>
+                    <button type="button" class="chat-display-btn" data-modality="image">Image</button>
+                  </div>
                   <input type="file" id="file-input" multiple accept="image/*,video/*,audio/*" hidden />
                   <button type="button" class="pill-toggle media-attach-btn" id="btn-attach" title="Attach reference images, videos, or audio">
                     <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="15" height="14" rx="2"/><circle cx="8.5" cy="9" r="1.4"/><path d="M18 10l4-2.5v9L18 14"/><path d="M3 15l4.5-4.5 5 5"/></svg>
                     <span>Media</span>
                   </button>
+                  <select class="preset-select hidden" id="krea2-profile-select" title="Krea 2 Turbo mode & Edit LoRA profile">
+                    <option value="t2i">T2I (No Edit LoRA)</option>
+                    <option value="identity_v2_restage">Edit · Identity V2 Restage</option>
+                    <option value="identity_v2_facelock">Edit · Identity V2 Face-Lock</option>
+                    <option value="general_v2">Edit · General Edit V2</option>
+                    <option value="identity_v1_2">Edit · Identity V1.2</option>
+                    <option value="hybrid_v2">Edit · Hybrid V2 (0.6/0.6)</option>
+                  </select>
                   <select class="preset-select" id="preset-select" title="Prompt enhancement contract"></select>
                 </div>
 
@@ -583,6 +623,10 @@
                     <input type="number" id="composer-duration" min="0.5" max="150" step="0.5" value="8" />
                     <span class="dur-unit">s</span>
                     <span class="duration-grid-hint" id="duration-grid-hint">192f</span>
+                  </label>
+                  <label class="composer-num-pill wheel-pill hidden" id="batch-pill-wrap" title="Image batch count (1–4)">
+                    <input type="number" id="composer-batch" min="1" max="4" step="1" value="1" />
+                    <span class="dur-unit">×</span>
                   </label>
                   <div class="composer-seed-pill wheel-pill" id="seed-pill-wrap" title="Seed (0 fixed default, -1 = random · scroll to step)">
                     <button type="button" class="seed-lock-toggle" id="btn-seed-lock" title="Toggle fixed seed / random (-1)">🔒</button>
@@ -644,6 +688,93 @@
             </div>
           </div>
         </section>
+
+        <!-- TAB: MODELS HUB -->
+        <section class="tab-panel" id="panel-models">
+          <div class="models-hub" id="models-hub">
+            <div class="berth-header">
+              <div>
+                <h2 class="section-title">Model Stacks, Hugging Face Hub &amp; Storage</h2>
+                <p class="muted">Manage Video/Image stacks, fetch verified Krea 2 Turbo &amp; Kredit Edit LoRA weights, and inspect resumable downloads.</p>
+              </div>
+              <div class="toolbar-actions">
+                <div class="chat-display-seg" id="hub-subtab-seg" role="tablist">
+                  <button type="button" class="chat-display-btn active" data-hub-tab="installed">Installed</button>
+                  <button type="button" class="chat-display-btn" data-hub-tab="hf">Hugging Face</button>
+                  <button type="button" class="chat-display-btn" data-hub-tab="transfers">Transfers &amp; Storage</button>
+                </div>
+                <button type="button" class="pill-btn" id="btn-hub-rescan">↻ Rescan</button>
+              </div>
+            </div>
+
+            <!-- Sub-tab: Installed Stacks & Weights -->
+            <div class="hub-pane" id="hub-pane-installed">
+              <div class="section-head-row">
+                <div>
+                  <strong>Configured Model Stacks</strong>
+                  <span class="muted" style="font-size:12px;margin-left:8px;">Switch, customize weights &amp; defaults, or create custom Video / Image stacks.</span>
+                </div>
+                <div class="inline-actions">
+                  <button type="button" class="create-btn btn-sm" id="btn-new-stack">+ New Stack</button>
+                </div>
+              </div>
+              <div class="hub-installed-grid" id="hub-installed-grid"></div>
+            </div>
+
+            <!-- Sub-tab: Hugging Face Hub & Curated Recipes -->
+            <div class="hub-pane hidden" id="hub-pane-hf">
+              <div class="hf-token-strip">
+                <div class="hf-token-strip-info">
+                  <span class="hf-token-label">HF Token (Vault):</span>
+                  <span class="muted" id="hf-token-status-text">Not configured</span>
+                </div>
+                <button type="button" class="mini-action" id="btn-hf-token-settings">Manage HF Token in Settings</button>
+              </div>
+
+              <div class="hf-section">
+                <h3>Curated Keystone Recipes</h3>
+                <div class="hf-recipes-grid" id="hf-recipes-grid"></div>
+              </div>
+
+              <div class="hf-section">
+                <div class="hf-search-bar">
+                  <div class="chat-display-seg" id="hf-cat-seg">
+                    <button type="button" class="chat-display-btn active" data-hf-cat="all">All</button>
+                    <button type="button" class="chat-display-btn" data-hf-cat="image">Image</button>
+                    <button type="button" class="chat-display-btn" data-hf-cat="lora">LoRA</button>
+                    <button type="button" class="chat-display-btn" data-hf-cat="video">Video</button>
+                    <button type="button" class="chat-display-btn" data-hf-cat="clip_vae">CLIP/VAE</button>
+                    <button type="button" class="chat-display-btn" data-hf-cat="llm_gguf">LLM GGUF</button>
+                  </div>
+                  <input type="text" id="hf-search-input" placeholder="Search Hugging Face or paste repo ID / URL (e.g. Comfy-Org/Krea-2)..." />
+                  <button type="button" class="create-btn btn-sm" id="btn-hf-search">Search / Inspect</button>
+                </div>
+                <div class="hf-results-split">
+                  <div class="hf-search-results" id="hf-search-results"></div>
+                  <div class="hf-repo-inspector hidden" id="hf-repo-inspector"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Sub-tab: Transfers & Storage -->
+            <div class="hub-pane hidden" id="hub-pane-transfers">
+              <div class="hf-section">
+                <h3>Active &amp; Recent Transfers</h3>
+                <div class="downloads-list" id="hub-downloads-list"></div>
+              </div>
+              <div class="hf-section">
+                <div class="section-head-row">
+                  <strong>ComfyUI Model Store Folders</strong>
+                  <div class="inline-actions">
+                    <button type="button" class="mini-action" id="btn-add-comfy-dir">Browse &amp; Add Folder…</button>
+                    <button type="button" class="mini-action" id="btn-rescan-stores">↻ Rescan &amp; Hot-Reload</button>
+                  </div>
+                </div>
+                <div class="dir-list" id="comfy-dirs-list"></div>
+              </div>
+            </div>
+          </div>
+        </section>
       </main>
 
       <!-- Queue Side Pane -->
@@ -656,117 +787,250 @@
       </aside>
     </div>
 
-    <!-- Settings Modal (Appearance, Hardware Profile, Reference Budgets, Live Preview) -->
+    <!-- Settings Modal (Tabbed: General & Hardware, Live Preview, ComfyUI & Memory, Models HF & Vault) -->
     <div class="modal-backdrop hidden" id="settings-modal">
-      <div class="modal">
+      <div class="modal modal-settings">
         <div class="modal-header">
           <h3>keystone Studio Settings</h3>
           <button class="icon-btn" id="btn-close-settings">✕</button>
         </div>
+        <div class="settings-tabs-bar">
+          <div class="chat-display-seg" id="settings-tab-seg" role="tablist">
+            <button type="button" class="chat-display-btn active" data-settings-tab="general">General &amp; Hardware</button>
+            <button type="button" class="chat-display-btn" data-settings-tab="preview">Live Preview</button>
+            <button type="button" class="chat-display-btn" data-settings-tab="comfy">ComfyUI &amp; Memory</button>
+            <button type="button" class="chat-display-btn" data-settings-tab="vault">Models, HF &amp; Vault</button>
+          </div>
+        </div>
         <div class="modal-body">
-          <div class="settings-section">
-            <h4>Appearance &amp; Display</h4>
-            <div class="form-grid">
-              <label class="field-label">Studio Theme
-                <select id="set-theme"></select>
-              </label>
-              <label class="field-label">Chat &amp; Streaming Display
-                <select id="set-chat-display">
-                  <option value="auto">Auto-collapse (collapse thinking on prompt &amp; older turns)</option>
-                  <option value="open">Keep Open (always expand thinking &amp; prompts)</option>
-                  <option value="collapsed">Keep Collapsed (compact thinking &amp; prompts)</option>
-                </select>
-              </label>
+          <!-- Settings Tab 1: General & Hardware -->
+          <div class="settings-pane" id="settings-pane-general">
+            <div class="settings-section">
+              <h4>Appearance &amp; Display</h4>
+              <div class="form-grid">
+                <label class="field-label">Studio Theme
+                  <select id="set-theme"></select>
+                </label>
+                <label class="field-label">Chat &amp; Streaming Display
+                  <select id="set-chat-display">
+                    <option value="auto">Auto-collapse (collapse thinking on prompt &amp; older turns)</option>
+                    <option value="open">Keep Open (always expand thinking &amp; prompts)</option>
+                    <option value="collapsed">Keep Collapsed (compact thinking &amp; prompts)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <h4>Hardware Profile (GPU &amp; VRAM Guard)</h4>
+              <div class="form-grid">
+                <label class="field-label">GPU Profile
+                  <select id="set-hw-profile"></select>
+                </label>
+                <label class="field-label">VRAM Capacity (GiB)
+                  <input type="number" step="1" min="4" max="256" id="set-hw-vram" />
+                </label>
+                <label class="field-label">VRAM Guard Max MP
+                  <input type="number" step="0.1" min="0.1" max="2.0" id="set-hw-guard-mp" />
+                </label>
+                <label class="field-label">VRAM Guard Max Duration (s)
+                  <input type="number" step="1" min="1" max="150" id="set-hw-guard-dur" />
+                </label>
+                <label class="field-label checkbox-row field-span-2">
+                  <input type="checkbox" id="set-hw-allow-vae-prev" />
+                  Allow VAE live preview (for ≥32 GiB GPUs)
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <h4>Keystone Reference Media Budgets</h4>
+              <div class="form-grid">
+                <label class="field-label">Ref Image Size
+                  <select id="set-ref-image-size">
+                    <option value="auto">auto (render match + tile snap)</option>
+                    <option value="0.1MP">0.1MP</option>
+                    <option value="0.2MP">0.2MP</option>
+                    <option value="0.6MP">0.6MP (higher likeness)</option>
+                    <option value="match-output">match-output</option>
+                    <option value="native">native</option>
+                    <option value="max">max</option>
+                  </select>
+                </label>
+                <label class="field-label">Ref Video Budget
+                  <select id="set-ref-video-size">
+                    <option value="0.1MP">0.1MP (lightest)</option>
+                    <option value="0.15MP">0.15MP (default 24GB)</option>
+                    <option value="0.2MP">0.2MP</option>
+                    <option value="auto">auto</option>
+                    <option value="match-output">match-output</option>
+                  </select>
+                </label>
+                <label class="field-label">Qwen Vision Ref Size
+                  <select id="set-ref-qwen-size">
+                    <option value="0.1MP">0.1MP (default 24GB)</option>
+                    <option value="auto">auto (0.2MP)</option>
+                    <option value="0.4MP">0.4MP</option>
+                    <option value="follow-video">follow-video</option>
+                    <option value="none">none (VAE only)</option>
+                  </select>
+                </label>
+                <label class="field-label checkbox-row">
+                  <input type="checkbox" id="set-encode-cache" />
+                  Reference encode_cache (skip VAE on prompt edits)
+                </label>
+              </div>
             </div>
           </div>
 
-          <div class="settings-section">
-            <h4>Hardware Profile (GPU &amp; VRAM Guard)</h4>
-            <div class="form-grid">
-              <label class="field-label">GPU Profile
-                <select id="set-hw-profile"></select>
-              </label>
-              <label class="field-label">VRAM Capacity (GiB)
-                <input type="number" step="1" min="4" max="256" id="set-hw-vram" />
-              </label>
-              <label class="field-label">VRAM Guard Max MP
-                <input type="number" step="0.1" min="0.1" max="2.0" id="set-hw-guard-mp" />
-              </label>
-              <label class="field-label">VRAM Guard Max Duration (s)
-                <input type="number" step="1" min="1" max="150" id="set-hw-guard-dur" />
-              </label>
-              <label class="field-label checkbox-row">
-                <input type="checkbox" id="set-hw-allow-vae-prev" />
-                Allow VAE live preview (for ≥32 GiB GPUs)
-              </label>
+          <!-- Settings Tab 2: Live Preview (Separated by Modality) -->
+          <div class="settings-pane hidden" id="settings-pane-preview">
+            <div class="settings-card">
+              <div class="settings-card-head">
+                <h4>MiniMax H3 Video — KeystoneLivePreview (Custom TAEHV 24fps)</h4>
+                <span class="stack-badge vid">VID</span>
+              </div>
+              <p class="muted settings-note">Uses Keystone's custom TAEHV streaming decoder node to render live 24fps WebM/MP4 latent previews during Video + Audio generation.</p>
+              <div class="form-grid">
+                <label class="field-label checkbox-row field-span-2">
+                  <input type="checkbox" id="set-lp-enabled" />
+                  Enable KeystoneLivePreview (TAEHV fast video preview)
+                </label>
+                <label class="field-label checkbox-row field-span-2">
+                  <input type="checkbox" id="set-pip-auto-open" />
+                  Auto-open floating preview (PiP) on render — off by default, manual PiP ⧉ still works
+                </label>
+                <label class="field-label">TAE Decoder
+                  <select id="set-lp-tae"></select>
+                </label>
+                <label class="field-label">Max Preview Resolution (px)
+                  <input type="number" step="64" min="256" max="768" id="set-lp-res" />
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-card">
+              <div class="settings-card-head">
+                <h4>Krea 2 Image — ComfyUI Native Live Preview</h4>
+                <span class="stack-badge img">IMG</span>
+              </div>
+              <p class="muted settings-note">Uses ComfyUI's built-in sampler WebSocket preview (<code>--preview-method</code>) for Krea 2 Turbo &amp; Edit steps without extra custom-node video encoding. Changes update <code>berth.toml</code> immediately (restart ComfyUI to apply flag changes).</p>
+              <div class="form-grid">
+                <label class="field-label checkbox-row field-span-2">
+                  <input type="checkbox" id="set-krea2-preview-enabled" />
+                  Enable ComfyUI Native Live Preview for Krea 2
+                </label>
+                <label class="field-label">ComfyUI Preview Method
+                  <select id="set-krea2-preview-method">
+                    <option value="auto">auto (TAESD if present, else Latent2RGB)</option>
+                    <option value="latent2rgb">latent2rgb (Zero extra RAM/VRAM)</option>
+                    <option value="taesd">taesd (Sharper tiny autoencoder)</option>
+                    <option value="none">none (Disable server-side previews)</option>
+                  </select>
+                </label>
+                <label class="field-label">Max Preview Size (px)
+                  <input type="number" step="64" min="128" max="1024" id="set-krea2-preview-size" />
+                </label>
+              </div>
             </div>
           </div>
 
-          <div class="settings-section">
-            <h4>Keystone Reference Media Budgets</h4>
-            <div class="form-grid">
-              <label class="field-label">Ref Image Size
-                <select id="set-ref-image-size">
-                  <option value="auto">auto (render match + tile snap)</option>
-                  <option value="0.1MP">0.1MP</option>
-                  <option value="0.2MP">0.2MP</option>
-                  <option value="0.6MP">0.6MP (higher likeness)</option>
-                  <option value="match-output">match-output</option>
-                  <option value="native">native</option>
-                  <option value="max">max</option>
-                </select>
-              </label>
-              <label class="field-label">Ref Video Budget
-                <select id="set-ref-video-size">
-                  <option value="0.1MP">0.1MP (lightest)</option>
-                  <option value="0.15MP">0.15MP (default 24GB)</option>
-                  <option value="0.2MP">0.2MP</option>
-                  <option value="auto">auto</option>
-                  <option value="match-output">match-output</option>
-                </select>
-              </label>
-              <label class="field-label">Qwen Vision Ref Size
-                <select id="set-ref-qwen-size">
-                  <option value="0.1MP">0.1MP (default 24GB)</option>
-                  <option value="auto">auto (0.2MP)</option>
-                  <option value="0.4MP">0.4MP</option>
-                  <option value="follow-video">follow-video</option>
-                  <option value="none">none (VAE only)</option>
-                </select>
-              </label>
-              <label class="field-label checkbox-row">
-                <input type="checkbox" id="set-encode-cache" />
-                Keystone Reference encode_cache (skip VAE on prompt edits)
-              </label>
+          <!-- Settings Tab 3: ComfyUI & System RAM Flags -->
+          <div class="settings-pane hidden" id="settings-pane-comfy">
+            <div class="settings-card">
+              <div class="settings-card-head">
+                <h4>ComfyUI Memory &amp; Launch Flags (Hardware-Agnostic)</h4>
+                <span class="readiness-pill ok" id="set-comfy-mode-badge">Auto</span>
+              </div>
+              <p class="muted settings-note">Prevents System RAM overload when switching between MiniMax H3, Krea 2, and Qwen3-VL without hardcoding GPU/RAM limits. Updates <code>berth.toml</code> on save (takes effect next ComfyUI launch).</p>
+              <div class="comfy-flags-banner">
+                <span class="muted">Resolved CLI Flags (<span id="set-comfy-hw-detected">—</span>):</span>
+                <code id="set-comfy-flags-preview">—</code>
+              </div>
+              <div class="form-grid">
+                <label class="field-label">RAM Safety Profile
+                  <select id="set-comfy-ram-profile">
+                    <option value="auto">Auto (Adapt to Host RAM &amp; GPU VRAM)</option>
+                    <option value="conservative">Conservative (--cache-none + disable pinning, lowest RAM)</option>
+                    <option value="balanced">Balanced (Bounded --cache-ram + disable pinning)</option>
+                    <option value="performance">Performance (--cache-lru 4 + pinned memory, 96+ GiB hosts)</option>
+                    <option value="custom">Custom (Manual cache &amp; pinning flags)</option>
+                  </select>
+                </label>
+                <label class="field-label">VRAM Headroom (GiB)
+                  <input type="number" step="0.5" min="0" max="16" id="set-comfy-vram-headroom" />
+                </label>
+              </div>
+              <div class="form-grid hidden" id="set-comfy-custom-grid" style="margin-top:10px;">
+                <label class="field-label">Cache Strategy
+                  <select id="set-comfy-cache-mode">
+                    <option value="auto">auto (RAM pressure)</option>
+                    <option value="ram">--cache-ram (GB headroom thresholds)</option>
+                    <option value="lru">--cache-lru (fixed N nodes)</option>
+                    <option value="none">--cache-none (execute fresh every run)</option>
+                  </select>
+                </label>
+                <label class="field-label">Pinned Host Memory
+                  <select id="set-comfy-disable-pinning">
+                    <option value="auto">auto (disable pinning on &lt;=96 GiB RAM)</option>
+                    <option value="on">Disable pinning (--disable-pinned-memory)</option>
+                    <option value="off">Allow CUDA pinned memory</option>
+                  </select>
+                </label>
+                <label class="field-label" id="wrap-comfy-ram-active">Active Cache Headroom (GiB, 0 = auto)
+                  <input type="number" step="1" min="0" max="256" id="set-comfy-ram-active" />
+                </label>
+                <label class="field-label" id="wrap-comfy-ram-inactive">Inactive Cache Headroom (GiB, 0 = auto)
+                  <input type="number" step="1" min="0" max="512" id="set-comfy-ram-inactive" />
+                </label>
+                <label class="field-label hidden" id="wrap-comfy-lru-size">LRU Max Cached Nodes
+                  <input type="number" step="1" min="1" max="32" id="set-comfy-lru-size" />
+                </label>
+              </div>
             </div>
           </div>
 
-          <div class="settings-section">
-            <h4>Live Latent Preview (TAEHV 24fps)</h4>
-            <div class="form-grid">
-              <label class="field-label checkbox-row">
-                <input type="checkbox" id="set-lp-enabled" />
-                Enable KeystoneLivePreview (TAEHV fast preview)
-              </label>
-              <label class="field-label checkbox-row">
-                <input type="checkbox" id="set-pip-auto-open" />
-                Auto-open floating preview (PiP) on render — off by default, manual PiP ⧉ still works
-              </label>
-              <label class="field-label">TAE Decoder
-                <select id="set-lp-tae"></select>
-              </label>
-              <label class="field-label">Max Preview Resolution
-                <input type="number" step="64" min="256" max="768" id="set-lp-res" />
-              </label>
+          <!-- Settings Tab 4: Models, HF Token & Vault -->
+          <div class="settings-pane hidden" id="settings-pane-vault">
+            <div class="settings-card">
+              <div class="settings-card-head">
+                <h4>Hugging Face Hub Authentication (Vault-Encrypted)</h4>
+                <span class="readiness-pill ok" id="set-hf-token-status">Not configured</span>
+              </div>
+              <p class="muted settings-note">Your Hugging Face read token is encrypted inside Keystone's AES-256-GCM Vault and used only for gated model searches and resumable weight downloads.</p>
+              <div class="hf-token-entry-row">
+                <input type="password" id="set-hf-token-input" placeholder="Paste hf_... token (leave blank to keep current)" autocomplete="off" />
+                <button type="button" class="create-btn btn-sm" id="btn-set-hf-token-save">Save to Vault</button>
+                <button type="button" class="mini-action hidden" id="btn-set-hf-token-clear">Clear Token</button>
+              </div>
             </div>
-          </div>
 
-          <div class="settings-section">
-            <h4>Vault Security</h4>
-            <div class="form-grid">
-              <div class="field-label field-span-2" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                <button type="button" class="mini-action" id="btn-vault-rotate" title="Generate a fresh AES-256-GCM DEK and re-encrypt the local database">Rotate Vault Key (Re-encrypt DB)</button>
-                <span class="muted" id="vault-rotate-status" style="font-size:11.5px;">Keys stored exclusively in Linux Secret Service keyring</span>
+            <div class="settings-section">
+              <h4>Krea 2 Turbo &amp; Edit LoRAs</h4>
+              <div class="form-grid">
+                <label class="field-label">Missing Edit LoRA Behavior
+                  <select id="set-krea2-auto-dl">
+                    <option value="ask">Ask with inline Fetch banner (default)</option>
+                    <option value="auto">Auto-download from Hugging Face &amp; run</option>
+                  </select>
+                </label>
+                <label class="field-label">Preferred Edit LoRA Rank
+                  <select id="set-krea2-lora-rank">
+                    <option value="full">Full rank (default)</option>
+                    <option value="r128">r128 (balanced)</option>
+                    <option value="r64">r64 (lowest VRAM)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <h4>Vault Encryption Security</h4>
+              <div class="form-grid">
+                <div class="field-label field-span-2" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <button type="button" class="mini-action" id="btn-vault-rotate" title="Generate a fresh AES-256-GCM DEK and re-encrypt the local database">Rotate Vault Key (Re-encrypt DB)</button>
+                  <span class="muted" id="vault-rotate-status" style="font-size:11.5px;">Keys stored exclusively in Linux Secret Service keyring</span>
+                </div>
               </div>
             </div>
           </div>
@@ -774,6 +1038,122 @@
         <div class="modal-footer">
           <span class="muted" style="margin-right:auto;font-size:11.5px;">All changes auto-save to config.json</span>
           <button class="create-btn" id="btn-save-settings">Done</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Stack Create / Edit Modal -->
+    <div class="modal-backdrop hidden" id="stack-editor-modal">
+      <div class="modal modal-wide">
+        <div class="modal-header">
+          <h3 id="stack-editor-title">Edit Model Stack</h3>
+          <button class="icon-btn" id="btn-close-stack-editor">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-grid">
+            <label class="field-label">Stack Name
+              <input type="text" id="se-name" placeholder="e.g. Krea 2 Turbo · Studio" />
+            </label>
+            <label class="field-label">Modality / Adapter
+              <select id="se-adapter">
+                <option value="krea2_turbo_kredit">Image · Krea 2 Turbo + Kredit V3</option>
+                <option value="minimax_h3">Video · MiniMax H3 + Audio</option>
+              </select>
+            </label>
+            <label class="field-label">Engine Badge
+              <input type="text" id="se-badge" placeholder="Keystone + Kredit V3" />
+            </label>
+            <label class="field-label">Estimated VRAM (GiB)
+              <input type="number" step="0.5" min="4" max="256" id="se-vram" />
+            </label>
+          </div>
+
+          <div class="settings-section">
+            <h4>Model Weights &amp; Bindings</h4>
+            <div class="form-grid" id="se-krea2-weights">
+              <label class="field-label field-span-2">UNET / Diffusion Model
+                <select id="se-krea2-unet"></select>
+              </label>
+              <label class="field-label">CLIP Text Encoder (Qwen3-VL)
+                <select id="se-krea2-clip"></select>
+              </label>
+              <label class="field-label">VAE (Qwen Image VAE)
+                <select id="se-krea2-vae"></select>
+              </label>
+              <label class="field-label">Identity V2 LoRA
+                <select id="se-lora-id-v2"></select>
+              </label>
+              <label class="field-label">General Edit V2 LoRA
+                <select id="se-lora-gen-v2"></select>
+              </label>
+              <label class="field-label field-span-2">Identity V1.2 LoRA
+                <select id="se-lora-id-v12"></select>
+              </label>
+            </div>
+            <div class="form-grid hidden" id="se-h3-weights">
+              <label class="field-label field-span-2">UNET / Diffusion Model
+                <select id="se-h3-unet"></select>
+              </label>
+              <label class="field-label field-span-2">CLIP Text Encoder
+                <select id="se-h3-clip"></select>
+              </label>
+              <label class="field-label">Video VAE
+                <select id="se-h3-vvae"></select>
+              </label>
+              <label class="field-label">Audio VAE
+                <select id="se-h3-avae"></select>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <h4>Loader Precision &amp; Defaults</h4>
+            <div class="form-grid">
+              <label class="field-label">UNET Weight Dtype
+                <select id="se-unet-dtype">
+                  <option value="default">default</option>
+                  <option value="fp8_e4m3fn">fp8_e4m3fn</option>
+                  <option value="fp8_e4m3fn_fast">fp8_e4m3fn_fast</option>
+                  <option value="fp8_e5m2">fp8_e5m2</option>
+                  <option value="fp16">fp16</option>
+                  <option value="bf16">bf16</option>
+                  <option value="fp32">fp32</option>
+                </select>
+              </label>
+              <label class="field-label">Compute Dtype
+                <select id="se-compute-dtype">
+                  <option value="default">default</option>
+                  <option value="bf16">bf16</option>
+                  <option value="fp16">fp16</option>
+                  <option value="fp32">fp32</option>
+                </select>
+              </label>
+              <label class="field-label">Default Steps
+                <input type="number" step="1" min="1" max="50" id="se-steps" />
+              </label>
+              <label class="field-label">Default Megapixels
+                <input type="number" step="0.1" min="0.1" max="2.0" id="se-mp" />
+              </label>
+              <label class="field-label" id="wrap-se-edit-profile">Default Krea 2 Edit Profile
+                <select id="se-edit-profile">
+                  <option value="identity_v2_restage">Identity V2 · Restage</option>
+                  <option value="identity_v2_facelock">Identity V2 · Face-Lock</option>
+                  <option value="general_v2">General Edit V2</option>
+                  <option value="identity_v1_2">Identity V1.2 (Legacy)</option>
+                  <option value="hybrid_v2">Hybrid V2 (0.6 + 0.6)</option>
+                </select>
+              </label>
+              <label class="field-label" id="wrap-se-grounding">Grounding Max Side (px)
+                <input type="number" step="64" min="256" max="1536" id="se-grounding-px" />
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <span class="muted" id="se-id-label" style="margin-right:auto;font-size:11.5px;font-family:var(--mono);"></span>
+          <button type="button" class="mini-action" id="btn-se-cancel">Cancel</button>
+          <button type="button" class="mini-action" id="btn-se-save">Save Stack</button>
+          <button type="button" class="create-btn" id="btn-se-save-activate">Save &amp; Activate</button>
         </div>
       </div>
     </div>

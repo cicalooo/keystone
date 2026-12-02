@@ -185,7 +185,10 @@ export class PipPreviewController {
     if (payload.step !== undefined) {
       this.stepEl.textContent = payload.total ? `Step ${payload.step}/${payload.total}` : `Step ${payload.step}`;
     }
-    const srcLabel = payload.source || "taehv";
+    const rawSrc = String(payload.source || "taehv");
+    const srcLabel = rawSrc === "comfy_native"
+      ? "ComfyUI Native"
+      : (rawSrc === "keystone_taehv" ? "Keystone TAEHV" : rawSrc);
     const fpsLabel = payload.fps ? `${payload.fps}fps` : "";
     this.metaEl.textContent = `${srcLabel} ${fpsLabel}`.trim();
     this.dotEl.className = "status-dot dot-amber";
