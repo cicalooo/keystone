@@ -1,6 +1,9 @@
 {
   "host": "127.0.0.1",
   "port": 8190,
+  "active_modality": "video",
+  "active_video_stack_id": "minimax_h3_default",
+  "active_image_stack_id": "krea2_turbo_studio",
   "berth": {
     "berth_bin": "berth",
     "gateway_url": "http://127.0.0.1:9799",
@@ -41,7 +44,14 @@
     "clip_device": "default",
     "default_video_vae": "",
     "default_audio_vae": "",
-    "default_tae_decoder": "auto"
+    "default_tae_decoder": "auto",
+    "ram_profile": "auto",
+    "cache_mode": "auto",
+    "cache_ram_active_gb": 0.0,
+    "cache_ram_inactive_gb": 0.0,
+    "cache_lru_size": 2,
+    "disable_pinned_memory": "auto",
+    "vram_headroom_gb": 1.0
   },
   "hardware": {
     "profile": "auto",
@@ -114,6 +124,20 @@
     "shift_video": 12.0,
     "shift_audio": 3.0,
     "lora_quantized_layers": "auto",
+    "loras": []
+  },
+  "krea2": {
+    "auto_download_edit_loras": "ask",
+    "preferred_lora_rank": "full",
+    "native_preview_enabled": true,
+    "native_preview_method": "auto",
+    "native_preview_size": 512,
+    "megapixels": 1.0,
+    "aspect_ratio": "16:9",
+    "steps": 8,
+    "batch_size": 1,
+    "sampler_name": "euler",
+    "scheduler": "simple",
     "loras": []
   },
   "live_preview": {
