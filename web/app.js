@@ -15,6 +15,10 @@ const ASPECT_RATIO_GROUPS = [
   },
 ];
 
+const VIDEO_MODES = new Set(["T2VA", "I2VA", "REF2VA", "V2V_GUIDE"]);
+const H3_IMG_MODES = new Set(["H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"]);
+const KREA2_MODES = new Set(["KREA2_T2I", "KREA2_EDIT"]);
+
 const ALL_ASPECT_RATIOS = ASPECT_RATIO_GROUPS.flatMap((g) => g.ratios);
 
 function clampMegapixels(v, maxCap = null) {
@@ -220,6 +224,7 @@ const state = {
   mode: "T2VA",
   promptPreset: "auto_official",
   aspectRatio: "16:9",
+  videoAspectRatio: "16:9",
   duration: 5,
   h3SnapMode: "nearest",
   unetName: "",
@@ -980,6 +985,8 @@ function renderAspectFlyout() {
       if (state.activeModality === "image") {
         if (getActiveImageAdapter() === "minimax_h3_image") state.h3_image.aspect_ratio = state.aspectRatio;
         else state.krea2.aspect_ratio = state.aspectRatio;
+      } else {
+        state.videoAspectRatio = state.aspectRatio;
       }
       updateAspectButtonLabel();
       renderAttachments();
@@ -1345,7 +1352,7 @@ function updateActiveBadges() {
   const imgAdapter = isImage ? getActiveImageAdapter() : "minimax_h3";
   const presets = state.bootstrap?.attention_presets || {};
   const info = presets[state.attentionPreset];
-  const activeLoraCount = state.loras.filter((r) => r.on && r.lora && Number(r.strength) !== 0).length;
+  const activeLoraCount = getActiveLoras().filter((r) => r.on && r.lora && Number(r.strength) !== 0).length;
   const activeStack = getCurrentActiveStack();
 
   if ($("badge-attn")) $("badge-attn").textContent = info?.short_label || state.attentionPreset;
@@ -1457,9 +1464,100 @@ function updateAttentionDrawerVisibility() {
   });
 }
 
+function normalizeVideoMode(mode, hasAtts = state.attachments.length > 0) {
+  const m = String(mode || "").toUpperCase();
+  if (!VIDEO_MODES.has(m)) return hasAtts ? "REF2VA" : "T2VA";
+  if (!hasAtts && (m === "REF2VA" || m === "I2VA" || m === "V2V_GUIDE")) return "T2VA";
+  if (hasAtts && m === "T2VA") return "REF2VA";
+  return m;
+}
+
+function normalizeVideoPreset(preset) {
+  const map = state.bootstrap?.prompt_presets || {};
+  if (preset && map[preset]) return preset;
+  return map.auto_official ? "auto_official" : (Object.keys(map)[0] || "auto_official");
+}
+
+function getActiveVideoStack() {
+  return (state.stacks || []).find((s) => s.id === state.activeVideoStackId)
+    || (state.stacks || []).find((s) => s.modality === "video")
+    || null;
+}
+
+function getActiveImageStack() {
+  return (state.stacks || []).find((s) => s.id === state.activeImageStackId)
+    || (state.stacks || []).find((s) => s.modality === "image")
+    || null;
+}
+
 function getCurrentActiveStack() {
-  const id = state.activeModality === "image" ? state.activeImageStackId : state.activeVideoStackId;
-  return state.stacks.find((s) => s.id === id) || state.stacks.find((s) => s.modality === state.activeModality) || null;
+  return state.activeModality === "image" ? getActiveImageStack() : getActiveVideoStack();
+}
+
+function getActiveLoras() {
+  if (state.activeModality === "image") {
+    if (getActiveImageAdapter() === "minimax_h3_image") {
+      if (!Array.isArray(state.h3_image.loras)) state.h3_image.loras = [];
+      return state.h3_image.loras;
+    }
+    if (!Array.isArray(state.krea2.loras)) state.krea2.loras = [];
+    return state.krea2.loras;
+  }
+  if (!Array.isArray(state.loras)) state.loras = [];
+  return state.loras;
+}
+
+function _setSelectValueSafe(sel, val) {
+  if (!sel || val == null || val === "") return;
+  const sVal = String(val);
+  if (![...sel.options].some((o) => o.value === sVal)) {
+    const opt = document.createElement("option");
+    opt.value = sVal;
+    opt.textContent = shortModelName(sVal);
+    opt.title = sVal;
+    sel.appendChild(opt);
+  }
+  sel.value = sVal;
+}
+
+function hydrateVideoStateFromStack(stack) {
+  if (!stack || stack.modality !== "video") return;
+  const comps = stack.components || {};
+  const ldr = stack.loader || {};
+  if (comps.unet) state.unetName = comps.unet;
+  if (comps.clip) state.clipName = comps.clip;
+  if (comps.video_vae) state.videoVaeName = comps.video_vae;
+  if (comps.audio_vae) state.audioVaeName = comps.audio_vae;
+  if (ldr.unet_weight_dtype) state.unetWeightDtype = ldr.unet_weight_dtype;
+  if (ldr.compute_dtype) state.computeDtype = ldr.compute_dtype;
+  if (ldr.clip_device) state.clipDevice = ldr.clip_device;
+  if (ldr.enable_fp16_accumulation !== undefined) {
+    state.enableFp16Accumulation = !!ldr.enable_fp16_accumulation;
+  }
+  _setSelectValueSafe($("pipe-unet"), state.unetName);
+  _setSelectValueSafe($("pipe-clip"), state.clipName);
+  _setSelectValueSafe($("pipe-vvae"), state.videoVaeName);
+  _setSelectValueSafe($("pipe-avae"), state.audioVaeName);
+  if ($("pipe-unet-dtype")) $("pipe-unet-dtype").value = state.unetWeightDtype;
+  if ($("pipe-compute-dtype")) $("pipe-compute-dtype").value = state.computeDtype;
+  if ($("pipe-clip-device")) $("pipe-clip-device").value = state.clipDevice;
+  if ($("pipe-fp16-accum")) $("pipe-fp16-accum").checked = !!state.enableFp16Accumulation;
+}
+
+function mapModeToActiveStack(candidateMode, atts = state.attachments) {
+  const hasImg = (atts || []).some((a) => a.kind === "image");
+  const hasAny = (atts || []).length > 0;
+  const raw = String(candidateMode || "").toUpperCase();
+  if (state.activeModality === "image") {
+    if (getActiveImageAdapter() === "minimax_h3_image") {
+      if (!hasImg) return "H3_IMG_T2I";
+      if (H3_IMG_MODES.has(raw) && raw !== "H3_IMG_T2I") return raw;
+      return getEffectiveH3ImageMode();
+    }
+    if (hasImg && raw !== "KREA2_T2I") return "KREA2_EDIT";
+    return "KREA2_T2I";
+  }
+  return normalizeVideoMode(raw, hasAny);
 }
 
 function syncModalityUI() {
@@ -1586,7 +1684,7 @@ function setModality(mod, { stackId = null, persist = true } = {}) {
     else state.activeVideoStackId = stackId;
   }
   if (state.activeModality === "image") {
-    const activeStack = getCurrentActiveStack();
+    const activeStack = getActiveImageStack();
     if (activeStack?.adapter === "minimax_h3_image") {
       const defs = activeStack.defaults || {};
       if (defs.mode) state.h3_image.mode = defs.mode;
@@ -1608,9 +1706,15 @@ function setModality(mod, { stackId = null, persist = true } = {}) {
       state.aspectRatio = activeStack?.defaults?.aspect_ratio || state.krea2.aspect_ratio || "16:9";
     }
   } else {
-    state.aspectRatio = state.bootstrap?.config?.generation?.aspect_ratio || state.aspectRatio || "16:9";
+    const vStack = getActiveVideoStack();
+    hydrateVideoStateFromStack(vStack);
+    state.mode = normalizeVideoMode(state.mode, state.attachments.length > 0);
+    state.promptPreset = normalizeVideoPreset(state.promptPreset);
+    if ($("pipe-mode")) $("pipe-mode").value = state.mode;
+    state.aspectRatio = state.videoAspectRatio || state.bootstrap?.config?.generation?.aspect_ratio || state.aspectRatio || "16:9";
   }
   syncModalityUI();
+  renderLoraRows();
   renderAttachments();
   renderFlyoutStacks();
   if (persist) scheduleAutoSave(true);
@@ -1910,12 +2014,16 @@ function openLoraPicker(anchorEl, currentLora, onCommit, onCancel) {
 function renderLoraRows() {
   const host = $("lora-rows");
   if (!host) return;
+  const activeLoras = getActiveLoras();
+  const loraLabel = state.activeModality === "image"
+    ? (getActiveImageAdapter() === "minimax_h3_image" ? "MiniMax H3 Image" : "Krea 2")
+    : "MiniMax H3";
   host.innerHTML = "";
-  if (!state.loras.length) {
-    host.innerHTML = `<div class="lora-empty">No LoRAs stacked. Click <b>Add LoRA</b> to attach MiniMax H3 LoRAs via <code>KeystoneLoras</code>.</div>`;
+  if (!activeLoras.length) {
+    host.innerHTML = `<div class="lora-empty">No LoRAs stacked for ${escapeHtml(loraLabel)}. Click <b>Add LoRA</b> to attach via <code>KeystoneLoras</code>.</div>`;
     return;
   }
-  state.loras.forEach((row, idx) => {
+  activeLoras.forEach((row, idx) => {
     const el = document.createElement("div");
     el.className = `lora-row${row.on ? "" : " off"}`;
     el.innerHTML = `
@@ -1962,7 +2070,7 @@ function renderLoraRows() {
       }
     });
     el.querySelector(".lora-remove-btn").addEventListener("click", () => {
-      state.loras.splice(idx, 1);
+      activeLoras.splice(idx, 1);
       renderLoraRows();
       scheduleAutoSave(true);
     });
@@ -2019,15 +2127,26 @@ async function selectConversation(cid) {
   state.activeConvId = cid;
   const conv = state.conversations.find((c) => c.id === cid);
   if (conv) {
-    // Only restore per-conversation chat state (mode, preset, pinned references).
-    // Never overwrite user's auto-saved UNet / CLIP / VAEs / Attention / LoRAs!
+    // Route per-conversation mode & preset to the matching modality without
+    // polluting Video state with Image modes/presets (and vice versa).
     if (conv.h3_mode) {
-      state.mode = conv.h3_mode;
-      $("pipe-mode").value = state.mode;
+      const mUpper = String(conv.h3_mode).toUpperCase();
+      if (VIDEO_MODES.has(mUpper)) {
+        state.mode = mUpper;
+        if ($("pipe-mode")) $("pipe-mode").value = state.mode;
+      } else if (H3_IMG_MODES.has(mUpper)) {
+        state.h3_image.mode = mUpper;
+      }
     }
-    if (conv.preset && $("preset-select")) {
-      state.promptPreset = conv.preset;
-      $("preset-select").value = conv.preset;
+    if (conv.preset) {
+      const b = state.bootstrap || {};
+      if (b.h3_image_prompt_presets?.[conv.preset]) {
+        state.h3_image.prompt_preset = conv.preset;
+      } else if (b.image_prompt_presets?.[conv.preset]) {
+        state.krea2.prompt_preset = conv.preset;
+      } else if (b.prompt_presets?.[conv.preset]) {
+        state.promptPreset = conv.preset;
+      }
     }
     state.attachments = Array.isArray(conv.ref_attachments)
       ? conv.ref_attachments.map((a) => ({
@@ -2036,6 +2155,7 @@ async function selectConversation(cid) {
           thumb_url: a.thumb_url || `/api/media/${a.id}/thumb`,
         }))
       : [];
+    syncModalityUI();
     renderAttachments();
     updateActiveBadges();
   }
@@ -3185,16 +3305,22 @@ function renderChat() {
         await cancelActiveGeneration();
         return;
       }
+      const isImageMod = state.activeModality === "image";
+      const curStack = getCurrentActiveStack();
+      const activeAdapter = isImageMod ? getActiveImageAdapter() : "minimax_h3";
       const cardAtts = (m.attachments && m.attachments.length)
         ? m.attachments
         : ((mode !== "T2VA" && mode !== "KREA2_T2I" && mode !== "H3_IMG_T2I") ? state.attachments : []);
       const durVal = parseFloat(cardDurInput.value) || Number(meta.duration || dur);
       await triggerGenerate({
-        modality: isImagePromptCard ? "image" : "video",
-        adapter: meta.adapter || (String(mode).startsWith("H3_IMG") ? "minimax_h3_image" : undefined),
+        modality: state.activeModality,
+        adapter: activeAdapter,
+        stack_id: curStack?.id || (isImageMod ? state.activeImageStackId : state.activeVideoStackId),
         prompt: pbox.textContent.trim(),
-        mode: meta.mode || state.mode,
-        edit_profile: meta.edit_profile && meta.edit_profile !== "none" ? meta.edit_profile : undefined,
+        mode: mapModeToActiveStack(meta.mode || mode, cardAtts),
+        edit_profile: isImageMod && activeAdapter === "krea2_turbo_kredit"
+          ? (meta.edit_profile && meta.edit_profile !== "none" ? meta.edit_profile : state.krea2.edit_profile)
+          : undefined,
         duration: durVal,
         aspect_ratio: state.aspectRatio,
         message_id: m.id,
@@ -3401,9 +3527,18 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
         const cardAtts = (lastAssistant.attachments && lastAssistant.attachments.length)
           ? lastAssistant.attachments
           : state.attachments;
+        const curMod = state.activeModality;
+        const curStack = getCurrentActiveStack();
+        const curAdapter = curMod === "image" ? getActiveImageAdapter() : "minimax_h3";
         await triggerGenerate({
+          modality: curMod,
+          adapter: curAdapter,
+          stack_id: curStack?.id || (curMod === "image" ? state.activeImageStackId : state.activeVideoStackId),
           prompt: meta.enhanced_prompt || lastAssistant.content || "",
-          mode: meta.mode || state.mode,
+          mode: mapModeToActiveStack(meta.mode || state.mode, cardAtts),
+          edit_profile: curMod === "image" && curAdapter === "krea2_turbo_kredit"
+            ? (meta.edit_profile && meta.edit_profile !== "none" ? meta.edit_profile : state.krea2.edit_profile)
+            : undefined,
           duration: Number(meta.duration || state.duration),
           aspect_ratio: state.aspectRatio,
           message_id: lastAssistant.id,
@@ -3426,7 +3561,7 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
   const attIds = state.attachments.map((a) => a.id);
   const effectiveMode = isImageMod
     ? getEffectiveImageMode()
-    : (state.attachments.length ? (state.mode === "T2VA" ? "REF2VA" : state.mode) : "T2VA");
+    : normalizeVideoMode(state.mode, state.attachments.length > 0);
   const payload = {
     conversation_id: state.activeConvId,
     message: text,
@@ -3442,7 +3577,7 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
     ),
     preset: isH3Img
       ? (state.h3_image.prompt_preset || "h3_img_auto")
-      : (isImageMod ? (state.krea2.prompt_preset || "krea2_auto") : (state.promptPreset || "auto_official")),
+      : (isImageMod ? (state.krea2.prompt_preset || "krea2_auto") : normalizeVideoPreset(state.promptPreset)),
     mode: effectiveMode,
     duration: state.duration,
     aspect_ratio: state.aspectRatio,
@@ -3636,16 +3771,23 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
     if (autoGenerate && assistantEvent?.message) {
       const msg = assistantEvent.message;
       const meta = assistantEvent.parsed || msg.h3_meta || {};
+      const genAtts = msg.attachments?.length ? msg.attachments : state.attachments;
+      const curMod = state.activeModality;
+      const curStack = getCurrentActiveStack();
+      const curAdapter = curMod === "image" ? getActiveImageAdapter() : "minimax_h3";
       await triggerGenerate({
-        modality: meta.modality || state.activeModality,
-        adapter: meta.adapter || (String(meta.mode || effectiveMode).startsWith("H3_IMG") ? "minimax_h3_image" : undefined),
+        modality: curMod,
+        adapter: curAdapter,
+        stack_id: curStack?.id || (curMod === "image" ? state.activeImageStackId : state.activeVideoStackId),
         prompt: meta.enhanced_prompt || msg.content || "",
-        mode: meta.mode || effectiveMode,
-        edit_profile: meta.edit_profile || state.krea2.edit_profile,
+        mode: mapModeToActiveStack(meta.mode || effectiveMode, genAtts),
+        edit_profile: curMod === "image" && curAdapter === "krea2_turbo_kredit"
+          ? (meta.edit_profile && meta.edit_profile !== "none" ? meta.edit_profile : state.krea2.edit_profile)
+          : undefined,
         duration: Number(meta.duration || state.duration),
         aspect_ratio: state.aspectRatio,
         message_id: msg.id,
-        attachment_ids: (msg.attachments?.length ? msg.attachments : state.attachments).map((a) => a.id),
+        attachment_ids: genAtts.map((a) => a.id),
       });
     }
   } else if (state.activeConvId && (streamCancelled || state.pendingChatRender)) {
@@ -3659,24 +3801,30 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
 
 function buildWorkflowRequestBody(overrides = {}) {
   const rawMode = String(overrides.mode || "").toUpperCase();
-  const isImage = overrides.modality === "image"
-    || rawMode.startsWith("KREA2")
-    || rawMode.startsWith("H3_IMG")
-    || (!overrides.modality && state.activeModality === "image");
+  const explicitMod = overrides.modality ? String(overrides.modality).toLowerCase() : "";
+  const isImage = explicitMod === "image"
+    ? true
+    : (explicitMod === "video"
+      ? false
+      : (rawMode.startsWith("KREA2") || rawMode.startsWith("H3_IMG") || state.activeModality === "image"));
   if (isImage) {
-    const requestedAdapter = overrides.adapter
-      || (rawMode.startsWith("H3_IMG") ? "minimax_h3_image" : (rawMode.startsWith("KREA2") ? "krea2_turbo_kredit" : null));
-    let stack = getCurrentActiveStack();
+    let stack = (overrides.stack_id ? (state.stacks || []).find((s) => s.id === overrides.stack_id) : null)
+      || getActiveImageStack();
+    const explicitAdapter = overrides.adapter ? String(overrides.adapter) : "";
+    const requestedAdapter = explicitAdapter
+      || stack?.adapter
+      || (rawMode.startsWith("H3_IMG") ? "minimax_h3_image" : "krea2_turbo_kredit");
     if (requestedAdapter && stack?.adapter !== requestedAdapter) {
       stack = (state.stacks || []).find((s) => s.adapter === requestedAdapter) || stack;
     }
-    const activeAdapter = requestedAdapter || stack?.adapter || "krea2_turbo_kredit";
+    const activeAdapter = explicitAdapter || stack?.adapter || requestedAdapter || "krea2_turbo_kredit";
     const comps = stack?.components || {};
     const loader = stack?.loader || {};
     const defs = stack?.defaults || {};
 
     if (activeAdapter === "minimax_h3_image") {
       const h3im = state.h3_image;
+      const imgLoras = Array.isArray(h3im.loras) ? h3im.loras : [];
       return {
         modality: "image",
         adapter: "minimax_h3_image",
@@ -3702,7 +3850,7 @@ function buildWorkflowRequestBody(overrides = {}) {
         clip_name: comps.clip || "",
         clip_device: loader.clip_device || "default",
         vae_name: comps.vae || "",
-        loras: state.loras,
+        loras: imgLoras,
         lora_quantized_layers: state.loraQuantizedLayers,
         attachment_ids: overrides.attachment_ids ?? state.attachments.map((x) => x.id),
       };
@@ -3717,6 +3865,7 @@ function buildWorkflowRequestBody(overrides = {}) {
       : (state.krea2.ref_boost !== undefined && state.krea2.ref_boost !== null
         ? Number(state.krea2.ref_boost)
         : getKrea2ProfileDefaultBoost(effProfile, imgCount));
+    const k2Loras = Array.isArray(state.krea2.loras) ? state.krea2.loras : [];
     return {
       modality: "image",
       adapter: "krea2_turbo_kredit",
@@ -3749,11 +3898,17 @@ function buildWorkflowRequestBody(overrides = {}) {
       ref_position: state.krea2.ref_position || ed.ref_position || "auto (recipe)",
       ref_position_first: state.krea2.ref_position_first || ed.ref_position_first || "auto (recipe)",
       bypass_edit: !!state.krea2.bypass_edit,
-      loras: state.loras,
+      loras: k2Loras,
       lora_quantized_layers: state.loraQuantizedLayers,
       attachment_ids: attIds,
     };
   }
+  const vStack = (overrides.stack_id ? (state.stacks || []).find((s) => s.id === overrides.stack_id) : null)
+    || getActiveVideoStack();
+  const vComps = vStack?.components || {};
+  const vLoader = vStack?.loader || {};
+  const vidAttIds = overrides.attachment_ids ?? state.attachments.map((x) => x.id);
+  const vidMode = normalizeVideoMode(overrides.mode || state.mode, vidAttIds.length > 0);
   const a = state.attention;
   const presetBackend = state.bootstrap?.attention_presets?.[state.attentionPreset]?.backend || "curveattn";
   const attentionOverrides = presetBackend === "smallbig"
@@ -3784,21 +3939,25 @@ function buildWorkflowRequestBody(overrides = {}) {
         }
       : {});
   return {
+    modality: "video",
+    stack_id: vStack?.id || state.activeVideoStackId,
     conversation_id: state.activeConvId,
     message_id: overrides.message_id || "",
     prompt: overrides.prompt ?? $("composer-input").value.trim(),
-    mode: overrides.mode || state.mode,
+    mode: vidMode,
     duration: Number(overrides.duration || state.duration || 8),
     h3_snap_mode: state.h3SnapMode || "nearest",
     aspect_ratio: overrides.aspect_ratio || state.aspectRatio,
-    unet_name: state.unetName,
-    unet_weight_dtype: state.unetWeightDtype,
-    compute_dtype: state.computeDtype,
-    enable_fp16_accumulation: !!state.enableFp16Accumulation,
-    clip_name: state.clipName,
-    clip_device: state.clipDevice,
-    video_vae_name: state.videoVaeName,
-    audio_vae_name: state.audioVaeName,
+    unet_name: vComps.unet || state.unetName,
+    unet_weight_dtype: vLoader.unet_weight_dtype || state.unetWeightDtype,
+    compute_dtype: vLoader.compute_dtype || state.computeDtype,
+    enable_fp16_accumulation: vLoader.enable_fp16_accumulation !== undefined
+      ? !!vLoader.enable_fp16_accumulation
+      : !!state.enableFp16Accumulation,
+    clip_name: vComps.clip || state.clipName,
+    clip_device: vLoader.clip_device || state.clipDevice,
+    video_vae_name: vComps.video_vae || state.videoVaeName,
+    audio_vae_name: vComps.audio_vae || state.audioVaeName,
     attention_preset: state.attentionPreset,
     attention_overrides: attentionOverrides,
     cache_preset: state.cachePreset,
@@ -3820,16 +3979,16 @@ function buildWorkflowRequestBody(overrides = {}) {
     cfg: state.cfg,
     seed: overrides.seed !== undefined ? overrides.seed : state.seed,
     sampler_name: state.samplerName,
-    loras: state.loras,
+    loras: Array.isArray(state.loras) ? state.loras : [],
     lora_quantized_layers: state.loraQuantizedLayers,
-    attachment_ids: overrides.attachment_ids ?? state.attachments.map((x) => x.id),
+    attachment_ids: vidAttIds,
     attachment_trims: overrides.attachment_trims ?? Object.fromEntries(
       state.attachments
         .filter((a) => a.kind === "video" && a.trim_end != null)
         .map((a) => [a.id, [Number(a.trim_start) || 0, Number(a.trim_end)]])
     ),
     use_video_audio: !!state.useVideoAudio,
-    guide_audio: !!state.useVideoAudio && (overrides.mode || state.mode) === "V2V_GUIDE",
+    guide_audio: !!state.useVideoAudio && vidMode === "V2V_GUIDE",
     batch_count: overrides.batch_count || 1,
   };
 }
@@ -4504,14 +4663,15 @@ function populateSelectors() {
   if (cfg.comfy) {
     state.comfy = { ...state.comfy, ...cfg.comfy };
   }
-  state.mode = gen.mode || "REF2VA";
-  state.promptPreset = gen.prompt_preset || "auto_official";
+  state.mode = normalizeVideoMode(gen.mode, false);
+  state.promptPreset = normalizeVideoPreset(gen.prompt_preset);
   state.duration = Number(gen.duration || 8);
   state.h3SnapMode = gen.h3_snap_mode || "nearest";
+  state.videoAspectRatio = isValidAspectRatioStr(gen.aspect_ratio) ? gen.aspect_ratio : "9:16";
   const imgAr = getActiveImageAdapter() === "minimax_h3_image" ? state.h3_image.aspect_ratio : state.krea2.aspect_ratio;
   state.aspectRatio = state.activeModality === "image"
     ? (isValidAspectRatioStr(imgAr) ? imgAr : "16:9")
-    : (isValidAspectRatioStr(gen.aspect_ratio) ? gen.aspect_ratio : "9:16");
+    : state.videoAspectRatio;
   state.steps = clampSteps(gen.steps ?? 6);
   state.cfg = Number(gen.cfg ?? 1.0);
   state.seed = Number.isFinite(Number(gen.seed)) ? Math.trunc(Number(gen.seed)) : 0;
@@ -4521,6 +4681,8 @@ function populateSelectors() {
   state.hardware = { ...state.hardware, ...(cfg.hardware || {}) };
   state.loraQuantizedLayers = gen.lora_quantized_layers || "auto";
   state.loras = Array.isArray(gen.loras) ? gen.loras.map((r) => ({ ...r })) : [];
+  state.krea2.loras = Array.isArray(state.krea2.loras) ? state.krea2.loras.map((r) => ({ ...r })) : [];
+  state.h3_image.loras = Array.isArray(state.h3_image.loras) ? state.h3_image.loras.map((r) => ({ ...r })) : [];
   state.useVideoAudio = gen.use_video_audio ?? true;
   state.pipAutoOpen = !!(cfg.live_preview?.pip_auto_open ?? cfg.ui?.pip_auto_open ?? false);
   pip.setAutoOpen(state.pipAutoOpen);
@@ -4544,14 +4706,19 @@ function populateSelectors() {
     $("sidebar").classList.toggle("collapsed", !!uiCfg.sidebar_collapsed);
   }
 
-  state.unetName = cfg.comfy.default_unet;
-  state.unetWeightDtype = cfg.comfy.unet_weight_dtype || "default";
-  state.computeDtype = cfg.comfy.compute_dtype || "bf16";
-  state.enableFp16Accumulation = cfg.comfy.enable_fp16_accumulation !== false;
-  state.clipName = cfg.comfy.default_clip;
-  state.clipDevice = cfg.comfy.clip_device || "default";
-  state.videoVaeName = cfg.comfy.default_video_vae;
-  state.audioVaeName = cfg.comfy.default_audio_vae;
+  const initVidStack = getActiveVideoStack();
+  const initVComps = initVidStack?.components || {};
+  const initVLdr = initVidStack?.loader || {};
+  state.unetName = initVComps.unet || cfg.comfy.default_unet;
+  state.unetWeightDtype = initVLdr.unet_weight_dtype || cfg.comfy.unet_weight_dtype || "default";
+  state.computeDtype = initVLdr.compute_dtype || cfg.comfy.compute_dtype || "bf16";
+  state.enableFp16Accumulation = initVLdr.enable_fp16_accumulation !== undefined
+    ? !!initVLdr.enable_fp16_accumulation
+    : cfg.comfy.enable_fp16_accumulation !== false;
+  state.clipName = initVComps.clip || cfg.comfy.default_clip;
+  state.clipDevice = initVLdr.clip_device || cfg.comfy.clip_device || "default";
+  state.videoVaeName = initVComps.video_vae || cfg.comfy.default_video_vae;
+  state.audioVaeName = initVComps.audio_vae || cfg.comfy.default_audio_vae;
 
   state.attentionPreset = att.preset || "curveattn_vsa_chunked";
   state.cachePreset = att.cache_preset || "off";
@@ -5111,7 +5278,7 @@ function wireUI() {
   });
   $("btn-add-lora").addEventListener("click", (e) => {
     openLoraPicker(e.currentTarget, "", (chosen) => {
-      state.loras.push({ on: true, lora: chosen, strength: 1.0 });
+      getActiveLoras().push({ on: true, lora: chosen, strength: 1.0 });
       renderLoraRows();
       scheduleAutoSave(true);
     });
@@ -5933,7 +6100,6 @@ function renderFlyoutStacks() {
       });
       card.addEventListener("click", () => {
         setModality(st.modality, { stackId: st.id, persist: true });
-        loadAndRenderStackOverrides(st);
       });
       host.appendChild(card);
     }
@@ -6299,6 +6465,9 @@ async function saveStackEditor(activate = false) {
     setModality(modality, { stackId: sid, persist: true });
   } else if (isEdit && sid === state.activeImageStackId && state.activeModality === "image") {
     setModality("image", { stackId: sid, persist: false });
+  } else if (isEdit && sid === state.activeVideoStackId) {
+    hydrateVideoStateFromStack(getActiveVideoStack());
+    updateActiveBadges();
   }
   modal?.classList.add("hidden");
   renderFlyoutStacks();
@@ -6373,8 +6542,12 @@ function renderHubInstalled() {
       if (!confirm(`Delete custom stack "${st.name}"? Weight files on disk will not be removed.`)) return;
       const res = await api(`/api/stacks/${encodeURIComponent(st.id)}`, { method: "DELETE" });
       if (Array.isArray(res.stacks)) state.stacks = res.stacks;
-      if (res.active_video_stack_id) state.activeVideoStackId = res.active_video_stack_id;
+      if (res.active_video_stack_id) {
+        state.activeVideoStackId = res.active_video_stack_id;
+        hydrateVideoStateFromStack(getActiveVideoStack());
+      }
       if (res.active_image_stack_id) state.activeImageStackId = res.active_image_stack_id;
+      updateActiveBadges();
       renderFlyoutStacks();
       renderHubInstalled();
     });

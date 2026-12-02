@@ -1042,6 +1042,9 @@ def discover_local_models(
         key=lambda n: (0 if "turbo" in n.lower() else 1, n.lower()),
     )
     other_unets = [u for u in raw_unets if not _is_h3_unet(u)]
+    video_unet_candidates = [
+        u for u in raw_unets if not _is_h3_image_unet(u) and not _is_krea2_unet(u)
+    ]
     all_unets = h3_unets + other_unets
 
     raw_clips = _scan_comfy_dirs(("text_encoders", "clip"), (".safetensors",), check_quant=True)
@@ -1063,14 +1066,18 @@ def discover_local_models(
 
     raw_vaes = _scan_comfy_dirs(("vae",), (".safetensors",), check_quant=True)
     video_vaes = sorted(
-        raw_vaes,
-        key=lambda n: (
-            0 if "sol_vae" in n.lower() else (3 if "audio_vae" in n.lower() else (2 if _is_h3_image_vae(n) else 1)),
-            n.lower(),
-        ),
+        [
+            v
+            for v in raw_vaes
+            if not _is_h3_image_vae(v)
+            and not _is_krea2_vae(v)
+            and "audio_vae" not in v.lower()
+            and "audio" not in v.lower()
+        ],
+        key=lambda n: (0 if "sol_vae" in n.lower() else 1, n.lower()),
     )
     audio_vaes = sorted(
-        raw_vaes,
+        [v for v in raw_vaes if "audio_vae" in v.lower() or "audio" in v.lower()],
         key=lambda n: (0 if "audio_vae" in n.lower() else 1, n.lower()),
     )
     krea2_vaes = sorted(
@@ -1142,7 +1149,7 @@ def discover_local_models(
     )
 
     return {
-        "h3_unets": h3_unets or all_unets,
+        "h3_unets": h3_unets or video_unet_candidates,
         "h3_image_unets": h3_image_unets,
         "krea2_unets": krea2_unets,
         "all_unets": all_unets,
@@ -1321,11 +1328,29 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
     )
     cfg.discovered_models = discovered
 
+    if cfg.comfy.default_unet in discovered["h3_image_unets"] or cfg.comfy.default_unet in discovered["krea2_unets"]:
+        cfg.comfy.default_unet = ""
     cfg.comfy.default_unet = _pick_existing(
-        cfg.comfy.default_unet, discovered["all_unets"] or discovered["h3_unets"], "h3"
+        cfg.comfy.default_unet, discovered["h3_unets"], "h3"
     )
-    cfg.comfy.default_clip = _pick_existing(cfg.comfy.default_clip, discovered["text_encoders"], "minimax")
+    if cfg.comfy.default_clip in discovered["krea2_clips"]:
+        cfg.comfy.default_clip = ""
+    cfg.comfy.default_clip = _pick_existing(
+        cfg.comfy.default_clip, discovered["h3_clips"] or discovered["text_encoders"], "minimax"
+    )
+    if (
+        cfg.comfy.default_video_vae in discovered["h3_image_vaes"]
+        or cfg.comfy.default_video_vae in discovered["krea2_vaes"]
+        or cfg.comfy.default_video_vae in discovered["audio_vaes"]
+    ):
+        cfg.comfy.default_video_vae = ""
     cfg.comfy.default_video_vae = _pick_existing(cfg.comfy.default_video_vae, discovered["video_vaes"], "sol_vae")
+    if (
+        cfg.comfy.default_audio_vae in discovered["h3_image_vaes"]
+        or cfg.comfy.default_audio_vae in discovered["krea2_vaes"]
+        or cfg.comfy.default_audio_vae in discovered["video_vaes"]
+    ):
+        cfg.comfy.default_audio_vae = ""
     cfg.comfy.default_audio_vae = _pick_existing(cfg.comfy.default_audio_vae, discovered["audio_vaes"], "audio_vae")
     if cfg.comfy.default_tae_decoder != "auto":
         cfg.comfy.default_tae_decoder = _pick_existing(

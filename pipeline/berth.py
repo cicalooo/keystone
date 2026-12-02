@@ -534,11 +534,12 @@ class BerthClient:
 
 
     async def query_berth_cli_status(self) -> dict[str, Any] | None:
-        if not Path(self.config.berth_bin).is_file():
+        berth_bin = resolve_binary(self.config.berth_bin, (str(Path.home() / ".local" / "bin" / "berth"), "berth"))
+        if not berth_bin:
             return None
         try:
             proc = await asyncio.create_subprocess_exec(
-                self.config.berth_bin,
+                berth_bin,
                 "status",
                 "--format",
                 "json",

@@ -517,3 +517,137 @@ def test_reload_llm_engine_revives_missing_daemon_when_gateway_managed(tmp_path)
             gw.kill()
         except Exception:
             pass
+
+
+def test_query_berth_cli_status_resolves_bare_binary_on_path(tmp_path):
+    """BerthClient.query_berth_cli_status() must resolve bare 'berth' via PATH
+    instead of checking Path('berth').is_file() in CWD and falsely reporting unreachable."""
+    import os
+    from pipeline.berth import BerthClient
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+    fake_berth = bin_dir / "berth"
+    fake_berth.write_text('#!/bin/sh\necho \'{"leases":[{"engine":"keystone-comfyui","state":"active"}]}\'\n')
+    fake_berth.chmod(0o755)
+
+    old_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = f"{bin_dir}:{old_path}"
+    try:
+        cfg = load_pipeline_config(tmp_path / "nonexistent.json")
+        cfg.berth.berth_bin = "berth"
+        client = BerthClient(cfg)
+
+        async def _run():
+            try:
+                return await client.query_berth_cli_status()
+            finally:
+                await client.close()
+
+        status = asyncio.run(_run())
+        assert isinstance(status, dict)
+        assert status["leases"][0]["engine"] == "keystone-comfyui"
+    finally:
+        os.environ["PATH"] = old_path
+
+
+def test_midchat_modality_and_stack_switching_routes_cleanly(tmp_path):
+    """Switching modality/stack mid-chat must route /api/workflow/preview and /api/generate
+    to the requested modality & stack without letting stale modes or missing weights slip through."""
+    import json
+    import struct
+    from pipeline.stacks import upsert_stack
+
+    def _w(p: Path) -> None:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        hdr = json.dumps({"__metadata__": {"format": "pt"}}).encode("utf-8")
+        p.write_bytes(struct.pack("<Q", len(hdr)) + hdr)
+
+    store_dir = tmp_path / "models"
+    _w(store_dir / "diffusion_models" / "minimax_h3_base.safetensors")
+    _w(store_dir / "diffusion_models" / "minimax_h3_custom.safetensors")
+    _w(store_dir / "diffusion_models" / "minimax_h3_image_pruned.safetensors")
+    _w(store_dir / "diffusion_models" / "krea2_turbo_int8.safetensors")
+    _w(store_dir / "text_encoders" / "minimax_h3_clip.safetensors")
+    _w(store_dir / "text_encoders" / "qwen3vl_4b_krea2.safetensors")
+    _w(store_dir / "vae" / "minimax_h3_sol_vae.safetensors")
+    _w(store_dir / "vae" / "minimax_h3_audio_vae.safetensors")
+    _w(store_dir / "vae" / "minimax_h3_image_vae.safetensors")
+    _w(store_dir / "vae" / "qwen_image_vae.safetensors")
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({
+        "state_dir": str(tmp_path / "state"),
+        "model_stores": {"comfy_model_dirs": [str(store_dir)], "llm_model_dirs": []},
+        "comfy": {"comfy_root": str(tmp_path / "no_comfy")},
+    }), encoding="utf-8")
+
+    async def _run():
+        pipe = load_pipeline(cfg_path)
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
+
+        # Add a second custom H3 Video stack using minimax_h3_custom.safetensors
+        pipe.stacks = upsert_stack(pipe.config, pipe.stacks, {
+            "id": "custom_vid_stack",
+            "name": "Custom H3 Video",
+            "modality": "video",
+            "adapter": "minimax_h3",
+            "components": {
+                "unet": "minimax_h3_custom.safetensors",
+                "clip": "minimax_h3_clip.safetensors",
+                "video_vae": "minimax_h3_sol_vae.safetensors",
+                "audio_vae": "minimax_h3_audio_vae.safetensors",
+            },
+        })
+
+        st = _make_test_store(tmp_path, "studio.db")
+        app = create_app(pipeline=pipe, store=st)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                r_idx = await client.get("/")
+                tok = _extract_stream_token(await r_idx.text())
+                hdrs = {STREAM_TOKEN_HEADER: tok}
+
+                # 1. Switched to Video mid-chat while a stale image mode H3_IMG_REF was carried over
+                r1 = await client.post("/api/workflow/preview", headers=hdrs, json={
+                    "modality": "video",
+                    "stack_id": "custom_vid_stack",
+                    "mode": "H3_IMG_REF",
+                    "prompt": "camera pans across neon alley",
+                })
+                assert r1.status == 200
+                d1 = await r1.json()
+                assert d1["meta"]["unet"] == "minimax_h3_custom.safetensors"
+                assert d1["workflow"][d1["meta"]["ref_gen_node_id"]]["_meta"]["title"] == "Keystone Reference Generation (T2VA)"
+                assert d1["workflow"][d1["meta"]["save_node_id"]]["class_type"] == "KeystoneSaveVideo"
+
+                # 2. Explicit Krea 2 stack_id must win over stale H3_IMG_REF mode
+                r2 = await client.post("/api/workflow/preview", headers=hdrs, json={
+                    "modality": "image",
+                    "stack_id": "krea2_turbo_studio",
+                    "mode": "H3_IMG_REF",
+                    "prompt": "editorial portrait",
+                })
+                assert r2.status == 200
+                d2 = await r2.json()
+                assert d2["meta"]["unet"] == "krea2_turbo_int8.safetensors"
+                assert d2["meta"]["mode"] == "KREA2_T2I"
+
+                # 3. Video /api/generate pre-validates missing VAE weights with HTTP 400
+                pipe.config.comfy.default_video_vae = ""
+                pipe.stacks[0]["components"]["video_vae"] = ""
+                r3 = await client.post("/api/generate", headers=hdrs, json={
+                    "modality": "video",
+                    "stack_id": "minimax_h3_default",
+                    "prompt": "test missing vae",
+                    "video_vae_name": "",
+                })
+                assert r3.status == 400
+                d3 = await r3.json()
+                assert "Video VAE" in d3["error"]
+        finally:
+            st.close()
+
+    asyncio.run(_run())

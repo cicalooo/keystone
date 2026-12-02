@@ -318,18 +318,79 @@ def _backfill_empty_slots(stacks: list[dict[str, Any]], cfg: PipelineConfig, dis
                     comps["vae"] = cand
                     changed = True
         elif st.get("adapter") == "minimax_h3":
-            if not comps.get("unet") and cfg.comfy.default_unet:
-                comps["unet"] = cfg.comfy.default_unet
-                changed = True
-            if not comps.get("clip") and cfg.comfy.default_clip:
-                comps["clip"] = cfg.comfy.default_clip
-                changed = True
-            if not comps.get("video_vae") and cfg.comfy.default_video_vae:
-                comps["video_vae"] = cfg.comfy.default_video_vae
-                changed = True
-            if not comps.get("audio_vae") and cfg.comfy.default_audio_vae:
-                comps["audio_vae"] = cfg.comfy.default_audio_vae
-                changed = True
+            bad_video_unets = set(discovered.get("h3_image_unets") or []) | set(discovered.get("krea2_unets") or [])
+            bad_video_clips = set(discovered.get("krea2_clips") or [])
+            bad_video_vaes = (
+                set(discovered.get("h3_image_vaes") or [])
+                | set(discovered.get("krea2_vaes") or [])
+                | set(discovered.get("audio_vaes") or [])
+            )
+            bad_audio_vaes = (
+                set(discovered.get("h3_image_vaes") or [])
+                | set(discovered.get("krea2_vaes") or [])
+                | set(discovered.get("video_vaes") or [])
+            )
+
+            def _is_polluted_video_unet(val: str) -> bool:
+                low = val.lower()
+                return bool(
+                    val in bad_video_unets
+                    or any(k in low for k in ("h3_image", "h3-image", "h3image", "krea"))
+                )
+
+            def _is_polluted_video_vae(val: str) -> bool:
+                low = val.lower()
+                return bool(
+                    val in bad_video_vaes
+                    or any(k in low for k in ("h3_image", "h3-image", "qwen_image_vae", "audio_vae"))
+                )
+
+            def _is_polluted_audio_vae(val: str) -> bool:
+                low = val.lower()
+                return bool(
+                    val in bad_audio_vaes
+                    or any(k in low for k in ("h3_image", "h3-image", "qwen_image_vae", "sol_vae"))
+                )
+
+            cur_unet = str(comps.get("unet") or "")
+            if (not cur_unet or _is_polluted_video_unet(cur_unet)):
+                repl_unet = cfg.comfy.default_unet or (list(discovered.get("h3_unets") or []) or [""])[0]
+                if repl_unet and repl_unet != cur_unet:
+                    comps["unet"] = repl_unet
+                    changed = True
+                elif cur_unet and _is_polluted_video_unet(cur_unet):
+                    comps["unet"] = ""
+                    changed = True
+
+            cur_clip = str(comps.get("clip") or "")
+            if not cur_clip or cur_clip in bad_video_clips:
+                repl_clip = cfg.comfy.default_clip or (list(discovered.get("h3_clips") or []) or [""])[0]
+                if repl_clip and repl_clip != cur_clip:
+                    comps["clip"] = repl_clip
+                    changed = True
+                elif cur_clip and cur_clip in bad_video_clips:
+                    comps["clip"] = ""
+                    changed = True
+
+            cur_vvae = str(comps.get("video_vae") or "")
+            if not cur_vvae or _is_polluted_video_vae(cur_vvae):
+                repl_vvae = cfg.comfy.default_video_vae or (list(discovered.get("video_vaes") or []) or [""])[0]
+                if repl_vvae and repl_vvae != cur_vvae:
+                    comps["video_vae"] = repl_vvae
+                    changed = True
+                elif cur_vvae and _is_polluted_video_vae(cur_vvae):
+                    comps["video_vae"] = ""
+                    changed = True
+
+            cur_avae = str(comps.get("audio_vae") or "")
+            if not cur_avae or _is_polluted_audio_vae(cur_avae):
+                repl_avae = cfg.comfy.default_audio_vae or (list(discovered.get("audio_vaes") or []) or [""])[0]
+                if repl_avae and repl_avae != cur_avae:
+                    comps["audio_vae"] = repl_avae
+                    changed = True
+                elif cur_avae and _is_polluted_audio_vae(cur_avae):
+                    comps["audio_vae"] = ""
+                    changed = True
     return changed
 
 

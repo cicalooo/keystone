@@ -307,3 +307,57 @@ def test_krea2_unassigned_edit_lora_not_backfilled_and_cleared_on_bind(tmp_path)
     k2_bound = next(s for s in bound_stacks if s["id"] == DEFAULT_KREA2_STACK_ID)
     assert k2_bound["components"]["edit_loras"]["identity_v2"] == "krea2_identity_edit_v2.safetensors"
     assert "identity_v2" not in (k2_bound["components"].get("edit_loras_unassigned") or [])
+
+
+def test_video_defaults_and_stack_autoheal_exclude_image_weights(tmp_path):
+    """Image-only UNETs/VAEs must never leak into H3 Video defaults, and polluted video
+    stack slots auto-heal once valid H3 video weights exist on disk."""
+    from pipeline.stacks import save_stacks
+
+    store = tmp_path / "models"
+    _touch(store / "diffusion_models" / "minimax_h3_image_pruned_int8_convrot.safetensors")
+    _touch(store / "diffusion_models" / "krea2_turbo_int8_convrot.safetensors")
+    _touch(store / "text_encoders" / "qwen3vl_4b_int8_convrot.safetensors")
+    _touch(store / "vae" / "minimax_h3_image_vae_fp16.safetensors")
+    _touch(store / "vae" / "qwen_image_vae.safetensors")
+
+    cfg_path = tmp_path / "config.json"
+    state_dir = tmp_path / "state"
+    cfg_path.write_text(json.dumps({
+        "state_dir": str(state_dir),
+        "model_stores": {"comfy_model_dirs": [str(store)], "llm_model_dirs": []},
+        "comfy": {"comfy_root": str(tmp_path / "no_comfy")},
+    }), encoding="utf-8")
+
+    cfg = load_pipeline_config(cfg_path)
+    assert cfg.comfy.default_unet == ""
+    assert cfg.comfy.default_video_vae == ""
+    assert cfg.comfy.default_audio_vae == ""
+    assert cfg.discovered_models["h3_unets"] == []
+    assert cfg.discovered_models["video_vaes"] == []
+    assert cfg.discovered_models["audio_vaes"] == []
+
+    # Create a polluted stacks.json with image weights stuffed into minimax_h3_default
+    stacks = load_stacks(cfg, cfg.discovered_models)
+    h3_vid = next(s for s in stacks if s["id"] == DEFAULT_H3_STACK_ID)
+    h3_vid["components"]["unet"] = "minimax_h3_image_pruned_int8_convrot.safetensors"
+    h3_vid["components"]["video_vae"] = "minimax_h3_image_vae_fp16.safetensors"
+    h3_vid["components"]["audio_vae"] = "minimax_h3_image_vae_fp16.safetensors"
+    save_stacks(cfg, stacks)
+
+    # Now add real MiniMax H3 Video weights and reload
+    _touch(store / "diffusion_models" / "minimax_h3_fl2va_pruned_w6a8.safetensors")
+    _touch(store / "text_encoders" / "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")
+    _touch(store / "vae" / "minimax_h3_sol_vae.safetensors")
+    _touch(store / "vae" / "minimax_h3_audio_vae.safetensors")
+
+    cfg2 = load_pipeline_config(cfg_path)
+    assert cfg2.comfy.default_unet == "minimax_h3_fl2va_pruned_w6a8.safetensors"
+    assert cfg2.comfy.default_video_vae == "minimax_h3_sol_vae.safetensors"
+    assert cfg2.comfy.default_audio_vae == "minimax_h3_audio_vae.safetensors"
+
+    healed = load_stacks(cfg2, cfg2.discovered_models)
+    h3_healed = next(s for s in healed if s["id"] == DEFAULT_H3_STACK_ID)
+    assert h3_healed["components"]["unet"] == "minimax_h3_fl2va_pruned_w6a8.safetensors"
+    assert h3_healed["components"]["video_vae"] == "minimax_h3_sol_vae.safetensors"
+    assert h3_healed["components"]["audio_vae"] == "minimax_h3_audio_vae.safetensors"

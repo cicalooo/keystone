@@ -44,13 +44,14 @@ from pipeline.stacks import (
     get_stack,
     upsert_stack,
 )
-from pipeline.vision_llm import H3_IMAGE_PROMPT_PRESETS, KREA2_PROMPT_PRESETS, apply_attachment_trims
+from pipeline.vision_llm import H3_IMAGE_PROMPT_PRESETS, KREA2_PROMPT_PRESETS, PROMPT_PRESETS, apply_attachment_trims
 from pipeline.loader import KeystonePipeline
 from server.downloads import DownloadManager
 from server.store import StudioStore
 from server.vault import VaultError, VaultLockedError
 
 LOGGER = logging.getLogger("keystone.server")
+_VIDEO_MODES = ("T2VA", "I2VA", "REF2VA", "V2V_GUIDE")
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = STUDIO_ROOT / "web"
 SESSION_COOKIE = "keystone_chat_session"
@@ -1114,10 +1115,14 @@ class StudioServer:
                 if preset not in KREA2_PROMPT_PRESETS:
                     preset = "krea2_auto"
         else:
-            if attachments and mode == "T2VA":
+            if mode not in _VIDEO_MODES:
+                mode = "REF2VA" if attachments else "T2VA"
+            elif attachments and mode == "T2VA":
                 mode = "REF2VA"
             elif not attachments and mode in ("REF2VA", "I2VA", "V2V_GUIDE"):
                 mode = "T2VA"
+            if preset in H3_IMAGE_PROMPT_PRESETS or preset in KREA2_PROMPT_PRESETS or preset not in PROMPT_PRESETS:
+                preset = "auto_official"
         use_video_audio = bool(body.get("use_video_audio", cfg.generation.use_video_audio))
         has_video_ref = any(a.get("kind") == "video" for a in attachments)
         if modality == "video" and mode == "REF2VA" and has_video_ref:
@@ -1237,6 +1242,8 @@ class StudioServer:
             if msg and msg.get("attachments"):
                 attachments = msg["attachments"]
         requested_mode = str(body.get("mode") or "").upper()
+        if requested_mode not in _VIDEO_MODES:
+            requested_mode = ""
         if not attachments and body.get("conversation_id") and requested_mode != "T2VA":
             conv = self.store.get_conversation(str(body["conversation_id"]))
             if conv and conv.get("ref_attachments"):
@@ -1245,6 +1252,15 @@ class StudioServer:
         ref_images = [a["path"] for a in attachments if a.get("kind") == "image"]
         ref_videos = [a["path"] for a in attachments if a.get("kind") == "video"]
         ref_audios = [a["path"] for a in attachments if a.get("kind") == "audio"]
+        has_refs = bool(ref_images or ref_videos or ref_audios)
+        effective_mode = requested_mode or ("REF2VA" if has_refs else "T2VA")
+
+        video_stack = (
+            get_stack(self.pipeline.stacks, body.get("stack_id") or cfg.active_video_stack_id)
+            or get_active_stack(cfg, self.pipeline.stacks, modality="video")
+        )
+        v_comps = (video_stack or {}).get("components") or {}
+        v_loader = (video_stack or {}).get("loader") or {}
 
         loras_in = body["loras"] if "loras" in body and body["loras"] is not None else cfg.generation.loras
         raw_ar = str(body.get("aspect_ratio") or cfg.generation.aspect_ratio or "9:16")
@@ -1274,22 +1290,22 @@ class StudioServer:
                         video_trims[str(a["path"])] = [max(0.0, ws), we]
         req = H3GenerationRequest(
             prompt=str(body.get("prompt") or "").strip(),
-            mode=str(body.get("mode") or ("REF2VA" if (ref_images or ref_videos or ref_audios) else "T2VA")),
+            mode=effective_mode,
             duration=round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2),
             h3_snap_mode=body.get("h3_snap_mode") or cfg.generation.h3_snap_mode,
             aspect_ratio=raw_ar,
-            unet_name=body.get("unet_name") or None,
-            unet_weight_dtype=body.get("unet_weight_dtype") or None,
-            compute_dtype=body.get("compute_dtype") or None,
+            unet_name=body.get("unet_name") or v_comps.get("unet") or None,
+            unet_weight_dtype=body.get("unet_weight_dtype") or v_loader.get("unet_weight_dtype") or None,
+            compute_dtype=body.get("compute_dtype") or v_loader.get("compute_dtype") or None,
             enable_fp16_accumulation=(
                 bool(body["enable_fp16_accumulation"])
                 if "enable_fp16_accumulation" in body and body["enable_fp16_accumulation"] is not None
-                else None
+                else (bool(v_loader["enable_fp16_accumulation"]) if "enable_fp16_accumulation" in v_loader else None)
             ),
-            clip_name=body.get("clip_name") or None,
-            clip_device=body.get("clip_device") or None,
-            video_vae_name=body.get("video_vae_name") or None,
-            audio_vae_name=body.get("audio_vae_name") or None,
+            clip_name=body.get("clip_name") or v_comps.get("clip") or None,
+            clip_device=body.get("clip_device") or v_loader.get("clip_device") or None,
+            video_vae_name=body.get("video_vae_name") or v_comps.get("video_vae") or None,
+            audio_vae_name=body.get("audio_vae_name") or v_comps.get("audio_vae") or None,
             steps=steps_val,
             cfg=float(body.get("cfg") if body.get("cfg") is not None else cfg.generation.cfg),
             seed=int(body["seed"]) if body.get("seed") is not None else int(cfg.generation.seed),
@@ -1318,14 +1334,19 @@ class StudioServer:
         cfg = self.pipeline.config
         raw_mode = str(body.get("mode") or "").upper()
         explicit_adapter = str(body.get("adapter") or "").strip()
-        stack_id = body.get("stack_id") or cfg.active_image_stack_id
-        stack = get_stack(self.pipeline.stacks, stack_id) or get_active_stack(cfg, self.pipeline.stacks, modality="image")
+        explicit_stack_id = str(body.get("stack_id") or "").strip()
+        explicit_stack = get_stack(self.pipeline.stacks, explicit_stack_id) if explicit_stack_id else None
+        stack_id = explicit_stack_id or cfg.active_image_stack_id
+        stack = explicit_stack or get_stack(self.pipeline.stacks, stack_id) or get_active_stack(cfg, self.pipeline.stacks, modality="image")
 
         if explicit_adapter in ("minimax_h3_image", "krea2_turbo_kredit"):
             if stack and stack.get("adapter") == explicit_adapter:
                 return explicit_adapter, stack
             matched = next((s for s in self.pipeline.stacks if s.get("adapter") == explicit_adapter), stack)
             return explicit_adapter, matched
+
+        if explicit_stack and explicit_stack.get("adapter") in ("minimax_h3_image", "krea2_turbo_kredit"):
+            return str(explicit_stack["adapter"]), explicit_stack
 
         if raw_mode.startswith("H3_IMG"):
             if stack and stack.get("adapter") == "minimax_h3_image":
@@ -1426,7 +1447,11 @@ class StudioServer:
         )
         return req, attachments, (stack.get("id") if stack else None)
 
-    def _krea2_request_from_body(self, body: dict[str, Any]) -> tuple[Krea2GenerationRequest, list[dict[str, Any]], str | None]:
+    def _krea2_request_from_body(
+        self,
+        body: dict[str, Any],
+        stack: dict[str, Any] | None = None,
+    ) -> tuple[Krea2GenerationRequest, list[dict[str, Any]], str | None]:
         cfg = self.pipeline.config
         att_ids = list(body.get("attachment_ids") or [])
         attachments = self.store.get_attachments(att_ids)
@@ -1441,8 +1466,12 @@ class StudioServer:
                 attachments = list(conv["ref_attachments"])
 
         ref_images = [a["path"] for a in attachments if a.get("kind") == "image"][:2]
-        stack_id = body.get("stack_id") or cfg.active_image_stack_id
-        stack = get_stack(self.pipeline.stacks, stack_id) or get_active_stack(cfg, self.pipeline.stacks, modality="image")
+        if stack is None:
+            stack_id = body.get("stack_id") or cfg.active_image_stack_id
+            stack = get_stack(self.pipeline.stacks, stack_id) or next(
+                (s for s in self.pipeline.stacks if s.get("adapter") == "krea2_turbo_kredit"),
+                None,
+            ) or get_active_stack(cfg, self.pipeline.stacks, modality="image")
         ed = (stack or {}).get("edit_defaults") or {}
         raw_ar, _, _ = parse_aspect_ratio_wh(
             str(body.get("aspect_ratio") or cfg.krea2.aspect_ratio or "16:9"),
@@ -1522,14 +1551,18 @@ class StudioServer:
             return denied
         body = await request.json()
         raw_mode = str(body.get("mode") or "").upper()
-        is_image = str(body.get("modality") or "").lower() == "image" or raw_mode.startswith(("KREA2", "H3_IMG"))
+        explicit_mod = str(body.get("modality") or "").strip().lower()
+        if explicit_mod in ("video", "image"):
+            is_image = explicit_mod == "image"
+        else:
+            is_image = raw_mode.startswith(("KREA2", "H3_IMG")) or self.pipeline.config.active_modality == "image"
         if is_image:
             img_adapter, img_stack = self._resolve_image_adapter(body)
             if img_adapter == "minimax_h3_image":
                 h3img_req, _, stack_id = self._h3_image_request_from_body(body, stack=img_stack)
                 graph, meta = self.pipeline.build_h3_image_workflow(h3img_req, stack_id=stack_id, stage_paths=False)
                 return web.json_response({"workflow": graph, "meta": meta})
-            k2_req, _, stack_id = self._krea2_request_from_body(body)
+            k2_req, _, stack_id = self._krea2_request_from_body(body, stack=img_stack)
             try:
                 graph, meta = self.pipeline.build_krea2_workflow(k2_req, stack_id=stack_id, stage_paths=False)
             except MissingEditLoraError as exc:
@@ -1548,7 +1581,11 @@ class StudioServer:
             return denied
         body = await request.json()
         raw_mode = str(body.get("mode") or "").upper()
-        is_image = str(body.get("modality") or "").lower() == "image" or raw_mode.startswith(("KREA2", "H3_IMG"))
+        explicit_mod = str(body.get("modality") or "").strip().lower()
+        if explicit_mod in ("video", "image"):
+            is_image = explicit_mod == "image"
+        else:
+            is_image = raw_mode.startswith(("KREA2", "H3_IMG")) or self.pipeline.config.active_modality == "image"
 
         if is_image:
             img_adapter, img_stack = self._resolve_image_adapter(body)
@@ -1556,6 +1593,10 @@ class StudioServer:
                 h3img_req, attachments, stack_id = self._h3_image_request_from_body(body, stack=img_stack)
                 if not h3img_req.prompt:
                     return web.json_response({"error": "Prompt is required."}, status=400)
+                try:
+                    self.pipeline.build_h3_image_workflow(h3img_req, stack_id=stack_id, stage_paths=False)
+                except ValueError as exc:
+                    return web.json_response({"error": str(exc)}, status=400)
                 batch_count = max(1, min(4, int(body.get("batch_count") or body.get("batch_size") or 1)))
                 cid = str(body.get("conversation_id") or "")
                 mid = str(body.get("message_id") or "")
@@ -1621,7 +1662,7 @@ class StudioServer:
                     await self.broadcast({"type": "job_queued", "job": job})
                 return web.json_response({"jobs": created_jobs, "conversation_id": cid, "message": created_message})
 
-            k2_req, attachments, stack_id = self._krea2_request_from_body(body)
+            k2_req, attachments, stack_id = self._krea2_request_from_body(body, stack=img_stack)
             if not k2_req.prompt:
                 return web.json_response({"error": "Prompt is required."}, status=400)
             cid = str(body.get("conversation_id") or "")
@@ -1634,6 +1675,8 @@ class StudioServer:
             # missing-LoRA / auto-download flows never leave orphaned duplicate chat turns.
             try:
                 self.pipeline.build_krea2_workflow(k2_req, stack_id=stack_id, stage_paths=False)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
             except MissingEditLoraError as exc:
                 payload = self._missing_lora_payload(exc)
                 if self.pipeline.config.krea2.auto_download_edit_loras == "auto":
@@ -1739,6 +1782,26 @@ class StudioServer:
         req, attachments = self._request_from_body(body)
         if not req.prompt:
             return web.json_response({"error": "Prompt is required."}, status=400)
+        cfg = self.pipeline.config
+        missing_video: list[str] = []
+        if not (req.unet_name or cfg.comfy.default_unet):
+            missing_video.append("UNET")
+        if not (req.clip_name or cfg.comfy.default_clip):
+            missing_video.append("CLIP")
+        if not (req.video_vae_name or cfg.comfy.default_video_vae):
+            missing_video.append("Video VAE")
+        if not (req.audio_vae_name or cfg.comfy.default_audio_vae):
+            missing_video.append("Audio VAE")
+        if missing_video:
+            return web.json_response(
+                {
+                    "error": (
+                        f"MiniMax H3 Video stack is missing required weight(s): {', '.join(missing_video)}. "
+                        "Open Models to select or download them."
+                    )
+                },
+                status=400,
+            )
         batch_count = max(1, min(4, int(body.get("batch_count") or 1)))
         cid = str(body.get("conversation_id") or "")
         mid = str(body.get("message_id") or "")
