@@ -78,3 +78,19 @@ def test_keystone_single_shape_logo_svg_valid():
     assert "<svg" in txt and "</svg>" in txt
     assert txt.count("<path") == 1, "Minimalistic single-shape logo must contain exactly one <path>"
     assert "currentColor" in txt
+
+
+def test_keystone_readme_logo_svg_valid():
+    import xml.etree.ElementTree as ET
+
+    svg_path = KEYSTONE_ROOT / "web" / "assets" / "keystone-logo-readme.svg"
+    assert svg_path.is_file()
+    txt = svg_path.read_text(encoding="utf-8")
+    root = ET.fromstring(txt)
+    assert root.tag.endswith("svg")
+    assert txt.count("<path") == 1
+    assert 'fill="#ffffff"' in txt
+    assert 'stroke="#000000"' in txt
+    assert "<filter" in txt and "<feGaussianBlur" in txt and "<feOffset" in txt
+    readme_txt = (KEYSTONE_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "web/assets/keystone-logo-readme.svg" in readme_txt
