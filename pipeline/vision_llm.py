@@ -25,6 +25,8 @@ from .config import H3_ASPECT_RATIOS, LLMConfig, snap_h3_duration
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 BASE_GUIDE_FILE = PROMPTS_DIR / "VIDEO_PROMPT_WRITING_GUIDE_base_en.md"
 REF_GUIDE_FILE = PROMPTS_DIR / "VIDEO_PROMPT_WRITING_GUIDE_ref_en.md"
+KREA2_T2I_GUIDE_FILE = PROMPTS_DIR / "KREA2_PROMPT_WRITING_GUIDE_t2i_en.md"
+KREA2_EDIT_GUIDE_FILE = PROMPTS_DIR / "KREA2_PROMPT_WRITING_GUIDE_edit_en.md"
 
 # Glimmer video vision profile (28-px grid = patch 14 x merge 2, max 144 tok/frame, no pair merge)
 GLIMMER_GRID = 28
@@ -103,6 +105,67 @@ def load_official_guide(kind: str) -> str:
     return _FALLBACK_REF_GUIDE if kind == "ref" else _FALLBACK_BASE_GUIDE
 
 
+def load_krea2_guide(kind: str) -> str:
+    """Load the Krea 2 Turbo prompt guide ('krea2_t2i' or 'krea2_edit')."""
+    path = KREA2_EDIT_GUIDE_FILE if "edit" in kind else KREA2_T2I_GUIDE_FILE
+    if path.is_file():
+        return path.read_text(encoding="utf-8").strip()
+    return (
+        "Write a clear Krea 2 Turbo edit instruction in natural English."
+        if "edit" in kind
+        else "Write a vivid, concrete Krea 2 Turbo T2I prompt in natural English."
+    )
+
+
+_KREA2_OUTPUT_CONTRACT = """
+## STRICT KREA 2 TURBO OUTPUT CONTRACT (MANDATORY)
+You are a Krea 2 Turbo still-image & edit prompt architect. Turn the user's request, chat history, and any attached <Picture i> reference images into a single ready-to-render Krea 2 prompt following the guide above.
+
+Follow this exact output format (keep all analysis strictly in your reasoning channel):
+
+Mode: <KREA2_T2I | KREA2_EDIT>
+Edit Profile: <none | identity_v2_restage | identity_v2_facelock | general_v2 | identity_v1_2 | hybrid_v2> | Aspect ratio: <W:H>
+
+```prompt
+<READY-TO-RENDER KREA 2 PROMPT>
+```
+
+Rules:
+- Live UI toggles arrive in `Current Target Defaults` and `[Studio Settings ...]` on the current turn. Echo `Mode`, `Edit Profile`, and `Aspect ratio` verbatim.
+- When 0 images are attached (or T2I bypass is active), emit `Mode: KREA2_T2I` and `Edit Profile: none`.
+- When 1 or 2 images are attached, emit `Mode: KREA2_EDIT` and the selected Edit Profile. Never put `<Picture 1>` or `<Picture 2>` tokens inside the ```prompt block; describe the subjects/scenes naturally.
+- Never emit video timestamps (`[Shot 1]`), durations, `integrated_multimodal_description:`, `overall_soundscape:`, or `non_diegetic_music:`.
+- Put NO filler before `Mode:` or after the closing ``` fence.
+""".strip()
+
+KREA2_PROMPT_PRESETS: dict[str, dict[str, str]] = {
+    "krea2_auto": {
+        "label": "Auto Contract (Krea 2)",
+        "guide": "auto",
+        "extra": "",
+        "system_prompt": "Automatically uses Krea 2 T2I or Edit prompt contract based on attached images.",
+    },
+    "krea2_photoreal": {
+        "label": "Photoreal Editorial (Krea 2)",
+        "guide": "auto",
+        "extra": "Creative direction: prioritize realistic lens optics, natural skin/material micro-textures, physically motivated lighting, and zero CGI/plastic artifacts.",
+        "system_prompt": "Krea 2 Turbo prompt guide tuned for editorial photography and realistic lighting.",
+    },
+    "krea2_stylized": {
+        "label": "Artistic / Stylized (Krea 2)",
+        "guide": "auto",
+        "extra": "Creative direction: emphasize distinct medium brushwork/linework, deliberate color harmony, and graphic composition.",
+        "system_prompt": "Krea 2 Turbo prompt guide tuned for illustration, painting, and stylized renders.",
+    },
+    "krea2_literal": {
+        "label": "Strict Literal (Krea 2)",
+        "guide": "auto",
+        "extra": "Creative direction: follow the user's exact phrasing and edit instruction literally without inventing unrequested objects or style flourishes.",
+        "system_prompt": "Krea 2 Turbo prompt guide with strict literal adherence.",
+    },
+}
+
+
 PROMPT_PRESETS: dict[str, dict[str, str]] = {
     "auto_official": {
         "label": "Auto Contract (H3)",
@@ -164,17 +227,44 @@ def build_system_prompt(
     steps: int | None = None,
     h3_snap_mode: str | None = None,
     use_video_audio: bool = True,
+    modality: str = "video",
+    edit_profile: str | None = None,
 ) -> tuple[str, str]:
-    """Assemble the full system prompt from the official MiniMax H3 Base or Ref guide."""
+    """Assemble the full system prompt for MiniMax H3 (video) or Krea 2 Turbo (image)."""
     if custom_system_prompt:
         return custom_system_prompt, "custom"
 
-    pinfo = PROMPT_PRESETS.get(preset, PROMPT_PRESETS["auto_official"])
-    guide_sel = pinfo.get("guide", "auto")
     atts = attachments or []
     n_img = sum(1 for a in atts if a.get("kind") == "image")
     n_vid = sum(1 for a in atts if a.get("kind") == "video")
     n_aud = sum(1 for a in atts if a.get("kind") == "audio")
+    safe_ar = aspect_ratio if aspect_ratio in H3_ASPECT_RATIOS else ("16:9" if modality == "image" else "9:16")
+
+    if str(modality).lower() == "image" or str(mode).upper() in ("KREA2_T2I", "KREA2_EDIT"):
+        pinfo = KREA2_PROMPT_PRESETS.get(preset, KREA2_PROMPT_PRESETS["krea2_auto"])
+        is_edit = n_img > 0 and str(mode).upper() != "KREA2_T2I"
+        guide_kind = "krea2_edit" if is_edit else "krea2_t2i"
+        guide_text = load_krea2_guide(guide_kind)
+        eff_mode = "KREA2_EDIT" if is_edit else "KREA2_T2I"
+        eff_profile = (edit_profile or "identity_v2_restage") if is_edit else "none"
+        parts = [
+            guide_text,
+            _KREA2_OUTPUT_CONTRACT,
+            (
+                f"Current Target Defaults (toggles are authoritative; adopt silently, echo verbatim): "
+                f"Mode={eff_mode}, Edit Profile={eff_profile}, Aspect ratio={safe_ar}. "
+                f"Render hints: Resolution={(f'{float(megapixels):g}MP' if megapixels is not None else '1MP')}, "
+                f"Steps={(int(steps) if steps is not None else 8)}, CFG=1.0 (Turbo). "
+                f"Attached reference images: {min(2, n_img)}."
+            ),
+        ]
+        extra = pinfo.get("extra", "").strip()
+        if extra:
+            parts.append(extra)
+        return "\n\n---\n\n".join(parts), guide_kind
+
+    pinfo = PROMPT_PRESETS.get(preset, PROMPT_PRESETS["auto_official"])
+    guide_sel = pinfo.get("guide", "auto")
 
     if guide_sel == "auto":
         use_ref = (
@@ -194,7 +284,6 @@ def build_system_prompt(
     snap_mode = str(h3_snap_mode or "nearest").lower()
     snapped_frames, actual_s = snap_h3_duration(duration, snap_mode)
     dur_str = f"{float(duration):g}"
-    safe_ar = aspect_ratio if aspect_ratio in H3_ASPECT_RATIOS else "9:16"
     audio_hint = f", Keep ref audio={'on' if use_video_audio else 'off'}" if n_vid > 0 else ""
     parts = [
         guide_text,
@@ -456,6 +545,61 @@ _OFFICIAL_START_RE = re.compile(
 )
 
 
+@dataclass
+class ParsedKrea2Response:
+    mode: str
+    edit_profile: str
+    aspect_ratio: str
+    enhanced_prompt: str
+    raw_text: str
+
+
+_EDIT_PROF_RE = re.compile(r"Edit\s*Profile\s*:\s*([A-Za-z0-9_]+)", re.I)
+
+
+def parse_krea2_response(
+    text: str,
+    default_mode: str = "KREA2_T2I",
+    default_edit_profile: str = "identity_v2_restage",
+    default_aspect_ratio: str = "16:9",
+) -> ParsedKrea2Response:
+    """Extract Mode, Edit Profile, Aspect ratio, and clean Krea 2 prompt from LLM output."""
+    m_mode = _MODE_RE.search(text)
+    m_prof = _EDIT_PROF_RE.search(text)
+    m_ar = _AR_RE.search(text)
+    m_fence = _FENCE_RE.search(text)
+
+    mode = (m_mode.group(1).upper() if m_mode else default_mode).strip()
+    if mode not in ("KREA2_T2I", "KREA2_EDIT"):
+        mode = default_mode
+    edit_profile = (m_prof.group(1).lower() if m_prof else default_edit_profile).strip()
+    valid_profiles = ("none", "identity_v2_restage", "identity_v2_facelock", "general_v2", "identity_v1_2", "hybrid_v2")
+    if edit_profile not in valid_profiles:
+        edit_profile = default_edit_profile if mode == "KREA2_EDIT" else "none"
+    aspect_ratio = m_ar.group(1).replace(" ", "") if m_ar else default_aspect_ratio
+    if aspect_ratio not in H3_ASPECT_RATIOS:
+        aspect_ratio = default_aspect_ratio if default_aspect_ratio in H3_ASPECT_RATIOS else "16:9"
+
+    if m_fence:
+        prompt_body = m_fence.group(1).strip()
+    else:
+        lines = []
+        for ln in text.splitlines():
+            st = ln.strip()
+            if _MODE_RE.match(st) or _EDIT_PROF_RE.match(st) or _AR_RE.match(st):
+                continue
+            lines.append(ln)
+        prompt_body = "\n".join(lines).strip() or text.strip()
+
+    return ParsedKrea2Response(
+        mode=mode,
+        edit_profile=edit_profile,
+        aspect_ratio=aspect_ratio,
+        enhanced_prompt=prompt_body,
+        raw_text=text,
+    )
+
+
 def parse_h3_response(
     text: str,
     default_mode: str = "REF2VA",
@@ -628,13 +772,27 @@ class VisionLLMClient:
             return f"{label}={cur_val}"
 
         mode_s = str(turn_settings.get("mode") or "REF2VA").upper()
+        ar_s = str(turn_settings.get("aspect_ratio") or "9:16")
+        if str(turn_settings.get("modality") or "video").lower() == "image":
+            ep_s = str(turn_settings.get("edit_profile") or "none")
+            fields = [
+                _fmt_change("Mode", mode_s, prev_meta.get("mode").upper() if prev_meta.get("mode") else None),
+                _fmt_change("Edit Profile", ep_s, prev_meta.get("edit_profile")),
+                _fmt_change("Aspect ratio", ar_s, prev_meta.get("aspect_ratio")),
+                "CFG=1.0 (Turbo)",
+            ]
+            return (
+                "[Studio Settings — authoritative for this turn; apply silently without commenting: "
+                + " | ".join(fields)
+                + "]"
+            )
+
         dur_val = float(turn_settings.get("duration") or 8.0)
         dur_s = f"{dur_val:g}"
         prev_dur = prev_meta.get("duration")
         prev_dur_s = f"{float(prev_dur):g}" if prev_dur is not None else None
         snapped_s = float(turn_settings.get("snapped_s") or dur_val)
         snapped_f = int(turn_settings.get("snapped_frames") or 0)
-        ar_s = str(turn_settings.get("aspect_ratio") or "9:16")
 
         fields = [
             _fmt_change("Mode", mode_s, prev_meta.get("mode").upper() if prev_meta.get("mode") else None),
@@ -742,6 +900,8 @@ class VisionLLMClient:
         default_steps: int | None = None,
         default_snap: str | None = None,
         use_video_audio: bool = True,
+        modality: str = "video",
+        edit_profile: str | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Acquire Berth LLM turn and stream reasoning + content deltas as dicts."""
@@ -789,6 +949,8 @@ class VisionLLMClient:
             steps=default_steps,
             h3_snap_mode=snap_mode,
             use_video_audio=use_video_audio,
+            modality=modality,
+            edit_profile=edit_profile,
         )
         yield {
             "type": "status",
@@ -796,7 +958,9 @@ class VisionLLMClient:
         }
 
         turn_settings = {
+            "modality": modality,
             "mode": default_mode,
+            "edit_profile": edit_profile or ("identity_v2_restage" if default_mode == "KREA2_EDIT" else "none"),
             "duration": default_duration,
             "snapped_s": actual_s,
             "snapped_frames": snapped_frames,
@@ -933,23 +1097,41 @@ class VisionLLMClient:
                 "or the slot was evicted mid-stream. Retry with shorter references or a larger context window."
             )
 
-        parsed = parse_h3_response(
-            full_content,
-            default_mode=default_mode,
-            default_duration=default_duration,
-            default_aspect_ratio=default_aspect_ratio,
-        )
-        yield {
-            "type": "done",
-            "reasoning": full_reasoning,
-            "content": full_content,
-            "parsed": {
+        if str(modality).lower() == "image":
+            parsed_k2 = parse_krea2_response(
+                full_content,
+                default_mode=default_mode if default_mode in ("KREA2_T2I", "KREA2_EDIT") else "KREA2_T2I",
+                default_edit_profile=edit_profile or "identity_v2_restage",
+                default_aspect_ratio=default_aspect_ratio,
+            )
+            parsed_dict = {
+                "modality": "image",
+                "mode": parsed_k2.mode,
+                "edit_profile": parsed_k2.edit_profile,
+                "aspect_ratio": parsed_k2.aspect_ratio,
+                "enhanced_prompt": parsed_k2.enhanced_prompt,
+                "guide": guide_kind,
+            }
+        else:
+            parsed = parse_h3_response(
+                full_content,
+                default_mode=default_mode,
+                default_duration=default_duration,
+                default_aspect_ratio=default_aspect_ratio,
+            )
+            parsed_dict = {
+                "modality": "video",
                 "mode": parsed.mode,
                 "duration": parsed.duration,
                 "aspect_ratio": parsed.aspect_ratio,
                 "enhanced_prompt": parsed.enhanced_prompt,
                 "guide": guide_kind,
-            },
+            }
+        yield {
+            "type": "done",
+            "reasoning": full_reasoning,
+            "content": full_content,
+            "parsed": parsed_dict,
             "metrics": {
                 "backend": self.config.backend,
                 "model": self.config.active_model_id(),

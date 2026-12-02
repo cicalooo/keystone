@@ -18,3 +18,8 @@ Component License Boundaries
 
 4. Prompt Guides (`prompts/`):
    Reference prompt-writing guides subject to their original upstream MiniMax H3 terms.
+
+5. Krea 2 Edit ComfyUI Nodes (`keystone_nodes/krea2_edit/`):
+   Ported from Kredit (Apache-2.0, by conradlocke) with AUX prompt removed and
+   distributed as part of `keystone_nodes/` under GNU General Public License v3.0
+   (see `keystone_nodes/LICENSE`).

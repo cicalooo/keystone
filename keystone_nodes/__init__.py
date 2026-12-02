@@ -6,6 +6,7 @@ import logging
 from comfy_api.latest import ComfyExtension, io
 
 from .curve_attn import KeystoneCurveAttnCache, KeystoneCurveAttnSparse
+from .krea2_edit import KeystoneKrea2Edit, KeystoneKrea2EditOptions
 from .live_preview import KeystoneLivePreview
 from .loras.node import KeystoneLoras
 from .media import (
@@ -36,6 +37,8 @@ KEYSTONE_NODES: list[type[io.ComfyNode]] = [
     KeystoneH3AddGuide,
     KeystoneSaveVideo,
     KeystoneTurboPreset,
+    KeystoneKrea2Edit,
+    KeystoneKrea2EditOptions,
 ]
 
 

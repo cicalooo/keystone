@@ -11,7 +11,7 @@ if str(KEYSTONE_ROOT) not in sys.path:
     sys.path.insert(0, str(KEYSTONE_ROOT))
 
 
-def test_keystone_nodes_register_all_13_and_power_shift():
+def test_keystone_nodes_register_all_15_and_power_shift():
     if str(COMFY_ROOT) not in sys.path:
         sys.path.insert(0, str(COMFY_ROOT))
 
@@ -36,11 +36,18 @@ def test_keystone_nodes_register_all_13_and_power_shift():
             "KeystoneH3AddGuide",
             "KeystoneSaveVideo",
             "KeystoneTurboPreset",
+            "KeystoneKrea2Edit",
+            "KeystoneKrea2EditOptions",
         }
         assert set(schemas.keys()) == expected
         for nid, sc in schemas.items():
             assert sc.category.startswith("Keystone"), f"{nid} category not Keystone-branded: {sc.category}"
             assert "Keystone" in (sc.display_name or ""), f"{nid} display_name not Keystone-branded: {sc.display_name}"
+
+        k2_inputs = {inp.id for inp in schemas["KeystoneKrea2Edit"].inputs}
+        assert "aux" not in k2_inputs and "aux_strength" not in k2_inputs
+        k2_opt_inputs = {inp.id for inp in schemas["KeystoneKrea2EditOptions"].inputs}
+        assert {"ref_mask", "ref_mask_first", "negative_mode"} <= k2_opt_inputs
 
         assert "power_shift" in comfy.samplers.SCHEDULER_HANDLERS
         assert "power_shift" in comfy.samplers.SCHEDULER_NAMES

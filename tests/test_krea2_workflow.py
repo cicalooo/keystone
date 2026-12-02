@@ -1,0 +1,198 @@
+"""Unit tests for Krea 2 Turbo (CFG 1.0 only) workflow compilation & Edit LoRA auto-injection."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+KEYSTONE_ROOT = Path(__file__).resolve().parent.parent
+if str(KEYSTONE_ROOT) not in sys.path:
+    sys.path.insert(0, str(KEYSTONE_ROOT))
+
+from pipeline.config import Krea2GenerationRequest, PipelineConfig
+from pipeline.h3_workflow import validate_workflow_against_object_info
+from pipeline.krea2_workflow import MissingEditLoraError, build_krea2_workflow, solve_krea2_dimensions
+
+
+def _cfg_with_krea2_models(*, with_edit_loras: bool = True) -> PipelineConfig:
+    cfg = PipelineConfig()
+    cfg.discovered_models = {
+        "all_unets": ["krea2_turbo_int8_convrot.safetensors"],
+        "krea2_unets": ["krea2_turbo_int8_convrot.safetensors"],
+        "text_encoders": ["qwen3vl_4b_int8_convrot.safetensors"],
+        "krea2_clips": ["qwen3vl_4b_int8_convrot.safetensors"],
+        "vaes": ["qwen_image_vae.safetensors"],
+        "krea2_vaes": ["qwen_image_vae.safetensors"],
+        "loras": (
+            [
+                "krea2_identity_edit_v2.safetensors",
+                "krea2_general_edit_v2.safetensors",
+                "krea2_identity_edit_v1_2.safetensors",
+                "krea2_style_reference.safetensors",
+            ]
+            if with_edit_loras
+            else ["krea2_style_reference.safetensors"]
+        ),
+        "krea2_edit_loras": (
+            {
+                "identity_v2": ["krea2_identity_edit_v2.safetensors"],
+                "general_v2": ["krea2_general_edit_v2.safetensors"],
+                "identity_v1_2": ["krea2_identity_edit_v1_2.safetensors"],
+            }
+            if with_edit_loras
+            else {"identity_v2": [], "general_v2": [], "identity_v1_2": []}
+        ),
+    }
+    return cfg
+
+
+def test_krea2_dimensions_snap_16_and_cap_2mp():
+    w, h = solve_krea2_dimensions("16:9", 1.0)
+    assert w % 16 == 0 and h % 16 == 0
+    assert w * h <= 2 * 1024 * 1024
+    w2, h2 = solve_krea2_dimensions("1:1", 2.0)
+    assert w2 % 16 == 0 and h2 % 16 == 0
+    assert w2 * h2 <= 2 * 1024 * 1024
+
+
+def test_krea2_t2i_bypasses_edit_loras_and_locks_cfg1():
+    cfg = _cfg_with_krea2_models(with_edit_loras=True)
+    req = Krea2GenerationRequest(
+        prompt="Editorial portrait under tungsten studio light",
+        mode="KREA2_T2I",
+        aspect_ratio="16:9",
+        megapixels=1.0,
+        steps=8,
+        seed=42,
+        loras=[{"on": True, "lora": "krea2_style_reference.safetensors", "strength": 0.7}],
+    )
+    graph, meta = build_krea2_workflow(req, cfg)
+    assert meta["mode"] == "KREA2_T2I"
+    assert meta["cfg"] == 1.0
+    assert meta["injected_edit_loras"] == []
+    assert len(meta["user_loras"]) == 1
+
+    ctypes = {n["class_type"] for n in graph.values()}
+    assert "BasicGuider" in ctypes
+    assert "CFGGuider" not in ctypes
+    assert "KeystoneKrea2Edit" in ctypes
+    assert "KeystoneKrea2EditOptions" in ctypes
+
+    opts_node = next(n for n in graph.values() if n["class_type"] == "KeystoneKrea2EditOptions")
+    assert opts_node["inputs"]["negative_mode"] == "text-only"
+    assert opts_node["inputs"]["bypass_edit"] is True
+
+    kredit_node = next(n for n in graph.values() if n["class_type"] == "KeystoneKrea2Edit")
+    assert "aux" not in kredit_node["inputs"]
+    assert "source_image" not in kredit_node["inputs"]
+
+
+def test_krea2_edit_single_two_ref_hybrid_and_missing_lora():
+    cfg = _cfg_with_krea2_models(with_edit_loras=True)
+
+    # 1. Two-image composite with Identity V2 Restage
+    req_comp = Krea2GenerationRequest(
+        prompt="Place the person naturally in the rainy Tokyo alley",
+        mode="KREA2_EDIT",
+        edit_profile="identity_v2_restage",
+        ref_images=["scene.png", "person.png"],
+    )
+    graph, meta = build_krea2_workflow(req_comp, cfg)
+    assert meta["mode"] == "KREA2_EDIT"
+    assert meta["injected_edit_loras"][0]["lora"] == "krea2_identity_edit_v2.safetensors"
+    assert meta["injected_edit_loras"][0]["strength"] == 1.0
+    kredit_node = next(n for n in graph.values() if n["class_type"] == "KeystoneKrea2Edit")
+    assert kredit_node["inputs"]["recipe"] == "identity v2 restage"
+    assert "source_image" in kredit_node["inputs"]
+    assert "reference_image" in kredit_node["inputs"]
+
+    # 2. Hybrid V2 clamps combined LoRAs <= 0.75 (default 0.6 + 0.6)
+    req_hyb = Krea2GenerationRequest(
+        prompt="Change jacket to olive leather and keep likeness",
+        mode="KREA2_EDIT",
+        edit_profile="hybrid_v2",
+        hybrid_strength=1.0,  # attempted over-strength must clamp to 0.75
+        ref_images=["person.png"],
+    )
+    graph_h, meta_h = build_krea2_workflow(req_hyb, cfg)
+    assert len(meta_h["injected_edit_loras"]) == 2
+    assert all(r["strength"] <= 0.75 for r in meta_h["injected_edit_loras"])
+
+    # 3. Validate against synthetic /object_info
+    obj_info = {
+        "KeystoneDiffusionModelLoader": {
+            "input": {"required": {
+                "model_name": [[]], "weight_dtype": [[]], "compute_dtype": [[]],
+                "patch_cublaslinear": ["BOOLEAN"], "sage_attention": [[]], "enable_fp16_accumulation": ["BOOLEAN"],
+            }, "optional": {"extra_state_dict": ["STRING"]}}
+        },
+        "KeystoneLoras": {"accept_all_inputs": True, "input": {"required": {"model": ["MODEL"], "quantized_layers": [[]]}}},
+        "CLIPLoader": {"input": {"required": {"clip_name": [[]], "type": [[]]}, "optional": {"device": [[]]}}},
+        "VAELoader": {"input": {"required": {"vae_name": [[]]}}},
+        "LoadImage": {"input": {"required": {"image": [[]]}}},
+        "KeystoneKrea2EditOptions": {"input": {"required": {
+            "fit_mode": [[]], "ref_position": [[]], "ref_position_first": [[]], "ref_boost_first": ["FLOAT"],
+            "negative_mode": [[]], "system_prompt": ["STRING"], "bypass_edit": ["BOOLEAN"], "verbose": ["BOOLEAN"],
+        }, "optional": {"ref_mask": ["MASK"], "ref_mask_first": ["MASK"], "source_latent": ["LATENT"], "reference_latent": ["LATENT"], "target_latent": ["LATENT"]}}},
+        "KeystoneKrea2Edit": {"input": {"required": {
+            "model": ["MODEL"], "clip": ["CLIP"], "prompt": ["STRING"], "recipe": [[]],
+            "ref_boost": ["FLOAT"], "grounding_px": ["INT"], "width": ["INT"], "height": ["INT"], "batch_size": ["INT"],
+        }, "optional": {"vae": ["VAE"], "source_image": ["IMAGE"], "reference_image": ["IMAGE"], "options": ["KEYSTONE_KREA2_OPTIONS"]}}},
+        "BasicGuider": {"input": {"required": {"model": ["MODEL"], "conditioning": ["CONDITIONING"]}}},
+        "RandomNoise": {"input": {"required": {"noise_seed": ["INT"]}}},
+        "KSamplerSelect": {"input": {"required": {"sampler_name": [[]]}}},
+        "BasicScheduler": {"input": {"required": {"model": ["MODEL"], "scheduler": [[]], "steps": ["INT"], "denoise": ["FLOAT"]}}},
+        "SamplerCustomAdvanced": {"input": {"required": {"noise": ["NOISE"], "guider": ["GUIDER"], "sampler": ["SAMPLER"], "sigmas": ["SIGMAS"], "latent_image": ["LATENT"]}}},
+        "VAEDecode": {"input": {"required": {"samples": ["LATENT"], "vae": ["VAE"]}}},
+        "SaveImage": {"input": {"required": {"images": ["IMAGE"], "filename_prefix": ["STRING"]}}},
+    }
+    errs = validate_workflow_against_object_info(graph_h, obj_info)
+    assert not errs, f"Validation errors: {errs}"
+
+    # 4. Missing Edit LoRA raises structured MissingEditLoraError
+    cfg_miss = _cfg_with_krea2_models(with_edit_loras=False)
+    try:
+        build_krea2_workflow(req_comp, cfg_miss)
+        raise AssertionError("Expected MissingEditLoraError")
+    except MissingEditLoraError as exc:
+        assert exc.missing_slots == ["identity_v2"]
+        assert exc.expected_filenames["identity_v2"] == "krea2_identity_edit_v2.safetensors"
+
+
+
+def test_krea2_vlm_contract_and_parser():
+    from pipeline.vision_llm import build_system_prompt, parse_krea2_response
+
+    sys_t2i, kind_t2i = build_system_prompt(
+        "krea2_auto",
+        mode="KREA2_T2I",
+        duration=0,
+        aspect_ratio="16:9",
+        attachments=[],
+        megapixels=1.0,
+        steps=8,
+        modality="image",
+    )
+    assert kind_t2i == "krea2_t2i"
+    assert "CFG=1.0" in sys_t2i
+
+    sys_edit, kind_edit = build_system_prompt(
+        "krea2_photoreal",
+        mode="KREA2_EDIT",
+        duration=0,
+        aspect_ratio="3:4",
+        attachments=[{"kind": "image", "filename": "a.png"}],
+        megapixels=1.0,
+        steps=8,
+        modality="image",
+        edit_profile="identity_v2_restage",
+    )
+    assert kind_edit == "krea2_edit"
+    assert "identity_v2_restage" in sys_edit
+
+    parsed = parse_krea2_response(
+        "Mode: KREA2_EDIT\nEdit Profile: general_v2 | Aspect ratio: 3:4\n\n```prompt\nChange jacket to olive leather.\n```"
+    )
+    assert parsed.mode == "KREA2_EDIT"
+    assert parsed.edit_profile == "general_v2"
+    assert parsed.aspect_ratio == "3:4"
+    assert parsed.enhanced_prompt == "Change jacket to olive leather."
