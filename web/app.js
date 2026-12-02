@@ -6155,9 +6155,10 @@ function openStackEditor({ stack = null, duplicateFrom = null } = {}) {
   _populateSelectOpts($("se-lora-gen-v2"), disc.krea2_edit_loras?.general_v2?.length ? disc.krea2_edit_loras.general_v2 : allLoras, el.general_v2 || "", true);
   _populateSelectOpts($("se-lora-id-v12"), disc.krea2_edit_loras?.identity_v1_2?.length ? disc.krea2_edit_loras.identity_v1_2 : allLoras, el.identity_v1_2 || "", true);
 
-  _populateSelectOpts($("se-h3img-unet"), disc.h3_image_unets?.length ? disc.h3_image_unets : (disc.all_unets || []), comps.unet || "", true);
-  _populateSelectOpts($("se-h3img-clip"), disc.h3_clips?.length ? disc.h3_clips : (disc.text_encoders || []), comps.clip || "", true);
-  _populateSelectOpts($("se-h3img-vae"), disc.h3_image_vaes?.length ? disc.h3_image_vaes : (disc.vaes || []), comps.vae || "", true);
+  const dedupe = (...arrs) => [...new Set(arrs.flat().filter(Boolean))];
+  _populateSelectOpts($("se-h3img-unet"), dedupe(disc.h3_image_unets, disc.h3_unets, disc.all_unets), comps.unet || "", true);
+  _populateSelectOpts($("se-h3img-clip"), dedupe(disc.h3_clips, disc.text_encoders), comps.clip || "", true);
+  _populateSelectOpts($("se-h3img-vae"), dedupe(disc.h3_image_vaes, disc.video_vaes, disc.vaes), comps.vae || "", true);
 
   _populateSelectOpts($("se-h3-unet"), disc.h3_unets?.length ? disc.h3_unets : (disc.all_unets || []), comps.unet || "", true);
   _populateSelectOpts($("se-h3-clip"), disc.text_encoders || [], comps.clip || "", true);
@@ -6432,19 +6433,32 @@ function renderHfRecipes() {
       : "Download Missing LoRAs";
     if (allInstalled) ctaLabel = "✓ All Installed";
 
-    const filesHtml = files.map((f) => `
-      <div class="hf-file-row">
+    const filesHtml = files.map((f) => {
+      const cands = Array.isArray(f.local_candidates) ? f.local_candidates : [];
+      const showLocalPicker = hasTemplate && f.slot && cands.length > 0;
+      const defaultOpt = f.installed
+        ? `Use installed (${shortModelName(f.matched_local || f.filename)})`
+        : "Download from HF";
+      const localPickerHtml = showLocalPicker
+        ? `<select class="hf-local-select" data-slot="${escapeHtml(f.slot)}" data-fname="${escapeHtml(f.filename)}" title="Choose a self-downloaded local model for this slot (including MiniMax H3 Video weights)">
+            <option value="">${escapeHtml(defaultOpt)}</option>
+            ${cands.map((c) => `<option value="${escapeHtml(c)}">Local: ${escapeHtml(shortModelName(c))}</option>`).join("")}
+          </select>`
+        : "";
+      return `
+      <div class="hf-file-row" data-fname="${escapeHtml(f.filename)}" data-slot="${escapeHtml(f.slot || "")}">
         <div class="hf-file-main">
           <span class="hf-file-name" title="${escapeHtml(f.filename)}">${escapeHtml(f.filename)}</span>
           <span class="hf-file-meta">${f.size_gb > 0 ? `${f.size_gb} GB` : "size unknown"} · ${escapeHtml(f.subdir)}/</span>
+          ${localPickerHtml}
         </div>
         <div class="hf-file-actions">
           ${f.installed
             ? `<span class="readiness-pill ok">✓ Installed</span>`
             : `<button type="button" class="mini-action btn-dl-one" data-fname="${escapeHtml(f.filename)}">Download</button>`}
         </div>
-      </div>
-    `).join("");
+      </div>`;
+    }).join("");
 
     card.innerHTML = `
       <div class="stack-card-top">
@@ -6459,9 +6473,89 @@ function renderHfRecipes() {
         <button type="button" class="${allInstalled ? "mini-action" : "create-btn btn-sm"} btn-dl-recipe" ${allInstalled ? "disabled" : ""}>${ctaLabel}</button>
       </div>
     `;
+
     const ctaBtn = card.querySelector(".btn-dl-recipe");
-    if (ctaBtn && !allInstalled) {
+    const getLocalBindings = () => {
+      const out = {};
+      card.querySelectorAll(".hf-local-select").forEach((sel) => {
+        const slot = sel.dataset.slot;
+        const val = (sel.value || "").trim();
+        if (slot && val) out[slot] = val;
+      });
+      return out;
+    };
+    const updateRecipeCardCta = () => {
+      const bindings = getLocalBindings();
+      const hasBindings = Object.keys(bindings).length > 0;
+      const missingCount = files.filter((f) => !f.installed && !(f.slot && bindings[f.slot])).length;
+
+      card.querySelectorAll(".hf-file-row").forEach((row) => {
+        const fname = row.dataset.fname;
+        const slot = row.dataset.slot;
+        const fObj = files.find((x) => x.filename === fname);
+        const actions = row.querySelector(".hf-file-actions");
+        if (!fObj || !actions) return;
+        const picked = slot ? bindings[slot] : "";
+        if (picked) {
+          actions.innerHTML = `<span class="readiness-pill ok">✓ Local Selected</span>`;
+        } else if (fObj.installed) {
+          actions.innerHTML = `<span class="readiness-pill ok">✓ Installed</span>`;
+        } else {
+          actions.innerHTML = `<button type="button" class="mini-action btn-dl-one" data-fname="${escapeHtml(fObj.filename)}">Download</button>`;
+        }
+      });
+      wirePerFileDownloads();
+
+      if (!ctaBtn) return;
+      if (missingCount === 0 && !hasBindings) {
+        ctaBtn.className = "mini-action btn-dl-recipe";
+        ctaBtn.disabled = true;
+        ctaBtn.textContent = "✓ All Installed";
+      } else if (missingCount === 0 && hasBindings) {
+        ctaBtn.className = "create-btn btn-sm btn-dl-recipe";
+        ctaBtn.disabled = false;
+        ctaBtn.textContent = "Apply Local & Register Stack";
+      } else {
+        ctaBtn.className = "create-btn btn-sm btn-dl-recipe";
+        ctaBtn.disabled = false;
+        ctaBtn.textContent = hasBindings
+          ? "Apply Local & Download Missing"
+          : (hasTemplate ? (rec.required_ready ? "Download Missing" : "Download & Register Stack") : "Download Missing LoRAs");
+      }
+    };
+    const wirePerFileDownloads = () => {
+      card.querySelectorAll(".btn-dl-one").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const fname = btn.dataset.fname;
+          const fObj = files.find((x) => x.filename === fname);
+          if (!fObj) return;
+          const res = await api("/api/downloads", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              repo_id: rec.repo,
+              repo_path: fObj.repo_path,
+              subdir: fObj.subdir,
+              filename: fObj.filename,
+              url: fObj.url,
+              size_bytes: Math.round(Number(fObj.size_gb || 0) * (1024 ** 3)),
+              bind_stack_id: rec.stack_template?.id || state.activeImageStackId,
+              bind_slot: fObj.slot || "",
+            }),
+          });
+          if (res.download) upsertDownloadInState(res.download);
+          renderTransferPill();
+          renderHubDownloads();
+        });
+      });
+    };
+
+    card.querySelectorAll(".hf-local-select").forEach((sel) => {
+      sel.addEventListener("change", updateRecipeCardCta);
+    });
+    if (ctaBtn) {
       ctaBtn.addEventListener("click", async () => {
+        const localBindings = getLocalBindings();
         const res = await api("/api/downloads/recipe", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -6469,41 +6563,24 @@ function renderHfRecipes() {
             recipe_id: rec.id,
             rank: state.krea2.preferred_lora_rank || "full",
             register_stack: hasTemplate,
+            local_bindings: localBindings,
           }),
         });
         (res.downloads || []).forEach(upsertDownloadInState);
         if (Array.isArray(res.stacks)) state.stacks = res.stacks;
         renderTransferPill();
+        renderFlyoutStacks();
+        renderHubInstalled();
         renderHubDownloads();
-        if (!(res.downloads || []).length) {
+        if (Object.keys(res.bound_local || {}).length) {
+          flashSettingsApplied();
+        }
+        if (!(res.downloads || []).length && !Object.keys(res.bound_local || {}).length) {
           alert("All required files for this recipe are already installed.");
         }
       });
     }
-    card.querySelectorAll(".btn-dl-one").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const fname = btn.dataset.fname;
-        const fObj = files.find((x) => x.filename === fname);
-        if (!fObj) return;
-        const res = await api("/api/downloads", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            repo_id: rec.repo,
-            repo_path: fObj.repo_path,
-            subdir: fObj.subdir,
-            filename: fObj.filename,
-            url: fObj.url,
-            size_bytes: Math.round(Number(fObj.size_gb || 0) * (1024 ** 3)),
-            bind_stack_id: rec.stack_template?.id || state.activeImageStackId,
-            bind_slot: fObj.slot || "",
-          }),
-        });
-        if (res.download) upsertDownloadInState(res.download);
-        renderTransferPill();
-        renderHubDownloads();
-      });
-    });
+    wirePerFileDownloads();
     host.appendChild(card);
   }
 }

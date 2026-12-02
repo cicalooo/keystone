@@ -209,6 +209,11 @@ def test_h3_image_discovery_stack_migration_recipes_and_vlm(tmp_path):
     schema = build_stack_override_schema(h3img_stack, cfg.discovered_models)
     keys = {f["key"] for f in schema["fields"]}
     assert "defaults.denoise" in keys and "defaults.anchor_ref_latents" in keys
+    unet_field = next(f for f in schema["fields"] if f["key"] == "components.unet")
+    assert unet_field["options"][0] == "minimax_h3_image_pruned_w4a8.safetensors"
+    assert "minimax_h3_ref2va_pruned_w6a8.safetensors" in unet_field["options"]
+    vae_field = next(f for f in schema["fields"] if f["key"] == "components.vae")
+    assert "minimax_h3_sol_vae_int8_convrot.safetensors" in vae_field["options"]
 
     # Auto-bind INT8 H3 Image UNET
     _touch(store / "diffusion_models" / "minimax_h3_image_pruned_int8_convrot.safetensors")
@@ -218,11 +223,29 @@ def test_h3_image_discovery_stack_migration_recipes_and_vlm(tmp_path):
     assert bound is True
     assert next(s for s in stacks2 if s["id"] == DEFAULT_H3_IMAGE_STACK_ID)["components"]["unet"] == "minimax_h3_image_pruned_int8_convrot.safetensors"
 
-    # Curated HF recipes expose minimax_h3_image_w4a8 with clip already marked installed
+    # Curated HF recipes expose minimax_h3_image_w4a8 with clip installed & H3 video UNET/VAE as local_candidates
     recipes = load_curated_recipes(cfg.discovered_models, 24.0)
     rec = next(r for r in recipes if r["id"] == "minimax_h3_image_w4a8")
+    unet_file = next(f for f in rec["files"] if f["slot"] == "unet")
+    assert "minimax_h3_ref2va_pruned_w6a8.safetensors" in unet_file["local_candidates"]
     clip_file = next(f for f in rec["files"] if f["slot"] == "clip")
     assert clip_file["installed"] is True
+
+    # Browser duplicate download naming e.g. ' (1).safetensors' is also matched as installed
+    dup_disc = {
+        "all_unets": ["minimax_h3_ref2va_pruned_w6a8.safetensors"],
+        "h3_unets": ["minimax_h3_ref2va_pruned_w6a8.safetensors"],
+        "h3_image_unets": [],
+        "text_encoders": ["qwen3vl_32b_minimax_h3_nvfp4_awq (1).safetensors"],
+        "h3_clips": ["qwen3vl_32b_minimax_h3_nvfp4_awq (1).safetensors"],
+        "vaes": ["minimax_h3_sol_vae_int8_convrot.safetensors"],
+        "video_vaes": ["minimax_h3_sol_vae_int8_convrot.safetensors"],
+        "h3_image_vaes": [],
+    }
+    dup_rec = next(r for r in load_curated_recipes(dup_disc, 24.0) if r["id"] == "minimax_h3_image_w4a8")
+    dup_clip = next(f for f in dup_rec["files"] if f["slot"] == "clip")
+    assert dup_clip["installed"] is True
+    assert dup_clip["matched_local"] == "qwen3vl_32b_minimax_h3_nvfp4_awq (1).safetensors"
 
     # VLM H3 Image contract + parser
     sys_ref, kind_ref = build_system_prompt(

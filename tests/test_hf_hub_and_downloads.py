@@ -390,3 +390,85 @@ def test_system_reset_clears_history_and_settings_preserves_models(tmp_path):
             assert rendered_file.is_file()
 
     asyncio.run(_run())
+
+
+def test_h3_image_recipe_accepts_self_downloaded_h3_video_local_bindings(tmp_path):
+    async def _run():
+        import re
+        from unittest.mock import AsyncMock
+        from aiohttp.test_utils import TestClient, TestServer
+        from pipeline.loader import load_pipeline
+        from server.app import STREAM_TOKEN_HEADER, create_app
+        from server.store import StudioStore
+        from server.vault import MemoryKeyring, VaultManager
+
+        store_dir = tmp_path / "models"
+        (store_dir / "diffusion_models").mkdir(parents=True)
+        (store_dir / "text_encoders").mkdir(parents=True)
+        (store_dir / "vae").mkdir(parents=True)
+        hdr = _valid_safetensors_bytes()
+        (store_dir / "diffusion_models" / "minimax_h3_ref2va_pruned_w6a8.safetensors").write_bytes(hdr)
+        (store_dir / "text_encoders" / "qwen3vl_32b_minimax_h3_nvfp4_awq (1).safetensors").write_bytes(hdr)
+        (store_dir / "vae" / "minimax_h3_sol_vae_int8_convrot.safetensors").write_bytes(hdr)
+
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text(json.dumps({
+            "state_dir": str(tmp_path / "state"),
+            "comfy": {"comfy_root": str(tmp_path / "no_comfy")},
+            "model_stores": {"comfy_model_dirs": [str(store_dir)], "llm_model_dirs": []},
+        }), encoding="utf-8")
+
+        pipe = load_pipeline(cfg_file)
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
+
+        vault = VaultManager(tmp_path / "state" / "vault.json", keyring=MemoryKeyring())
+        st = StudioStore(tmp_path / "state" / "studio.db", vault=vault)
+        app = create_app(pipeline=pipe, store=st)
+
+        try:
+            async with TestClient(TestServer(app)) as client:
+                tok = re.search(
+                    r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"',
+                    await (await client.get("/")).text(),
+                ).group(1)
+                hdrs = {STREAM_TOKEN_HEADER: tok}
+
+                # Reject nonexistent local_bindings filename
+                r_bad = await client.post(
+                    "/api/downloads/recipe",
+                    json={
+                        "recipe_id": "minimax_h3_image_w4a8",
+                        "local_bindings": {"unet": "does_not_exist.safetensors"},
+                    },
+                    headers=hdrs,
+                )
+                assert r_bad.status == 400
+
+                # Bind self-downloaded H3 Video weights onto MiniMax H3 Image stack without HF downloads
+                r_ok = await client.post(
+                    "/api/downloads/recipe",
+                    json={
+                        "recipe_id": "minimax_h3_image_w4a8",
+                        "register_stack": True,
+                        "local_bindings": {
+                            "unet": "minimax_h3_ref2va_pruned_w6a8.safetensors",
+                            "vae": "minimax_h3_sol_vae_int8_convrot.safetensors",
+                        },
+                    },
+                    headers=hdrs,
+                )
+                assert r_ok.status == 200
+                data = await r_ok.json()
+                assert data["downloads"] == []
+                assert data["bound_local"]["unet"] == "minimax_h3_ref2va_pruned_w6a8.safetensors"
+                h3_img_st = next(s for s in data["stacks"] if s["id"] == "minimax_h3_image_studio")
+                assert h3_img_st["components"]["unet"] == "minimax_h3_ref2va_pruned_w6a8.safetensors"
+                assert h3_img_st["components"]["clip"] == "qwen3vl_32b_minimax_h3_nvfp4_awq (1).safetensors"
+                assert h3_img_st["components"]["vae"] == "minimax_h3_sol_vae_int8_convrot.safetensors"
+                assert h3_img_st["readiness"]["ready"] is True
+        finally:
+            st.close()
+
+    asyncio.run(_run())

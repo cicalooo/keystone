@@ -36,6 +36,7 @@ from pipeline.berth import resolve_comfy_launch_flags, write_berth_toml
 from pipeline.hf_hub import inspect_repo_files, load_curated_recipes, search_models
 from pipeline.krea2_workflow import KREA2_EDIT_PROFILES, MissingEditLoraError
 from pipeline.stacks import (
+    bind_downloaded_asset_to_stacks,
     build_stack_override_schema,
     delete_stack,
     evaluate_stack_readiness,
@@ -2458,8 +2459,10 @@ class StudioServer:
         recipe_id = str(body.get("recipe_id") or "").strip()
         rank = str(body.get("rank") or self.pipeline.config.krea2.preferred_lora_rank or "full").lower()
         selected_filenames = set(body.get("filenames") or [])
+        local_bindings = body.get("local_bindings") if isinstance(body.get("local_bindings"), dict) else {}
         cfg = self.pipeline.config
-        recipes = load_curated_recipes(cfg.discovered_models, cfg.hardware.vram_gib)
+        disc = cfg.discovered_models or {}
+        recipes = load_curated_recipes(disc, cfg.hardware.vram_gib)
         rec = next((r for r in recipes if r.get("id") == recipe_id), None)
         if not rec:
             return web.json_response({"error": f"Recipe '{recipe_id}' not found."}, status=404)
@@ -2475,28 +2478,81 @@ class StudioServer:
             }
             self.pipeline.stacks = upsert_stack(cfg, self.pipeline.stacks, new_stack)
 
+        bucket_map = {
+            "diffusion_models": set(str(x) for x in (disc.get("all_unets") or [])),
+            "text_encoders": set(str(x) for x in (disc.get("text_encoders") or [])),
+            "vae": set(str(x) for x in (disc.get("vaes") or [])),
+            "loras": set(str(x) for x in (disc.get("loras") or [])),
+            "vae_approx": set(str(x) for x in (disc.get("tae_decoders") or [])),
+        }
+        bound_local: dict[str, str] = {}
         enqueued = []
         for f in rec.get("files") or []:
             fname = str(f.get("filename") or "")
+            subdir = str(f.get("subdir") or "diffusion_models")
+            slot = str(f.get("slot") or "")
+
+            # Apply explicit user-picked local weight for this slot (e.g. MiniMax H3 Video model for H3 Image stack)
+            chosen_local = str(local_bindings.get(slot) or "").strip() if slot else ""
+            if chosen_local:
+                valid_bucket = bucket_map.get(subdir, set())
+                if chosen_local not in valid_bucket:
+                    return web.json_response(
+                        {"error": f"Selected local weight '{chosen_local}' was not found in {subdir}/."},
+                        status=400,
+                    )
+                updated_stacks, bound = bind_downloaded_asset_to_stacks(
+                    cfg,
+                    self.pipeline.stacks,
+                    filename=chosen_local,
+                    subdir=subdir,
+                    stack_id=target_stack_id or None,
+                    slot=slot,
+                )
+                if bound:
+                    self.pipeline.stacks = updated_stacks
+                bound_local[slot] = chosen_local
+                continue
+
             if selected_filenames and fname not in selected_filenames:
                 continue
             if not selected_filenames:
                 if f.get("installed"):
+                    matched = str(f.get("matched_local") or "")
+                    if matched and slot and target_stack_id:
+                        target_st = get_stack(self.pipeline.stacks, target_stack_id)
+                        cur_val = str(((target_st or {}).get("components") or {}).get(slot) or "")
+                        if not cur_val:
+                            updated_stacks, bound = bind_downloaded_asset_to_stacks(
+                                cfg,
+                                self.pipeline.stacks,
+                                filename=matched,
+                                subdir=subdir,
+                                stack_id=target_stack_id,
+                                slot=slot,
+                            )
+                            if bound:
+                                self.pipeline.stacks = updated_stacks
                     continue
                 if f.get("rank") and f.get("rank") != rank and f.get("slot") != "edit_loras.identity_v1_2":
                     continue
             dl = await self.downloads.enqueue(
                 repo_id=str(rec.get("repo") or ""),
                 repo_path=str(f.get("repo_path") or ""),
-                subdir=str(f.get("subdir") or "diffusion_models"),
+                subdir=subdir,
                 filename=fname,
                 url=str(f.get("url") or ""),
                 expected_size=int(float(f.get("size_gb") or 0) * (1024 ** 3)),
                 bind_stack_id=target_stack_id or cfg.active_image_stack_id,
-                bind_slot=str(f.get("slot") or ""),
+                bind_slot=slot,
             )
             enqueued.append(dl)
-        return web.json_response({"ok": True, "downloads": enqueued, "stacks": self.pipeline.get_stacks_with_readiness()})
+        return web.json_response({
+            "ok": True,
+            "downloads": enqueued,
+            "bound_local": bound_local,
+            "stacks": self.pipeline.get_stacks_with_readiness(),
+        })
 
     async def handle_pause_download(self, request: web.Request) -> web.Response:
         if deny := self._check_stream_access(request, require_unlocked=False):

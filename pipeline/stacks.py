@@ -30,6 +30,19 @@ def stacks_file_path(cfg: PipelineConfig) -> Path:
     return Path(cfg.state_dir).expanduser() / "stacks.json"
 
 
+def _dedupe_merge(*lists: list[str] | None) -> list[str]:
+    """Merge string lists preserving order while removing empty entries and duplicates."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for lst in lists:
+        for item in lst or []:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+    return out
+
+
 def _write_private_json(path: Path, data: dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -654,9 +667,17 @@ def build_stack_override_schema(
         }
 
     if adapter == "minimax_h3_image":
-        unets = list(discovered.get("h3_image_unets") or discovered.get("all_unets") or [])
-        clips = list(discovered.get("h3_clips") or discovered.get("text_encoders") or [])
-        vaes = list(discovered.get("h3_image_vaes") or discovered.get("vaes") or [])
+        unets = _dedupe_merge(
+            discovered.get("h3_image_unets"),
+            discovered.get("h3_unets"),
+            discovered.get("all_unets"),
+        )
+        clips = _dedupe_merge(discovered.get("h3_clips"), discovered.get("text_encoders"))
+        vaes = _dedupe_merge(
+            discovered.get("h3_image_vaes"),
+            discovered.get("video_vaes"),
+            discovered.get("vaes"),
+        )
         return {
             "stack_id": stack.get("id"),
             "adapter": adapter,
@@ -664,9 +685,9 @@ def build_stack_override_schema(
             "cfg_locked": 1.0,
             "fields": [
                 {"key": "defaults.mode", "label": "Image Mode", "type": "select", "options": ["H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"]},
-                {"key": "components.unet", "label": "UNET (MiniMax H3 Image)", "type": "select", "options": unets},
+                {"key": "components.unet", "label": "UNET (MiniMax H3 Image / Video)", "type": "select", "options": unets},
                 {"key": "components.clip", "label": "CLIP (MiniMax Qwen3-VL)", "type": "select", "options": clips},
-                {"key": "components.vae", "label": "VAE (MiniMax H3 Image)", "type": "select", "options": vaes},
+                {"key": "components.vae", "label": "VAE (MiniMax H3 Image / Video)", "type": "select", "options": vaes},
                 {"key": "loader.unet_weight_dtype", "label": "UNET Dtype", "type": "select", "options": weight_dtypes},
                 {"key": "loader.compute_dtype", "label": "Compute Dtype", "type": "select", "options": compute_dtypes},
                 {"key": "loader.clip_device", "label": "CLIP Device", "type": "select", "options": ["default", "cpu"]},

@@ -39,22 +39,110 @@ def compute_vram_fit(est_gib: float, gpu_vram_gib: float) -> dict[str, Any]:
     return {"status": status, "label": label, "est_gib": round(need, 2), "gpu_gib": round(gpu, 1)}
 
 
-def _installed_lookup(discovered: dict[str, Any]) -> dict[str, set[str]]:
-    def _basenames(items: list[str] | None) -> set[str]:
-        out: set[str] = set()
-        for it in items or []:
-            out.add(str(it))
-            out.add(Path(str(it)).name)
-        return out
+def _dedupe_strs(*groups: list[str] | None) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for grp in groups:
+        for item in grp or []:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+    return out
 
-    return {
-        "diffusion_models": _basenames(discovered.get("all_unets")),
-        "text_encoders": _basenames(discovered.get("text_encoders")),
-        "vae": _basenames(discovered.get("vaes")),
-        "vae_approx": _basenames(discovered.get("tae_decoders")),
-        "loras": _basenames(discovered.get("loras")),
-        "llm": _basenames(discovered.get("llms_gguf")) | _basenames(discovered.get("mmprojs")),
-    }
+
+def _normalize_weight_name(name: str) -> str:
+    """Normalize basename and strip browser duplicate suffixes like ' (1)' before extension."""
+    base = Path(str(name or "")).name.strip().lower()
+    return re.sub(r"\s*\(\d+\)(?=\.[^.]+$)", "", base)
+
+
+def _bucket_for_subdir(subdir: str, discovered: dict[str, Any]) -> list[str]:
+    if subdir == "diffusion_models":
+        return list(discovered.get("all_unets") or [])
+    if subdir == "text_encoders":
+        return list(discovered.get("text_encoders") or [])
+    if subdir == "vae":
+        return list(discovered.get("vaes") or [])
+    if subdir == "vae_approx":
+        return list(discovered.get("tae_decoders") or [])
+    if subdir == "loras":
+        return list(discovered.get("loras") or [])
+    if subdir in ("llm", "llm_gguf"):
+        return list(discovered.get("llms_gguf") or []) + list(discovered.get("mmprojs") or [])
+    return []
+
+
+def _match_installed_local(fname: str, subdir: str, discovered: dict[str, Any]) -> str | None:
+    items = _bucket_for_subdir(subdir, discovered)
+    for it in items:
+        s = str(it)
+        if s == fname or Path(s).name == fname:
+            return s
+    norm_target = _normalize_weight_name(fname)
+    if norm_target:
+        for it in items:
+            s = str(it)
+            if _normalize_weight_name(s) == norm_target:
+                return s
+    return None
+
+
+def _local_candidates_for_recipe_file(
+    rec: dict[str, Any],
+    f_spec: dict[str, Any],
+    discovered: dict[str, Any],
+) -> list[str]:
+    subdir = str(f_spec.get("subdir") or "diffusion_models")
+    adapter = str((rec.get("stack_template") or {}).get("adapter") or "")
+    rec_id = str(rec.get("id") or "")
+    is_h3_img = adapter == "minimax_h3_image" or rec_id.startswith("minimax_h3_image")
+    is_h3_vid = adapter == "minimax_h3" or rec_id == "minimax_h3_core"
+    is_krea2 = adapter == "krea2_turbo_kredit" or rec_id.startswith("krea2_")
+
+    if subdir == "diffusion_models":
+        if is_h3_img:
+            return _dedupe_strs(
+                discovered.get("h3_image_unets"),
+                discovered.get("h3_unets"),
+                discovered.get("all_unets"),
+            )
+        if is_h3_vid:
+            return _dedupe_strs(discovered.get("h3_unets"), discovered.get("all_unets"))
+        if is_krea2:
+            return _dedupe_strs(discovered.get("krea2_unets"), discovered.get("all_unets"))
+        return _dedupe_strs(discovered.get("all_unets"))
+
+    if subdir == "text_encoders":
+        if is_h3_img or is_h3_vid:
+            return _dedupe_strs(discovered.get("h3_clips"), discovered.get("text_encoders"))
+        if is_krea2:
+            return _dedupe_strs(discovered.get("krea2_clips"), discovered.get("text_encoders"))
+        return _dedupe_strs(discovered.get("text_encoders"))
+
+    if subdir == "vae":
+        slot = str(f_spec.get("slot") or "")
+        if is_h3_img:
+            return _dedupe_strs(
+                discovered.get("h3_image_vaes"),
+                discovered.get("video_vaes"),
+                discovered.get("vaes"),
+            )
+        if is_h3_vid:
+            if slot == "audio_vae":
+                return _dedupe_strs(discovered.get("audio_vaes"), discovered.get("vaes"))
+            return _dedupe_strs(discovered.get("video_vaes"), discovered.get("vaes"))
+        if is_krea2:
+            return _dedupe_strs(discovered.get("krea2_vaes"), discovered.get("vaes"))
+        return _dedupe_strs(discovered.get("vaes"))
+
+    if subdir == "loras":
+        return _dedupe_strs(discovered.get("loras"))
+    if subdir == "vae_approx":
+        return _dedupe_strs(discovered.get("tae_decoders"))
+    if subdir in ("llm", "llm_gguf"):
+        return _dedupe_strs(discovered.get("llms_gguf"), discovered.get("mmprojs"))
+    return []
 
 
 def suggest_subdir_for_file(repo_path: str, repo_id: str = "") -> str:
@@ -111,7 +199,7 @@ def load_curated_recipes(
         return []
     raw = json.loads(RECIPES_FILE.read_text(encoding="utf-8"))
     recipes = list(raw.get("recipes") or [])
-    installed = _installed_lookup(discovered or {})
+    disc = discovered or {}
 
     out: list[dict[str, Any]] = []
     for rec in recipes:
@@ -124,8 +212,11 @@ def load_curated_recipes(
             f_copy = dict(f)
             subdir = str(f_copy.get("subdir") or "diffusion_models")
             fname = str(f_copy.get("filename") or Path(str(f_copy.get("repo_path") or "")).name)
-            is_installed = fname in installed.get(subdir, set())
+            matched_local = _match_installed_local(fname, subdir, disc)
+            is_installed = matched_local is not None
             f_copy["installed"] = is_installed
+            f_copy["matched_local"] = matched_local or ""
+            f_copy["local_candidates"] = _local_candidates_for_recipe_file(rec, f_copy, disc)
             f_copy["url"] = build_hf_resolve_url(str(rec.get("repo") or ""), str(f_copy.get("repo_path") or ""))
             if is_installed:
                 installed_count += 1
