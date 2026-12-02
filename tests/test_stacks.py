@@ -231,6 +231,27 @@ def test_comfy_ram_flags_and_native_preview_routing(tmp_path):
             pipe_cfg.krea2.native_preview_enabled = False
             await srv.on_comfy_event({"type": "latent_preview_fallback", "data": {"mime": "image/jpeg", "image": "imgb64"}})
             assert len(sent) == 2
+
+            # MiniMax H3 Image job also routes through ComfyUI Native Preview when enabled
+            pipe_cfg.krea2.native_preview_enabled = True
+            msg_h3i = store.add_message(conv["id"], "assistant", "h3img")
+            store.create_job(
+                prompt_id="pid_h3img",
+                conversation_id=conv["id"],
+                message_id=msg_h3i["id"],
+                aspect_ratio="16:9",
+                duration=0,
+                mode="H3_IMG_T2I",
+                attention_preset="minimax_h3_image_pdd6",
+                cache_preset="off",
+                meta={"adapter": "minimax_h3_image", "modality": "image"},
+            )
+            srv._last_prompt_id = "pid_h3img"
+            await srv.on_comfy_event({"type": "latent_preview_fallback", "data": {"mime": "image/jpeg", "image": "h3ib64"}})
+            assert len(sent) == 3
+            assert sent[2]["prompt_id"] == "pid_h3img"
+            assert sent[2]["payload"]["source"] == "comfy_native"
+            assert sent[2]["payload"]["modality"] == "image"
         finally:
             store.close()
 

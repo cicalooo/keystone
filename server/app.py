@@ -20,7 +20,7 @@ import av
 from aiohttp import WSMsgType, web
 from PIL import Image
 
-from pipeline import H3GenerationRequest, Krea2GenerationRequest, load_pipeline
+from pipeline import H3GenerationRequest, H3ImageGenerationRequest, Krea2GenerationRequest, load_pipeline
 from pipeline.config import (
     GENERATION_PRESETS,
     H3_ASPECT_RATIOS,
@@ -40,7 +40,7 @@ from pipeline.stacks import (
     get_stack,
     upsert_stack,
 )
-from pipeline.vision_llm import KREA2_PROMPT_PRESETS, apply_attachment_trims
+from pipeline.vision_llm import H3_IMAGE_PROMPT_PRESETS, KREA2_PROMPT_PRESETS, apply_attachment_trims
 from pipeline.loader import KeystonePipeline
 from server.downloads import DownloadManager
 from server.store import StudioStore
@@ -488,15 +488,16 @@ class StudioServer:
                 job = None
             if job and job.get("status") in ("done", "cancelled", "error"):
                 return
-            is_krea2 = bool(
+            is_native_image = bool(
                 job
                 and (
-                    str(job.get("mode") or "").upper().startswith("KREA2")
-                    or (job.get("meta") or {}).get("adapter") == "krea2_turbo_kredit"
+                    str(job.get("mode") or "").upper().startswith(("KREA2", "H3_IMG"))
+                    or (job.get("meta") or {}).get("modality") == "image"
+                    or (job.get("meta") or {}).get("adapter") in ("krea2_turbo_kredit", "minimax_h3_image")
                 )
             )
             cfg = self.pipeline.config
-            if is_krea2:
+            if is_native_image:
                 if not getattr(cfg.krea2, "native_preview_enabled", True) or str(getattr(cfg.krea2, "native_preview_method", "auto")) == "none":
                     return
                 enriched = dict(data)
@@ -1013,21 +1014,41 @@ class StudioServer:
         att_ids = list(body.get("attachment_ids") or []) if has_explicit_att_ids else []
         preset = str(body.get("preset") or cfg.generation.prompt_preset or "auto_official")
         raw_mode = str(body.get("mode") or cfg.generation.mode or "REF2VA").upper()
-        modality = str(body.get("modality") or ("image" if raw_mode in ("KREA2_T2I", "KREA2_EDIT") else cfg.active_modality) or "video").lower()
+        modality = str(
+            body.get("modality")
+            or ("image" if raw_mode.startswith(("KREA2", "H3_IMG")) else cfg.active_modality)
+            or "video"
+        ).lower()
+        img_adapter = "krea2_turbo_kredit"
+        img_stack: dict[str, Any] | None = None
+        if modality == "image":
+            img_adapter, img_stack = self._resolve_image_adapter(body)
         edit_profile = str(body.get("edit_profile") or "identity_v2_restage")
         mode = raw_mode
         duration = round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2)
-        aspect_ratio = str(body.get("aspect_ratio") or (cfg.krea2.aspect_ratio if modality == "image" else cfg.generation.aspect_ratio) or "9:16")
+        default_img_ar = (
+            (img_stack or {}).get("defaults", {}).get("aspect_ratio")
+            or (cfg.h3_image.aspect_ratio if img_adapter == "minimax_h3_image" else cfg.krea2.aspect_ratio)
+            or "16:9"
+        )
+        aspect_ratio = str(body.get("aspect_ratio") or (default_img_ar if modality == "image" else cfg.generation.aspect_ratio) or "9:16")
         try:
-            default_mp = cfg.krea2.megapixels if modality == "image" else cfg.cf3090.megapixels
-            megapixels = round(max(0.1, min(2.0, float(body.get("megapixels") if body.get("megapixels") is not None else default_mp))), 2)
+            if modality == "image" and img_adapter == "minimax_h3_image":
+                default_mp = cfg.h3_image.megapixels
+                megapixels = round(max(0.5, min(16.0, float(body.get("megapixels") if body.get("megapixels") is not None else default_mp))), 2)
+            else:
+                default_mp = cfg.krea2.megapixels if modality == "image" else cfg.cf3090.megapixels
+                megapixels = round(max(0.1, min(2.0, float(body.get("megapixels") if body.get("megapixels") is not None else default_mp))), 2)
         except (TypeError, ValueError, AttributeError):
-            megapixels = 1.0 if modality == "image" else 0.4
+            megapixels = 4.0 if (modality == "image" and img_adapter == "minimax_h3_image") else (1.0 if modality == "image" else 0.4)
         try:
-            default_st = cfg.krea2.steps if modality == "image" else cfg.generation.steps
+            if modality == "image" and img_adapter == "minimax_h3_image":
+                default_st = cfg.h3_image.steps
+            else:
+                default_st = cfg.krea2.steps if modality == "image" else cfg.generation.steps
             steps = max(1, min(50, int(body.get("steps") if body.get("steps") is not None else default_st)))
         except (TypeError, ValueError):
-            steps = 8 if modality == "image" else 6
+            steps = 6 if (modality == "image" and img_adapter == "minimax_h3_image") else (8 if modality == "image" else 6)
         snap_raw = str(body.get("h3_snap_mode") or cfg.generation.h3_snap_mode or "nearest").lower()
         h3_snap = snap_raw if snap_raw in ("nearest", "down", "up") else "nearest"
         if snap_raw == "ceil":
@@ -1064,12 +1085,22 @@ class StudioServer:
 
         if modality == "image":
             has_img_ref = any(a.get("kind") == "image" for a in attachments)
-            if has_img_ref and mode != "KREA2_T2I":
-                mode = "KREA2_EDIT"
+            if img_adapter == "minimax_h3_image":
+                if not has_img_ref:
+                    mode = "H3_IMG_T2I"
+                elif mode in ("H3_IMG_I2I", "H3_IMG_REF"):
+                    pass
+                else:
+                    mode = "H3_IMG_REF"
+                if preset not in H3_IMAGE_PROMPT_PRESETS:
+                    preset = "h3_img_auto"
             else:
-                mode = "KREA2_T2I"
-            if preset not in KREA2_PROMPT_PRESETS:
-                preset = "krea2_auto"
+                if has_img_ref and mode != "KREA2_T2I":
+                    mode = "KREA2_EDIT"
+                else:
+                    mode = "KREA2_T2I"
+                if preset not in KREA2_PROMPT_PRESETS:
+                    preset = "krea2_auto"
         else:
             if attachments and mode == "T2VA":
                 mode = "REF2VA"
@@ -1142,6 +1173,7 @@ class StudioServer:
                 use_video_audio=use_video_audio,
                 modality=modality,
                 edit_profile=edit_profile,
+                image_adapter=(img_adapter if modality == "image" else None),
                 cancel_event=cancel_ev,
             ):
                 if ev["type"] == "done":
@@ -1268,6 +1300,117 @@ class StudioServer:
         )
         return req, attachments
 
+    def _resolve_image_adapter(self, body: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        cfg = self.pipeline.config
+        raw_mode = str(body.get("mode") or "").upper()
+        explicit_adapter = str(body.get("adapter") or "").strip()
+        stack_id = body.get("stack_id") or cfg.active_image_stack_id
+        stack = get_stack(self.pipeline.stacks, stack_id) or get_active_stack(cfg, self.pipeline.stacks, modality="image")
+
+        if explicit_adapter in ("minimax_h3_image", "krea2_turbo_kredit"):
+            if stack and stack.get("adapter") == explicit_adapter:
+                return explicit_adapter, stack
+            matched = next((s for s in self.pipeline.stacks if s.get("adapter") == explicit_adapter), stack)
+            return explicit_adapter, matched
+
+        if raw_mode.startswith("H3_IMG"):
+            if stack and stack.get("adapter") == "minimax_h3_image":
+                return "minimax_h3_image", stack
+            matched = next((s for s in self.pipeline.stacks if s.get("adapter") == "minimax_h3_image"), stack)
+            return "minimax_h3_image", matched
+
+        if raw_mode.startswith("KREA2"):
+            if stack and stack.get("adapter") == "krea2_turbo_kredit":
+                return "krea2_turbo_kredit", stack
+            matched = next((s for s in self.pipeline.stacks if s.get("adapter") == "krea2_turbo_kredit"), stack)
+            return "krea2_turbo_kredit", matched
+
+        adapter = (stack or {}).get("adapter") or "krea2_turbo_kredit"
+        if adapter not in ("minimax_h3_image", "krea2_turbo_kredit"):
+            adapter = "krea2_turbo_kredit"
+        return adapter, stack
+
+    def _h3_image_request_from_body(
+        self,
+        body: dict[str, Any],
+        stack: dict[str, Any] | None = None,
+    ) -> tuple[H3ImageGenerationRequest, list[dict[str, Any]], str | None]:
+        cfg = self.pipeline.config
+        att_ids = list(body.get("attachment_ids") or [])
+        attachments = self.store.get_attachments(att_ids)
+        if not attachments and body.get("message_id"):
+            msg = self.store.get_message(str(body["message_id"]))
+            if msg and msg.get("attachments"):
+                attachments = msg["attachments"]
+        requested_mode = str(body.get("mode") or "").upper()
+        if not attachments and body.get("conversation_id") and requested_mode != "H3_IMG_T2I":
+            conv = self.store.get_conversation(str(body["conversation_id"]))
+            if conv and conv.get("ref_attachments"):
+                attachments = list(conv["ref_attachments"])
+
+        ref_images = [a["path"] for a in attachments if a.get("kind") == "image"][:16]
+        if stack is None:
+            stack_id = body.get("stack_id") or cfg.active_image_stack_id
+            stack = get_stack(self.pipeline.stacks, stack_id) or next(
+                (s for s in self.pipeline.stacks if s.get("adapter") == "minimax_h3_image"), None
+            )
+        defs = (stack or {}).get("defaults") or {}
+        raw_ar = str(body.get("aspect_ratio") or defs.get("aspect_ratio") or cfg.h3_image.aspect_ratio or "16:9")
+        if raw_ar not in H3_ASPECT_RATIOS:
+            raw_ar = "16:9"
+        mp_raw = body.get("megapixels") if body.get("megapixels") is not None else defs.get("megapixels", cfg.h3_image.megapixels)
+        mp_val = round(max(0.5, min(16.0, float(mp_raw or 4.0))), 2)
+        steps_raw = body.get("steps") if body.get("steps") is not None else defs.get("steps", cfg.h3_image.steps)
+        steps_val = max(1, min(50, int(steps_raw or 6)))
+        denoise_raw = body.get("denoise") if body.get("denoise") is not None else defs.get("denoise", cfg.h3_image.denoise)
+        denoise_val = round(max(0.05, min(1.0, float(denoise_raw if denoise_raw is not None else 0.75))), 2)
+        anchor_ref = bool(
+            body["anchor_ref_latents"]
+            if "anchor_ref_latents" in body and body["anchor_ref_latents"] is not None
+            else defs.get("anchor_ref_latents", cfg.h3_image.anchor_ref_latents)
+        )
+        match_src = bool(
+            body["match_source_size"]
+            if "match_source_size" in body and body["match_source_size"] is not None
+            else defs.get("match_source_size", cfg.h3_image.match_source_size)
+        )
+        if not ref_images:
+            eff_mode = "H3_IMG_T2I"
+        elif requested_mode in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"):
+            eff_mode = requested_mode
+        else:
+            eff_mode = "H3_IMG_REF"
+
+        loras_in = body["loras"] if "loras" in body and body["loras"] is not None else cfg.h3_image.loras
+        req = H3ImageGenerationRequest(
+            prompt=str(body.get("prompt") or "").strip(),
+            mode=eff_mode,
+            aspect_ratio=raw_ar,
+            megapixels=mp_val,
+            steps=steps_val,
+            seed=int(body["seed"]) if body.get("seed") is not None else int(cfg.generation.seed),
+            denoise=denoise_val,
+            anchor_ref_latents=anchor_ref,
+            match_source_size=match_src,
+            sampler_name=str(body.get("sampler_name") or defs.get("sampler_name") or cfg.h3_image.sampler_name or "euler"),
+            scheduler=str(body.get("scheduler") or defs.get("scheduler") or cfg.h3_image.scheduler or "simple"),
+            unet_name=body.get("unet_name") or None,
+            unet_weight_dtype=body.get("unet_weight_dtype") or None,
+            compute_dtype=body.get("compute_dtype") or None,
+            enable_fp16_accumulation=(
+                bool(body["enable_fp16_accumulation"])
+                if "enable_fp16_accumulation" in body and body["enable_fp16_accumulation"] is not None
+                else None
+            ),
+            clip_name=body.get("clip_name") or None,
+            clip_device=body.get("clip_device") or None,
+            vae_name=body.get("vae_name") or None,
+            ref_images=ref_images,
+            loras=list(loras_in or []),
+            lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
+        )
+        return req, attachments, (stack.get("id") if stack else None)
+
     def _krea2_request_from_body(self, body: dict[str, Any]) -> tuple[Krea2GenerationRequest, list[dict[str, Any]], str | None]:
         cfg = self.pipeline.config
         att_ids = list(body.get("attachment_ids") or [])
@@ -1363,8 +1506,13 @@ class StudioServer:
             return denied
         body = await request.json()
         raw_mode = str(body.get("mode") or "").upper()
-        is_image = str(body.get("modality") or "").lower() == "image" or raw_mode in ("KREA2_T2I", "KREA2_EDIT")
+        is_image = str(body.get("modality") or "").lower() == "image" or raw_mode.startswith(("KREA2", "H3_IMG"))
         if is_image:
+            img_adapter, img_stack = self._resolve_image_adapter(body)
+            if img_adapter == "minimax_h3_image":
+                h3img_req, _, stack_id = self._h3_image_request_from_body(body, stack=img_stack)
+                graph, meta = self.pipeline.build_h3_image_workflow(h3img_req, stack_id=stack_id, stage_paths=False)
+                return web.json_response({"workflow": graph, "meta": meta})
             k2_req, _, stack_id = self._krea2_request_from_body(body)
             try:
                 graph, meta = self.pipeline.build_krea2_workflow(k2_req, stack_id=stack_id, stage_paths=False)
@@ -1384,9 +1532,79 @@ class StudioServer:
             return denied
         body = await request.json()
         raw_mode = str(body.get("mode") or "").upper()
-        is_image = str(body.get("modality") or "").lower() == "image" or raw_mode in ("KREA2_T2I", "KREA2_EDIT")
+        is_image = str(body.get("modality") or "").lower() == "image" or raw_mode.startswith(("KREA2", "H3_IMG"))
 
         if is_image:
+            img_adapter, img_stack = self._resolve_image_adapter(body)
+            if img_adapter == "minimax_h3_image":
+                h3img_req, attachments, stack_id = self._h3_image_request_from_body(body, stack=img_stack)
+                if not h3img_req.prompt:
+                    return web.json_response({"error": "Prompt is required."}, status=400)
+                batch_count = max(1, min(4, int(body.get("batch_count") or body.get("batch_size") or 1)))
+                cid = str(body.get("conversation_id") or "")
+                mid = str(body.get("message_id") or "")
+                if not cid or not self.store.get_conversation(cid):
+                    conv = self.store.create_conversation(title=h3img_req.prompt[:48], h3_mode=h3img_req.mode)
+                    cid = conv["id"]
+
+                created_message = None
+                if not mid:
+                    for a in attachments:
+                        a["url"] = f"/api/media/{a['id']}"
+                        a["thumb_url"] = f"/api/media/{a['id']}/thumb"
+                    u_msg = self.store.add_message(cid, "user", h3img_req.prompt, attachments=attachments)
+                    created_message = self.store.add_message(
+                        cid,
+                        "assistant",
+                        h3img_req.prompt,
+                        h3_meta={
+                            "modality": "image",
+                            "adapter": "minimax_h3_image",
+                            "mode": h3img_req.mode,
+                            "aspect_ratio": h3img_req.aspect_ratio,
+                            "enhanced_prompt": h3img_req.prompt,
+                        },
+                        attachments=attachments,
+                        parent_id=u_msg["id"],
+                    )
+                    mid = created_message["id"]
+
+                created_jobs: list[dict[str, Any]] = []
+                for idx in range(1, batch_count + 1):
+                    run_req = H3ImageGenerationRequest(
+                        **{**h3img_req.__dict__, "seed": h3img_req.seed if (idx == 1 and h3img_req.seed >= 0) else -1}
+                    )
+                    result = await self.pipeline.create_h3_image(run_req, stack_id=stack_id, stage_paths=True)
+                    m = result["meta"]
+                    LOGGER.info(
+                        "[comfy] Queued %s | %s %dx%d %s | %s | refs=%d",
+                        result["prompt_id"][:8],
+                        run_req.mode,
+                        int(m.get("width", 0)),
+                        int(m.get("height", 0)),
+                        run_req.aspect_ratio,
+                        Path(str(m.get("unet", ""))).stem,
+                        int(m.get("ref_count", 0)),
+                    )
+                    job = self.store.create_job(
+                        prompt_id=result["prompt_id"],
+                        conversation_id=cid,
+                        message_id=mid,
+                        aspect_ratio=run_req.aspect_ratio,
+                        duration=0.0,
+                        mode=run_req.mode,
+                        attention_preset="minimax_h3_image_pdd6",
+                        cache_preset="off",
+                        batch_index=idx,
+                        batch_total=batch_count,
+                        total_steps=run_req.steps,
+                        workflow=result["workflow"],
+                        meta=result["meta"],
+                    )
+                    created_jobs.append(job)
+                    await self.broadcast({"type": "job_queued", "job": job})
+                return web.json_response({"jobs": created_jobs, "conversation_id": cid, "message": created_message})
+
             k2_req, attachments, stack_id = self._krea2_request_from_body(body)
             if not k2_req.prompt:
                 return web.json_response({"error": "Prompt is required."}, status=400)
@@ -1713,6 +1931,7 @@ class StudioServer:
             ("cf3090", cfg.cf3090),
             ("generation", cfg.generation),
             ("krea2", cfg.krea2),
+            ("h3_image", cfg.h3_image),
             ("live_preview", cfg.live_preview),
             ("ui", cfg.ui),
             ("llm", cfg.llm),
@@ -1820,6 +2039,33 @@ class StudioServer:
                             except (TypeError, ValueError):
                                 pass
                             continue
+                    if sec_name == "h3_image":
+                        if k == "mode":
+                            m = str(v or "H3_IMG_T2I").upper()
+                            if m in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"):
+                                setattr(target, k, m)
+                            continue
+                        if k == "megapixels":
+                            try:
+                                setattr(target, k, round(max(0.5, min(16.0, float(v))), 2))
+                            except (TypeError, ValueError):
+                                pass
+                            continue
+                        if k == "steps":
+                            try:
+                                setattr(target, k, max(1, min(50, int(v))))
+                            except (TypeError, ValueError):
+                                pass
+                            continue
+                        if k == "denoise":
+                            try:
+                                setattr(target, k, round(max(0.05, min(1.0, float(v))), 2))
+                            except (TypeError, ValueError):
+                                pass
+                            continue
+                        if k in ("anchor_ref_latents", "match_source_size"):
+                            setattr(target, k, bool(v))
+                            continue
                     if sec_name == "comfy":
                         if k == "ram_profile":
                             rp = str(v or "auto").lower()
@@ -1925,6 +2171,10 @@ class StudioServer:
                         el = dict(merged.get("edit_loras") or {})
                         el.update(v)
                         merged["edit_loras"] = el
+                    elif sec == "edit_defaults" and k == "profile_boosts" and isinstance(v, dict):
+                        pb = dict(merged.get("profile_boosts") or {})
+                        pb.update(v)
+                        merged["profile_boosts"] = pb
                     else:
                         merged[k] = v
                 updated[sec] = merged

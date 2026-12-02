@@ -20,6 +20,11 @@ KREA2_EDIT_PROFILES: dict[str, dict[str, Any]] = {
         "recipe": "identity v2 restage",
         "slots": ["identity_v2"],
         "default_boost": 2.0,
+        "composite_default_boost": 2.5,
+        "default_boost_first": 1.0,
+        "recommended_range": [1.0, 3.0],
+        "default_ref_position": "auto (recipe)",
+        "forced_ref_position": None,
         "description": "Restage a person across scenes, poses, lighting, or 2-ref composites.",
     },
     "identity_v2_facelock": {
@@ -27,6 +32,11 @@ KREA2_EDIT_PROFILES: dict[str, dict[str, Any]] = {
         "recipe": "identity v2 face-lock",
         "slots": ["identity_v2"],
         "default_boost": 1.5,
+        "composite_default_boost": 1.5,
+        "default_boost_first": 1.0,
+        "recommended_range": [1.0, 2.0],
+        "default_ref_position": "auto (recipe)",
+        "forced_ref_position": None,
         "description": "Preserve reference framing and facial likeness.",
     },
     "general_v2": {
@@ -34,6 +44,11 @@ KREA2_EDIT_PROFILES: dict[str, dict[str, Any]] = {
         "recipe": "general v2",
         "slots": ["general_v2"],
         "default_boost": 4.0,
+        "composite_default_boost": 4.0,
+        "default_boost_first": 1.0,
+        "recommended_range": [2.5, 5.0],
+        "default_ref_position": "auto (recipe)",
+        "forced_ref_position": None,
         "description": "Instruction editing: recolor, relight, background swap, text edits, restyles.",
     },
     "identity_v1_2": {
@@ -41,16 +56,34 @@ KREA2_EDIT_PROFILES: dict[str, dict[str, Any]] = {
         "recipe": "identity v1.2",
         "slots": ["identity_v1_2"],
         "default_boost": 4.0,
+        "composite_default_boost": 4.0,
+        "default_boost_first": 1.0,
+        "recommended_range": [3.0, 5.0],
+        "default_ref_position": "aligned (trained)",
+        "forced_ref_position": "aligned (trained)",
         "description": "Legacy v1.2 aligned likeness and face/character sheets.",
     },
     "hybrid_v2": {
         "label": "Hybrid V2 (0.6 + 0.6)",
         "recipe": "identity v2 restage",
         "slots": ["identity_v2", "general_v2"],
-        "default_boost": 2.0,
+        "default_boost": 2.5,
+        "composite_default_boost": 2.5,
+        "default_boost_first": 1.0,
+        "recommended_range": [1.5, 3.5],
+        "default_ref_position": "auto (recipe)",
+        "forced_ref_position": None,
         "description": "Combined Identity V2 + General Edit V2 clamped to 0.6/0.6.",
     },
 }
+
+
+def default_ref_boost_for_profile(profile_key: str, ref_count: int = 1) -> float:
+    """Return Kredit-documented default ref_boost for the given Edit LoRA profile & ref count."""
+    spec = KREA2_EDIT_PROFILES.get(profile_key) or KREA2_EDIT_PROFILES["identity_v2_restage"]
+    if int(ref_count) >= 2 and spec.get("composite_default_boost") is not None:
+        return float(spec["composite_default_boost"])
+    return float(spec.get("default_boost", 2.0))
 
 _DEFAULT_LORA_FILENAMES: dict[str, dict[str, str]] = {
     "identity_v2": {
@@ -286,11 +319,40 @@ def build_krea2_workflow(
 
     # 5. KeystoneKrea2EditOptions + KeystoneKrea2Edit (CFG 1.0 -> negative_mode="text-only")
     fit_mode = str(req.fit_mode or stack_edit_def.get("fit_mode") or "fit")
-    ref_position = str(req.ref_position or stack_edit_def.get("ref_position") or "auto (recipe)")
-    ref_position_first = str(req.ref_position_first or stack_edit_def.get("ref_position_first") or "auto (recipe)")
-    ref_boost_first = float(req.ref_boost_first if req.ref_boost_first is not None else stack_edit_def.get("ref_boost_first", 1.0))
+    ref_position = str(
+        req.ref_position
+        or stack_edit_def.get("ref_position")
+        or profile_spec.get("default_ref_position")
+        or "auto (recipe)"
+    )
+    ref_position_first = str(
+        req.ref_position_first
+        or stack_edit_def.get("ref_position_first")
+        or "auto (recipe)"
+    )
+    forced_pos = profile_spec.get("forced_ref_position")
+    if is_edit and forced_pos:
+        if ref_position != forced_pos or (len(img_refs) >= 2 and ref_position_first != forced_pos):
+            notes.append(
+                f"{profile_spec['label']} requires '{forced_pos}' placement; overriding requested placement."
+            )
+        ref_position = str(forced_pos)
+        ref_position_first = str(forced_pos)
+
+    ref_boost_first = float(
+        req.ref_boost_first
+        if req.ref_boost_first is not None
+        else stack_edit_def.get("ref_boost_first", profile_spec.get("default_boost_first", 1.0))
+    )
     grounding_px = int(req.grounding_px if req.grounding_px is not None else stack_edit_def.get("grounding_px", 768))
-    ref_boost = float(req.ref_boost if req.ref_boost is not None else profile_spec["default_boost"])
+
+    profile_boosts = stack_edit_def.get("profile_boosts") or {}
+    if req.ref_boost is not None:
+        ref_boost = float(req.ref_boost)
+    elif profile_key in profile_boosts and profile_boosts[profile_key] is not None:
+        ref_boost = float(profile_boosts[profile_key])
+    else:
+        ref_boost = default_ref_boost_for_profile(profile_key, len(ref_images))
 
     opts_id = g.add(
         "KeystoneKrea2EditOptions",
@@ -307,11 +369,12 @@ def build_krea2_workflow(
         title="Keystone Krea2 Edit Options",
     )
 
+    resolved_recipe = profile_spec["recipe"] if is_edit else "auto"
     kredit_inputs: dict[str, Any] = {
         "model": model_ref,
         "clip": [clip_id, 0],
         "prompt": req.prompt,
-        "recipe": profile_spec["recipe"] if is_edit else "auto",
+        "recipe": resolved_recipe,
         "ref_boost": ref_boost,
         "grounding_px": grounding_px,
         "vae": [vae_id, 0],
@@ -362,6 +425,7 @@ def build_krea2_workflow(
 
     meta = {
         "modality": "image",
+        "adapter": "krea2_turbo_kredit",
         "mode": effective_mode,
         "seed": seed,
         "cfg": KREA2_CFG_LOCKED,
@@ -379,7 +443,13 @@ def build_krea2_workflow(
         "clip": clip_name,
         "vae": vae_name,
         "edit_profile": profile_key if is_edit else "none",
-        "recipe": profile_spec["recipe"] if is_edit else "auto",
+        "recipe": resolved_recipe,
+        "ref_boost": ref_boost,
+        "ref_boost_first": ref_boost_first,
+        "ref_position": ref_position,
+        "ref_position_first": ref_position_first,
+        "fit_mode": fit_mode,
+        "grounding_px": grounding_px,
         "injected_edit_loras": injected_edit_loras,
         "user_loras": user_loras,
         "loras": combined_loras,

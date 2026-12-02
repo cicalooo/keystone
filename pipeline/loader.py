@@ -10,6 +10,7 @@ from .config import (
     ATTENTION_PRESETS,
     CACHE_PRESETS,
     H3GenerationRequest,
+    H3ImageGenerationRequest,
     Krea2GenerationRequest,
     PipelineConfig,
     discover_local_models,
@@ -17,6 +18,7 @@ from .config import (
     save_pipeline_config,
     write_comfy_extra_model_paths,
 )
+from .h3_image_workflow import build_h3_image_workflow
 from .h3_workflow import build_h3_workflow, validate_workflow_against_object_info
 from .krea2_workflow import KREA2_EDIT_PROFILES, build_krea2_workflow
 from .stacks import (
@@ -26,7 +28,13 @@ from .stacks import (
     load_stacks,
     save_stacks,
 )
-from .vision_llm import KREA2_PROMPT_PRESETS, PROMPT_PRESETS, VisionLLMClient, load_vision_llm
+from .vision_llm import (
+    H3_IMAGE_PROMPT_PRESETS,
+    KREA2_PROMPT_PRESETS,
+    PROMPT_PRESETS,
+    VisionLLMClient,
+    load_vision_llm,
+)
 
 
 class KeystonePipeline:
@@ -99,7 +107,18 @@ class KeystonePipeline:
             "active_video_stack_id": self.config.active_video_stack_id,
             "active_image_stack_id": self.config.active_image_stack_id,
             "krea2_edit_profiles": {
-                k: {"label": v["label"], "description": v["description"], "default_boost": v["default_boost"]}
+                k: {
+                    "label": v["label"],
+                    "description": v["description"],
+                    "recipe": v["recipe"],
+                    "slots": v["slots"],
+                    "default_boost": v["default_boost"],
+                    "composite_default_boost": v.get("composite_default_boost", v["default_boost"]),
+                    "default_boost_first": v.get("default_boost_first", 1.0),
+                    "recommended_range": v.get("recommended_range", [1.0, 5.0]),
+                    "default_ref_position": v.get("default_ref_position", "auto (recipe)"),
+                    "forced_ref_position": v.get("forced_ref_position"),
+                }
                 for k, v in KREA2_EDIT_PROFILES.items()
             },
             "attention_presets": ATTENTION_PRESETS,
@@ -111,6 +130,10 @@ class KeystonePipeline:
             "image_prompt_presets": {
                 k: {"label": v["label"], "system_prompt": v["system_prompt"]}
                 for k, v in KREA2_PROMPT_PRESETS.items()
+            },
+            "h3_image_prompt_presets": {
+                k: {"label": v["label"], "system_prompt": v["system_prompt"]}
+                for k, v in H3_IMAGE_PROMPT_PRESETS.items()
             },
         }
 
@@ -158,6 +181,43 @@ class KeystonePipeline:
         """Acquire Berth ComfyUI turn, build Krea 2 Turbo graph, and submit."""
         turn = await self.berth.acquire_comfy_turn()
         graph, meta = self.build_krea2_workflow(req, stack_id=stack_id, stage_paths=stage_paths)
+        submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
+        prompt_id = await self.comfy.submit_workflow(graph, submit_url=submit_url)
+        return {
+            "prompt_id": prompt_id,
+            "client_id": self.comfy.client_id,
+            "turn": turn,
+            "meta": meta,
+            "workflow": graph,
+        }
+
+    def build_h3_image_workflow(
+        self,
+        req: H3ImageGenerationRequest,
+        *,
+        stack_id: str | None = None,
+        stage_paths: bool = False,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        if stage_paths:
+            req = H3ImageGenerationRequest(
+                **{
+                    **req.__dict__,
+                    "ref_images": [self.comfy.stage_media(Path(p)) for p in req.ref_images[:16]],
+                }
+            )
+        stack = get_stack(self.stacks, stack_id) or get_active_stack(self.config, self.stacks, modality="image")
+        return build_h3_image_workflow(req, self.config, stack=stack)
+
+    async def create_h3_image(
+        self,
+        req: H3ImageGenerationRequest,
+        *,
+        stack_id: str | None = None,
+        stage_paths: bool = True,
+    ) -> dict[str, Any]:
+        """Acquire Berth ComfyUI turn, build MiniMax H3 Image graph, and submit."""
+        turn = await self.berth.acquire_comfy_turn()
+        graph, meta = self.build_h3_image_workflow(req, stack_id=stack_id, stage_paths=stage_paths)
         submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
         prompt_id = await self.comfy.submit_workflow(graph, submit_url=submit_url)
         return {

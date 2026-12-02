@@ -194,6 +194,7 @@ class ComfyAPIClient:
             "KeystoneKrea2EditOptions",
             "BasicGuider",
             "SaveImage",
+            "MiniMaxH3ImageConditioning",
             "MiniMaxH3ImageToVideo",
             "MiniMaxH3SigmaShift",
             "ModelAttentionBackend",

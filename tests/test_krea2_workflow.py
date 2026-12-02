@@ -196,3 +196,79 @@ def test_krea2_vlm_contract_and_parser():
     assert parsed.edit_profile == "general_v2"
     assert parsed.aspect_ratio == "3:4"
     assert parsed.enhanced_prompt == "Change jacket to olive leather."
+
+
+def test_krea2_ref_boost_profile_shifts_and_precedence():
+    cfg = _cfg_with_krea2_models(with_edit_loras=True)
+
+    # Profile default shifts (ignoring stale scalar edit_defaults.ref_boost=2.0)
+    stale_stack = {
+        "id": "krea2_turbo_studio",
+        "edit_defaults": {
+            "ref_boost": 2.0,
+            "profile_boosts": {
+                "identity_v2_restage": 2.0,
+                "identity_v2_facelock": 1.5,
+                "general_v2": 4.0,
+                "identity_v1_2": 4.0,
+                "hybrid_v2": 2.5,
+            },
+        },
+    }
+
+    expected_single = {
+        "identity_v2_restage": 2.0,
+        "identity_v2_facelock": 1.5,
+        "general_v2": 4.0,
+        "identity_v1_2": 4.0,
+        "hybrid_v2": 2.5,
+    }
+    for prof, boost in expected_single.items():
+        req = Krea2GenerationRequest(
+            prompt="Restage subject",
+            mode="KREA2_EDIT",
+            edit_profile=prof,
+            ref_boost=None,
+            ref_images=["a.png"],
+        )
+        g, m = build_krea2_workflow(req, cfg, stack=stale_stack)
+        knode = next(n for n in g.values() if n["class_type"] == "KeystoneKrea2Edit")
+        assert knode["inputs"]["ref_boost"] == boost, f"{prof}: expected {boost}, got {knode['inputs']['ref_boost']}"
+        assert m["ref_boost"] == boost
+
+    # 2-ref composite Identity V2 Restage defaults to 2.5 when profile_boosts is unset
+    req_2ref = Krea2GenerationRequest(
+        prompt="Composite",
+        mode="KREA2_EDIT",
+        edit_profile="identity_v2_restage",
+        ref_boost=None,
+        ref_images=["scene.png", "person.png"],
+    )
+    g2, m2 = build_krea2_workflow(req_2ref, cfg, stack={"id": "clean", "edit_defaults": {}})
+    assert m2["ref_boost"] == 2.5
+
+    # Identity V1.2 forces aligned (trained) placement
+    req_v12 = Krea2GenerationRequest(
+        prompt="Face swap",
+        mode="KREA2_EDIT",
+        edit_profile="identity_v1_2",
+        ref_position="beside (right of target)",
+        ref_position_first="bag of features",
+        ref_images=["scene.png", "face.png"],
+    )
+    g12, m12 = build_krea2_workflow(req_v12, cfg, stack=stale_stack)
+    opts12 = next(n for n in g12.values() if n["class_type"] == "KeystoneKrea2EditOptions")
+    assert opts12["inputs"]["ref_position"] == "aligned (trained)"
+    assert opts12["inputs"]["ref_position_first"] == "aligned (trained)"
+    assert m12["ref_position"] == "aligned (trained)"
+
+    # Explicit req.ref_boost wins over stack profile_boosts
+    req_exp = Krea2GenerationRequest(
+        prompt="Custom boost",
+        mode="KREA2_EDIT",
+        edit_profile="general_v2",
+        ref_boost=3.2,
+        ref_images=["a.png"],
+    )
+    _, m_exp = build_krea2_workflow(req_exp, cfg, stack=stale_stack)
+    assert m_exp["ref_boost"] == 3.2

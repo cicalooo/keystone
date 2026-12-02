@@ -134,34 +134,58 @@ export class PipPreviewController {
     this.titleEl.textContent = title || "Live Latent Preview";
     this.stepEl.textContent = total ? `Step ${step}/${total}` : "Queued";
     this.dotEl.className = "status-dot dot-amber";
+    if (this.muteBtn) this.muteBtn.classList.remove("hidden");
+    const nativeBtn = document.getElementById("btn-pip-native");
+    if (nativeBtn) nativeBtn.classList.remove("hidden");
     this.insertBtn.classList.add("hidden");
     this.win.classList.remove("hidden");
   }
 
-  openForOutput({ url, relPath, title }) {
+  openForOutput({ url, relPath, title, kind = null }) {
     this._revokeBlob();
     this.activeJobId = null;
     this.activePromptId = null;
     this.activeRelPath = relPath || null;
     if (!this._mayAutoOpen()) return;
-    this.titleEl.textContent = title || "Render Preview";
-    this.stepEl.textContent = "Final MP4";
+    const isImage = kind
+      ? kind !== "video"
+      : /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(String(url || ""));
+    this.titleEl.textContent = title || (isImage ? "Image Preview" : "Render Preview");
     this.dotEl.className = "status-dot dot-green";
-    this.metaEl.textContent = "NVENC H.264 + Audio";
     this.placeholderEl.classList.add("hidden");
-    this.imgEl.classList.add("hidden");
-    this.videoEl.src = url;
-    this.videoEl.muted = this.isMuted;
-    this._syncMuteUI();
-    this.videoEl.classList.remove("hidden");
-    this.videoEl.play().catch(() => {});
+    if (isImage) {
+      this.stepEl.textContent = "Final Image";
+      this.metaEl.textContent = "Static Image";
+      try { this.videoEl.pause(); } catch {}
+      this.videoEl.removeAttribute("src");
+      this.videoEl.load();
+      this.videoEl.classList.add("hidden");
+      if (this.muteBtn) this.muteBtn.classList.add("hidden");
+      const nativeBtn = document.getElementById("btn-pip-native");
+      if (nativeBtn) nativeBtn.classList.add("hidden");
+      this.imgEl.src = url;
+      this.imgEl.classList.remove("hidden");
+    } else {
+      this.stepEl.textContent = "Final MP4";
+      this.metaEl.textContent = "NVENC H.264 + Audio";
+      if (this.muteBtn) this.muteBtn.classList.remove("hidden");
+      const nativeBtn = document.getElementById("btn-pip-native");
+      if (nativeBtn) nativeBtn.classList.remove("hidden");
+      this.imgEl.classList.add("hidden");
+      this.imgEl.removeAttribute("src");
+      this.videoEl.src = url;
+      this.videoEl.muted = this.isMuted;
+      this._syncMuteUI();
+      this.videoEl.classList.remove("hidden");
+      this.videoEl.play().catch(() => {});
+    }
     if (relPath) this.insertBtn.classList.remove("hidden");
     this.win.classList.remove("hidden");
   }
 
-  openManual({ url, relPath, title }) {
+  openManual({ url, relPath, title, kind = null }) {
     this.userOpened = true;
-    this.openForOutput({ url, relPath, title });
+    this.openForOutput({ url, relPath, title, kind });
   }
 
   hide() {
@@ -197,6 +221,9 @@ export class PipPreviewController {
     this.placeholderEl.classList.add("hidden");
 
     if (payload.mime === "video/mp4") {
+      if (this.muteBtn) this.muteBtn.classList.remove("hidden");
+      const nativeBtn = document.getElementById("btn-pip-native");
+      if (nativeBtn) nativeBtn.classList.remove("hidden");
       const prevTime = this.videoEl.currentTime || 0;
       const nextUrl = b64ToBlobUrl(payload.image, "video/mp4");
       this._revokeBlob();
@@ -212,7 +239,11 @@ export class PipPreviewController {
         this.videoEl.play().catch(() => {});
       };
     } else {
+      if (this.muteBtn) this.muteBtn.classList.add("hidden");
+      const nativeBtn = document.getElementById("btn-pip-native");
+      if (nativeBtn) nativeBtn.classList.add("hidden");
       this.videoEl.pause();
+      this.videoEl.removeAttribute("src");
       this.videoEl.classList.add("hidden");
       this.imgEl.src = `data:${payload.mime};base64,${payload.image}`;
       this.imgEl.classList.remove("hidden");
@@ -221,9 +252,9 @@ export class PipPreviewController {
 
   applyJobDone(promptId, jobId, outputs) {
     if (!this.matches(promptId, jobId)) return;
-    const vid = (outputs || []).find((o) => o.kind === "video") || (outputs || [])[0];
-    if (!vid) return;
-    this.openForOutput({ url: vid.url, relPath: vid.rel_path, title: vid.filename });
+    const firstOut = (outputs || []).find((o) => o.kind === "video") || (outputs || [])[0];
+    if (!firstOut) return;
+    this.openForOutput({ url: firstOut.url, relPath: firstOut.rel_path, title: firstOut.filename, kind: firstOut.kind });
   }
 
   applyJobError(promptId, jobId, errorText) {

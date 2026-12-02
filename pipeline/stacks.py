@@ -11,6 +11,7 @@ from .config import PipelineConfig, _pick_existing
 
 DEFAULT_H3_STACK_ID = "minimax_h3_default"
 DEFAULT_KREA2_STACK_ID = "krea2_turbo_studio"
+DEFAULT_H3_IMAGE_STACK_ID = "minimax_h3_image_studio"
 
 _EDIT_LORA_DEFAULTS: dict[str, str] = {
     "identity_v2": "krea2_identity_edit_v2.safetensors",
@@ -89,8 +90,57 @@ def _pick_best_edit_lora(slot: str, discovered: dict[str, Any], preferred_rank: 
     return found[0]
 
 
+def _synthesize_h3_image_stack(cfg: PipelineConfig, disc: dict[str, Any]) -> dict[str, Any]:
+    """Build the default MiniMax H3 Image stack blueprint."""
+    h3_img_cfg = getattr(cfg, "h3_image", None)
+    h3_img_unet = (list(disc.get("h3_image_unets") or []) or [""])[0]
+    h3_img_clip = _pick_existing(
+        "",
+        list(disc.get("h3_clips") or disc.get("text_encoders") or []),
+        "minimax",
+    )
+    h3_img_vae = _pick_existing(
+        "",
+        list(disc.get("h3_image_vaes") or []),
+        "minimax_h3_image_vae",
+    )
+    return {
+        "id": DEFAULT_H3_IMAGE_STACK_ID,
+        "name": "MiniMax H3 Image · T2I, I2I & Ref",
+        "modality": "image",
+        "adapter": "minimax_h3_image",
+        "engine_badge": "Keystone + H3 Image",
+        "builtin": True,
+        "est_vram_gib": 18.5,
+        "components": {
+            "unet": h3_img_unet,
+            "clip": h3_img_clip,
+            "vae": h3_img_vae,
+        },
+        "loader": {
+            "unet_weight_dtype": cfg.comfy.unet_weight_dtype,
+            "compute_dtype": cfg.comfy.compute_dtype,
+            "clip_device": cfg.comfy.clip_device,
+            "enable_fp16_accumulation": bool(cfg.comfy.enable_fp16_accumulation),
+        },
+        "defaults": {
+            "mode": str(getattr(h3_img_cfg, "mode", "H3_IMG_T2I") or "H3_IMG_T2I"),
+            "steps": int(getattr(h3_img_cfg, "steps", 6) or 6),
+            "cfg": 1.0,
+            "megapixels": float(getattr(h3_img_cfg, "megapixels", 4.0) or 4.0),
+            "aspect_ratio": str(getattr(h3_img_cfg, "aspect_ratio", "16:9") or "16:9"),
+            "batch_size": int(getattr(h3_img_cfg, "batch_size", 1) or 1),
+            "sampler_name": str(getattr(h3_img_cfg, "sampler_name", "euler") or "euler"),
+            "scheduler": str(getattr(h3_img_cfg, "scheduler", "simple") or "simple"),
+            "denoise": float(getattr(h3_img_cfg, "denoise", 0.75) or 0.75),
+            "anchor_ref_latents": bool(getattr(h3_img_cfg, "anchor_ref_latents", True)),
+            "match_source_size": bool(getattr(h3_img_cfg, "match_source_size", False)),
+        },
+    }
+
+
 def synthesize_default_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Build initial Video (MiniMax H3) + Image (Krea 2 Turbo) stacks from config & disk."""
+    """Build initial Video (MiniMax H3) + Image (Krea 2 Turbo + MiniMax H3 Image) stacks."""
     disc = discovered or cfg.discovered_models or {}
     preferred_rank = getattr(cfg.krea2, "preferred_lora_rank", "full")
 
@@ -157,7 +207,14 @@ def synthesize_default_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | 
         "edit_defaults": {
             "active_profile": "identity_v2_restage",
             "grounding_px": 768,
-            "ref_boost": 2.0,
+            "ref_boost": None,
+            "profile_boosts": {
+                "identity_v2_restage": 2.0,
+                "identity_v2_facelock": 1.5,
+                "general_v2": 4.0,
+                "identity_v1_2": 4.0,
+                "hybrid_v2": 2.5,
+            },
             "ref_boost_first": 1.0,
             "fit_mode": "fit",
             "ref_position": "auto (recipe)",
@@ -175,7 +232,8 @@ def synthesize_default_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | 
             "scheduler": str(getattr(cfg.krea2, "scheduler", "simple") or "simple"),
         },
     }
-    return [h3_stack, krea2_stack]
+    h3_image_stack = _synthesize_h3_image_stack(cfg, disc)
+    return [h3_stack, krea2_stack, h3_image_stack]
 
 
 def _backfill_empty_slots(stacks: list[dict[str, Any]], cfg: PipelineConfig, discovered: dict[str, Any]) -> bool:
@@ -207,6 +265,41 @@ def _backfill_empty_slots(stacks: list[dict[str, Any]], cfg: PipelineConfig, dis
                     if cand:
                         eloras[slot] = cand
                         changed = True
+            ed = st.setdefault("edit_defaults", {})
+            default_boosts = {
+                "identity_v2_restage": 2.0,
+                "identity_v2_facelock": 1.5,
+                "general_v2": 4.0,
+                "identity_v1_2": 4.0,
+                "hybrid_v2": 2.5,
+            }
+            if "profile_boosts" not in ed or not isinstance(ed.get("profile_boosts"), dict):
+                ed["profile_boosts"] = dict(default_boosts)
+                if ed.get("ref_boost") == 2.0:
+                    ed["ref_boost"] = None
+                changed = True
+            else:
+                pb = ed["profile_boosts"]
+                for pk, pv in default_boosts.items():
+                    if pk not in pb:
+                        pb[pk] = pv
+                        changed = True
+        elif st.get("adapter") == "minimax_h3_image":
+            if not comps.get("unet"):
+                cand = (list(discovered.get("h3_image_unets") or []) or [""])[0]
+                if cand:
+                    comps["unet"] = cand
+                    changed = True
+            if not comps.get("clip"):
+                cand = _pick_existing("", list(discovered.get("h3_clips") or discovered.get("text_encoders") or []), "minimax")
+                if cand:
+                    comps["clip"] = cand
+                    changed = True
+            if not comps.get("vae"):
+                cand = _pick_existing("", list(discovered.get("h3_image_vaes") or []), "minimax_h3_image_vae")
+                if cand:
+                    comps["vae"] = cand
+                    changed = True
         elif st.get("adapter") == "minimax_h3":
             if not comps.get("unet") and cfg.comfy.default_unet:
                 comps["unet"] = cfg.comfy.default_unet
@@ -224,17 +317,24 @@ def _backfill_empty_slots(stacks: list[dict[str, Any]], cfg: PipelineConfig, dis
 
 
 def load_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Load stacks from stacks.json, auto-migrating from config.json on first boot."""
+    """Load stacks from stacks.json, auto-migrating from config.json and adding v2 H3 Image stack."""
     disc = discovered or cfg.discovered_models or {}
     path = stacks_file_path(cfg)
     if path.is_file():
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             items = raw.get("stacks") if isinstance(raw, dict) else raw
+            version = int(raw.get("version", 1)) if isinstance(raw, dict) else 1
             if isinstance(items, list) and items:
                 stacks = [dict(s) for s in items if isinstance(s, dict) and s.get("id")]
                 if stacks:
+                    dirty = False
+                    if version < 2 and not any(s.get("adapter") == "minimax_h3_image" for s in stacks):
+                        stacks.append(_synthesize_h3_image_stack(cfg, disc))
+                        dirty = True
                     if _backfill_empty_slots(stacks, cfg, disc):
+                        dirty = True
+                    if dirty or version < 2:
                         save_stacks(cfg, stacks)
                     return stacks
         except (OSError, json.JSONDecodeError):
@@ -247,7 +347,7 @@ def load_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | None = None) -
 
 def save_stacks(cfg: PipelineConfig, stacks: list[dict[str, Any]]) -> Path:
     payload = {
-        "version": 1,
+        "version": 2,
         "updated_at": time.time(),
         "stacks": stacks,
     }
@@ -357,6 +457,26 @@ def evaluate_stack_readiness(stack: dict[str, Any], discovered: dict[str, Any]) 
             "est_vram_gib": float(stack.get("est_vram_gib") or 16.5),
         }
 
+    if adapter == "minimax_h3_image":
+        unet = str(comps.get("unet") or "")
+        clip = str(comps.get("clip") or "")
+        vae = str(comps.get("vae") or "")
+        if not unet or unet not in all_unets:
+            missing.append({"slot": "unet", "label": "MiniMax H3 Image UNET", "filename": unet, "recipe_id": "minimax_h3_image_w4a8"})
+        if not clip or clip not in all_clips:
+            missing.append({"slot": "clip", "label": "MiniMax H3 Qwen3-VL CLIP", "filename": clip, "recipe_id": "minimax_h3_image_w4a8"})
+        if not vae or vae not in all_vaes:
+            missing.append({"slot": "vae", "label": "MiniMax H3 Image VAE", "filename": vae, "recipe_id": "minimax_h3_image_w4a8"})
+        core_ready = len(missing) == 0
+        return {
+            "ready": core_ready,
+            "edit_ready": core_ready,
+            "missing": missing,
+            "missing_loras": [],
+            "edit_lora_status": {},
+            "est_vram_gib": float(stack.get("est_vram_gib") or 18.5),
+        }
+
     # MiniMax H3 video stack
     unet = str(comps.get("unet") or "")
     clip = str(comps.get("clip") or "")
@@ -462,12 +582,41 @@ def build_stack_override_schema(
                 {"key": "components.edit_loras.general_v2", "label": "General Edit V2 LoRA", "type": "select", "options": [""] + loras},
                 {"key": "components.edit_loras.identity_v1_2", "label": "Identity V1.2 LoRA", "type": "select", "options": [""] + loras},
                 {"key": "edit_defaults.grounding_px", "label": "Grounding px", "type": "number", "min": 0, "max": 2048, "step": 64},
-                {"key": "edit_defaults.ref_boost", "label": "Ref Boost", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
+                {"key": "edit_defaults.ref_boost", "label": "Ref Boost Override (blank = profile default)", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1, "placeholder": "auto (profile)"},
                 {"key": "edit_defaults.ref_boost_first", "label": "Ref Boost First", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
+                {"key": "edit_defaults.profile_boosts.identity_v2_restage", "label": "Boost · Identity V2 Restage", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
+                {"key": "edit_defaults.profile_boosts.identity_v2_facelock", "label": "Boost · Identity V2 Face-Lock", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
+                {"key": "edit_defaults.profile_boosts.general_v2", "label": "Boost · General Edit V2", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
+                {"key": "edit_defaults.profile_boosts.identity_v1_2", "label": "Boost · Identity V1.2", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
+                {"key": "edit_defaults.profile_boosts.hybrid_v2", "label": "Boost · Hybrid V2", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
                 {"key": "edit_defaults.fit_mode", "label": "Fit Mode", "type": "select", "options": fit_modes},
                 {"key": "edit_defaults.ref_position", "label": "Ref Position (Last)", "type": "select", "options": ref_positions},
                 {"key": "edit_defaults.ref_position_first", "label": "Ref Position (First)", "type": "select", "options": ref_positions},
                 {"key": "edit_defaults.hybrid_strength", "label": "Hybrid LoRA Strength", "type": "number", "min": 0.1, "max": 0.75, "step": 0.05},
+            ],
+        }
+
+    if adapter == "minimax_h3_image":
+        unets = list(discovered.get("h3_image_unets") or discovered.get("all_unets") or [])
+        clips = list(discovered.get("h3_clips") or discovered.get("text_encoders") or [])
+        vaes = list(discovered.get("h3_image_vaes") or discovered.get("vaes") or [])
+        return {
+            "stack_id": stack.get("id"),
+            "adapter": adapter,
+            "modality": "image",
+            "cfg_locked": 1.0,
+            "fields": [
+                {"key": "defaults.mode", "label": "Image Mode", "type": "select", "options": ["H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"]},
+                {"key": "components.unet", "label": "UNET (MiniMax H3 Image)", "type": "select", "options": unets},
+                {"key": "components.clip", "label": "CLIP (MiniMax Qwen3-VL)", "type": "select", "options": clips},
+                {"key": "components.vae", "label": "VAE (MiniMax H3 Image)", "type": "select", "options": vaes},
+                {"key": "loader.unet_weight_dtype", "label": "UNET Dtype", "type": "select", "options": weight_dtypes},
+                {"key": "loader.compute_dtype", "label": "Compute Dtype", "type": "select", "options": compute_dtypes},
+                {"key": "loader.clip_device", "label": "CLIP Device", "type": "select", "options": ["default", "cpu"]},
+                {"key": "loader.enable_fp16_accumulation", "label": "FP16 Accumulation", "type": "checkbox"},
+                {"key": "defaults.denoise", "label": "I2I Denoise Strength", "type": "number", "min": 0.05, "max": 1.0, "step": 0.05},
+                {"key": "defaults.anchor_ref_latents", "label": "Anchor Ref Latents (VAE in Conditioning)", "type": "checkbox"},
+                {"key": "defaults.match_source_size", "label": "Match <Picture 1> Size (Ref Mode)", "type": "checkbox"},
             ],
         }
 
@@ -544,6 +693,16 @@ def bind_downloaded_asset_to_stacks(
                 elif "identity_edit_v1_2" in low or "identity_edit_v1.2" in low:
                     eloras["identity_v1_2"] = filename
                     changed = True
+        elif adapter == "minimax_h3_image":
+            if subdir == "diffusion_models" and ("h3_image" in low or "h3-image" in low or "h3image" in low):
+                comps["unet"] = filename
+                changed = True
+            elif subdir == "text_encoders" and ("minimax_h3" in low or "qwen3vl_32b" in low or "qwen3.8" in low):
+                comps["clip"] = filename
+                changed = True
+            elif subdir == "vae" and ("h3_image" in low or "h3-image" in low or ("minimax" in low and "image" in low)):
+                comps["vae"] = filename
+                changed = True
 
     if changed:
         save_stacks(cfg, out)

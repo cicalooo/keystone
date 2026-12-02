@@ -625,6 +625,21 @@ class Krea2Config:
 
 
 @dataclass
+class H3ImageConfig:
+    mode: str = "H3_IMG_T2I"  # H3_IMG_T2I | H3_IMG_I2I | H3_IMG_REF
+    megapixels: float = 4.0
+    aspect_ratio: str = "16:9"
+    steps: int = 6
+    batch_size: int = 1
+    sampler_name: str = "euler"
+    scheduler: str = "simple"
+    denoise: float = 0.75
+    anchor_ref_latents: bool = True
+    match_source_size: bool = False
+    loras: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
 class PipelineConfig:
     host: str = "127.0.0.1"
     port: int = 8190
@@ -642,12 +657,39 @@ class PipelineConfig:
     attention: AttentionConfig = field(default_factory=AttentionConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     krea2: Krea2Config = field(default_factory=Krea2Config)
+    h3_image: H3ImageConfig = field(default_factory=H3ImageConfig)
     live_preview: LivePreviewConfig = field(default_factory=LivePreviewConfig)
     ui: UIConfig = field(default_factory=UIConfig)
     discovered_models: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class H3ImageGenerationRequest:
+    prompt: str
+    mode: str = "H3_IMG_T2I"  # H3_IMG_T2I | H3_IMG_I2I | H3_IMG_REF
+    aspect_ratio: str = "16:9"
+    megapixels: float = 4.0
+    steps: int = 6
+    seed: int = 0
+    denoise: float = 0.75
+    anchor_ref_latents: bool = True
+    match_source_size: bool = False
+    sampler_name: str = "euler"
+    scheduler: str = "simple"
+    unet_name: str | None = None
+    unet_weight_dtype: str | None = None
+    compute_dtype: str | None = None
+    enable_fp16_accumulation: bool | None = None
+    clip_name: str | None = None
+    clip_device: str | None = None
+    vae_name: str | None = None
+    ref_images: list[str] = field(default_factory=list)
+    loras: list[dict[str, Any]] = field(default_factory=list)
+    lora_quantized_layers: str | None = None
+    filename_prefix: str = "image/keystone_h3img"
 
 
 @dataclass
@@ -869,9 +911,13 @@ def discover_local_models(
                         found.append(rel)
         return found
 
+    def _is_h3_image_unet(name: str) -> bool:
+        low = name.lower()
+        return any(k in low for k in ("h3_image", "h3-image", "h3image"))
+
     def _is_h3_unet(name: str) -> bool:
         low = name.lower()
-        return any(k in low for k in ("h3", "minimax"))
+        return any(k in low for k in ("h3", "minimax")) and not _is_h3_image_unet(name)
 
     def _is_h3_lora(name: str) -> bool:
         low = name.lower()
@@ -879,15 +925,27 @@ def discover_local_models(
 
     def _is_krea2_unet(name: str) -> bool:
         low = name.lower()
-        return "krea" in low and not _is_h3_unet(name)
+        return "krea" in low and "h3" not in low and "minimax" not in low
 
     def _is_krea2_clip(name: str) -> bool:
         low = name.lower()
         return any(k in low for k in ("qwen3vl_4b", "qwen3_vl_4b", "qwen3-vl-4b", "krea2"))
 
+    def _is_h3_clip(name: str) -> bool:
+        low = name.lower()
+        return "minimax" in low or "qwen3vl_32b" in low
+
     def _is_krea2_vae(name: str) -> bool:
         low = name.lower()
         return "qwen_image_vae" in low or "krea2" in low
+
+    def _is_h3_image_vae(name: str) -> bool:
+        low = name.lower()
+        return (
+            ("h3_image" in low or "h3-image" in low or ("minimax" in low and "image" in low))
+            and "qwen_image_vae" not in low
+            and "audio_vae" not in low
+        )
 
     def _classify_krea2_edit_lora(name: str) -> str | None:
         low = Path(name).name.lower()
@@ -915,6 +973,13 @@ def discover_local_models(
 
     raw_unets = _scan_comfy_dirs(("diffusion_models", "unet"), (".safetensors",), check_quant=True)
     h3_unets = [u for u in raw_unets if _is_h3_unet(u)]
+    h3_image_unets = sorted(
+        [u for u in raw_unets if _is_h3_image_unet(u)],
+        key=lambda n: (
+            0 if "w4a8" in n.lower() else (1 if "int8" in n.lower() else (2 if "bf16" in n.lower() else 3)),
+            n.lower(),
+        ),
+    )
     krea2_unets = sorted(
         [u for u in raw_unets if _is_krea2_unet(u)],
         key=lambda n: (0 if "turbo" in n.lower() else 1, n.lower()),
@@ -934,12 +999,16 @@ def discover_local_models(
         [c for c in raw_clips if _is_krea2_clip(c)],
         key=lambda n: (0 if "qwen3vl_4b" in n.lower() else 1, n.lower()),
     )
+    h3_clips = sorted(
+        [c for c in raw_clips if _is_h3_clip(c)],
+        key=lambda n: (0 if "minimax_h3" in n.lower() else 1, n.lower()),
+    )
 
     raw_vaes = _scan_comfy_dirs(("vae",), (".safetensors",), check_quant=True)
     video_vaes = sorted(
         raw_vaes,
         key=lambda n: (
-            0 if "sol_vae" in n.lower() else (2 if "audio_vae" in n.lower() else 1),
+            0 if "sol_vae" in n.lower() else (3 if "audio_vae" in n.lower() else (2 if _is_h3_image_vae(n) else 1)),
             n.lower(),
         ),
     )
@@ -950,6 +1019,10 @@ def discover_local_models(
     krea2_vaes = sorted(
         [v for v in raw_vaes if _is_krea2_vae(v)],
         key=lambda n: (0 if "qwen_image_vae" in n.lower() else 1, n.lower()),
+    )
+    h3_image_vaes = sorted(
+        [v for v in raw_vaes if _is_h3_image_vae(v)],
+        key=lambda n: (0 if "minimax_h3_image_vae" in n.lower() else 1, n.lower()),
     )
 
     taes = _scan_comfy_dirs(("vae_approx",), (".safetensors", ".pth"))
@@ -1013,14 +1086,17 @@ def discover_local_models(
 
     return {
         "h3_unets": h3_unets or all_unets,
+        "h3_image_unets": h3_image_unets,
         "krea2_unets": krea2_unets,
         "all_unets": all_unets,
         "text_encoders": clips,
         "krea2_clips": krea2_clips,
+        "h3_clips": h3_clips,
         "vaes": raw_vaes,
         "video_vaes": video_vaes,
         "audio_vaes": audio_vaes,
         "krea2_vaes": krea2_vaes,
+        "h3_image_vaes": h3_image_vaes,
         "tae_decoders": taes,
         "loras": loras,
         "h3_loras": h3_loras,
@@ -1131,6 +1207,7 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
             ("attention", cfg.attention),
             ("generation", cfg.generation),
             ("krea2", cfg.krea2),
+            ("h3_image", cfg.h3_image),
             ("live_preview", cfg.live_preview),
             ("ui", cfg.ui),
         ):
@@ -1149,6 +1226,20 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
             cfg.krea2.native_preview_size = max(128, min(1024, int(cfg.krea2.native_preview_size or 512)))
         except (TypeError, ValueError):
             cfg.krea2.native_preview_size = 512
+        if cfg.h3_image.mode not in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"):
+            cfg.h3_image.mode = "H3_IMG_T2I"
+        try:
+            cfg.h3_image.megapixels = round(max(0.5, min(16.0, float(cfg.h3_image.megapixels or 4.0))), 2)
+        except (TypeError, ValueError):
+            cfg.h3_image.megapixels = 4.0
+        try:
+            cfg.h3_image.steps = max(1, min(50, int(cfg.h3_image.steps or 6)))
+        except (TypeError, ValueError):
+            cfg.h3_image.steps = 6
+        try:
+            cfg.h3_image.denoise = round(max(0.05, min(1.0, float(cfg.h3_image.denoise if cfg.h3_image.denoise is not None else 0.75))), 2)
+        except (TypeError, ValueError):
+            cfg.h3_image.denoise = 0.75
         if cfg.comfy.ram_profile not in ("auto", "conservative", "balanced", "performance", "custom"):
             cfg.comfy.ram_profile = "auto"
         if cfg.comfy.cache_mode not in ("auto", "ram", "lru", "none"):

@@ -461,7 +461,7 @@
                     <button type="button" class="mini-action" id="btn-seed-rand" title="Switch to random seed (-1)">Rand</button>
                   </div>
                 </div>
-                <label class="tune-field" title="MiniMax H3 17k+5 frame snap mode">
+                  <label class="tune-field">
                   <span>H3 Length Snap</span>
                   <select id="pipe-h3-snap">
                     <option value="nearest">nearest (closest 17k+5)</option>
@@ -469,6 +469,84 @@
                     <option value="up">up (stock align)</option>
                   </select>
                 </label>
+              </div>
+
+              <!-- Krea 2 Edit Ref Boost & Placement Controls -->
+              <div class="flyout-subsection hidden" id="krea2-edit-sampling-section">
+                <div class="pipe-drawer-head">
+                  <strong>Krea 2 Edit Ref Boost &amp; Geometry</strong>
+                  <span class="pipe-drawer-note" id="krea2-edit-boost-hint">Auto-shifts per Edit LoRA version</span>
+                  <button type="button" class="mini-action" id="btn-reset-krea2-profile" title="Reset boost & placement to this profile's Kredit default">↺ Profile Default</button>
+                </div>
+                <div class="tuning-grid">
+                  <label class="tune-field" title="Attention boost for last/only reference (auto-shifts per Edit LoRA profile)">
+                    <span>Ref Boost</span>
+                    <input type="number" step="0.1" min="0" max="10" id="samp-krea2-boost" />
+                  </label>
+                  <label class="tune-field" title="Attention boost for first reference (scene in 2-ref composite; 1.0 = off)">
+                    <span>Ref Boost (1st)</span>
+                    <input type="number" step="0.1" min="0" max="10" id="samp-krea2-boost-first" />
+                  </label>
+                  <label class="tune-field">
+                    <span>Ref Position (Last)</span>
+                    <select id="samp-krea2-ref-pos">
+                      <option value="auto (recipe)">auto (recipe)</option>
+                      <option value="aligned (trained)">aligned (trained)</option>
+                      <option value="beside (right of target)">beside (right of target)</option>
+                      <option value="bag of features">bag of features</option>
+                    </select>
+                  </label>
+                  <label class="tune-field">
+                    <span>Ref Position (1st)</span>
+                    <select id="samp-krea2-ref-pos-first">
+                      <option value="auto (recipe)">auto (recipe)</option>
+                      <option value="aligned (trained)">aligned (trained)</option>
+                      <option value="beside (right of target)">beside (right of target)</option>
+                      <option value="bag of features">bag of features</option>
+                    </select>
+                  </label>
+                  <label class="tune-field">
+                    <span>Fit Mode</span>
+                    <select id="samp-krea2-fit-mode">
+                      <option value="fit">fit (v1.2 / v2)</option>
+                      <option value="crop (legacy)">crop (legacy)</option>
+                    </select>
+                  </label>
+                  <label class="tune-field">
+                    <span>Grounding px</span>
+                    <input type="number" step="64" min="0" max="2048" id="samp-krea2-grounding-px" />
+                  </label>
+                </div>
+              </div>
+
+              <!-- MiniMax H3 Image Controls -->
+              <div class="flyout-subsection hidden" id="h3img-sampling-section">
+                <div class="pipe-drawer-head">
+                  <strong>MiniMax H3 Image Options</strong>
+                  <span class="pipe-drawer-note">Distilled 6-step PDD grid · CFG 1.0 · up to 16 refs</span>
+                </div>
+                <div class="tuning-grid">
+                  <label class="tune-field">
+                    <span>Mode</span>
+                    <select id="samp-h3img-mode">
+                      <option value="H3_IMG_T2I">T2I (Text-to-Image)</option>
+                      <option value="H3_IMG_I2I">I2I (Image-to-Image Denoise)</option>
+                      <option value="H3_IMG_REF">Ref-to-Image (&lt;Picture 1..16&gt;)</option>
+                    </select>
+                  </label>
+                  <label class="tune-field" title="Denoise strength for H3_IMG_I2I (0.05–1.0)">
+                    <span>I2I Denoise</span>
+                    <input type="number" step="0.05" min="0.05" max="1.0" id="samp-h3img-denoise" />
+                  </label>
+                  <label class="tune-check" title="Pass VAE to MiniMaxH3ImageConditioning to anchor reference latents">
+                    <input type="checkbox" id="samp-h3img-anchor-latents" />
+                    Anchor Ref Latents (VAE)
+                  </label>
+                  <label class="tune-check" title="Pass width=0, height=0 in H3_IMG_REF to match &lt;Picture 1&gt; canvas">
+                    <input type="checkbox" id="samp-h3img-match-size" />
+                    Match &lt;Picture 1&gt; Size
+                  </label>
+                </div>
               </div>
             </div>
 
@@ -606,6 +684,19 @@
                     <option value="identity_v1_2">Edit · Identity V1.2</option>
                     <option value="hybrid_v2">Edit · Hybrid V2 (0.6/0.6)</option>
                   </select>
+                  <label class="composer-num-pill wheel-pill hidden" id="krea2-boost-pill-wrap" title="Krea 2 Edit Ref Boost (scroll to adjust, Shift for 0.5)">
+                    <input type="number" id="composer-ref-boost" min="0" max="10" step="0.1" value="2.0" />
+                    <span class="dur-unit">Boost</span>
+                  </label>
+                  <select class="preset-select hidden" id="h3img-mode-select" title="MiniMax H3 Image mode (T2I, I2I, or Ref-to-Image)">
+                    <option value="H3_IMG_T2I">T2I (Text-to-Image)</option>
+                    <option value="H3_IMG_I2I">I2I (Image-to-Image)</option>
+                    <option value="H3_IMG_REF">Ref-to-Image (&lt;Picture i&gt;)</option>
+                  </select>
+                  <label class="composer-num-pill wheel-pill hidden" id="h3img-denoise-pill-wrap" title="MiniMax H3 Image I2I denoise (0.05–1.0 · scroll to adjust)">
+                    <input type="number" id="composer-denoise" min="0.05" max="1.0" step="0.05" value="0.75" />
+                    <span class="dur-unit">Den</span>
+                  </label>
                   <select class="preset-select" id="preset-select" title="Prompt enhancement contract"></select>
                 </div>
 
@@ -1057,6 +1148,7 @@
             <label class="field-label">Modality / Adapter
               <select id="se-adapter">
                 <option value="krea2_turbo_kredit">Image · Krea 2 Turbo + Kredit V3</option>
+                <option value="minimax_h3_image">Image · MiniMax H3 Image (T2I / I2I / Ref)</option>
                 <option value="minimax_h3">Video · MiniMax H3 + Audio</option>
               </select>
             </label>
@@ -1088,6 +1180,17 @@
               </label>
               <label class="field-label field-span-2">Identity V1.2 LoRA
                 <select id="se-lora-id-v12"></select>
+              </label>
+            </div>
+            <div class="form-grid hidden" id="se-h3img-weights">
+              <label class="field-label field-span-2">UNET / Diffusion Model (MiniMax H3 Image)
+                <select id="se-h3img-unet"></select>
+              </label>
+              <label class="field-label">CLIP Text Encoder (MiniMax Qwen3-VL)
+                <select id="se-h3img-clip"></select>
+              </label>
+              <label class="field-label">VAE (MiniMax H3 Image VAE)
+                <select id="se-h3img-vae"></select>
               </label>
             </div>
             <div class="form-grid hidden" id="se-h3-weights">
@@ -1145,6 +1248,23 @@
               </label>
               <label class="field-label" id="wrap-se-grounding">Grounding Max Side (px)
                 <input type="number" step="64" min="256" max="1536" id="se-grounding-px" />
+              </label>
+              <label class="field-label" id="wrap-se-ref-boost">Profile Default Ref Boost Override
+                <input type="number" step="0.1" min="0" max="10" id="se-ref-boost" placeholder="auto (per profile)" />
+              </label>
+              <label class="field-label hidden" id="wrap-se-h3img-mode">Default H3 Image Mode
+                <select id="se-h3img-mode">
+                  <option value="H3_IMG_T2I">T2I (Text-to-Image)</option>
+                  <option value="H3_IMG_I2I">I2I (Image-to-Image)</option>
+                  <option value="H3_IMG_REF">Ref-to-Image (&lt;Picture i&gt;)</option>
+                </select>
+              </label>
+              <label class="field-label hidden" id="wrap-se-h3img-denoise">Default I2I Denoise
+                <input type="number" step="0.05" min="0.05" max="1.0" id="se-h3img-denoise" />
+              </label>
+              <label class="field-label checkbox-row hidden" id="wrap-se-h3img-anchor">
+                <input type="checkbox" id="se-h3img-anchor-latents" />
+                Anchor Ref Latents (VAE in Conditioning)
               </label>
             </div>
           </div>
@@ -1255,6 +1375,34 @@
         <span class="status-dot dot-amber" id="pip-dot"></span>
         <span class="pip-meta" id="pip-meta">TAEHV 24fps</span>
         <button class="mini-action inline-ico-btn hidden" id="btn-pip-insert-ref"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Insert as Ref</button>
+      </div>
+    </div>
+
+    <!-- Generation Lightbox Modal (Static Image Zoom + Full Video Player) -->
+    <div class="lightbox-backdrop hidden" id="media-lightbox" role="dialog" aria-modal="true" aria-label="Generation Viewer">
+      <div class="lightbox-header">
+        <div class="lightbox-title-group">
+          <strong id="lb-title">Output</strong>
+          <span class="readiness-pill" id="lb-meta"></span>
+          <span class="muted" id="lb-counter" style="font-size:11.5px;font-family:var(--mono);"></span>
+        </div>
+        <div class="lightbox-actions">
+          <button type="button" class="mini-action hidden" id="lb-btn-edit" title="Edit this image in active Image stack">Edit</button>
+          <button type="button" class="mini-action hidden" id="lb-btn-ref" title="Append as &lt;Picture i&gt; / Ref into composer">+ Ref</button>
+          <button type="button" class="mini-action hidden" id="lb-btn-frame" title="Extract last video frame as &lt;Picture i&gt; ref">+ Frame</button>
+          <button type="button" class="mini-action" id="lb-btn-pip" title="Pop out to floating PiP window">PiP ⧉</button>
+          <a class="mini-action" id="lb-btn-dl" href="#" download="keystone_output" title="Download full file">⬇ Download</a>
+          <button type="button" class="icon-btn" id="lb-btn-close" title="Close Lightbox (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="lightbox-stage" id="lb-stage">
+        <button type="button" class="lightbox-nav lightbox-prev" id="lb-prev" title="Previous generation (←)">‹</button>
+        <img id="lb-img" class="hidden" alt="" />
+        <video id="lb-video" class="hidden" controls playsinline loop></video>
+        <button type="button" class="lightbox-nav lightbox-next" id="lb-next" title="Next generation (→)">›</button>
+      </div>
+      <div class="lightbox-footer">
+        <span class="lightbox-caption muted" id="lb-caption"></span>
       </div>
     </div>
   </div>

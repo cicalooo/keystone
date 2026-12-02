@@ -27,6 +27,8 @@ BASE_GUIDE_FILE = PROMPTS_DIR / "VIDEO_PROMPT_WRITING_GUIDE_base_en.md"
 REF_GUIDE_FILE = PROMPTS_DIR / "VIDEO_PROMPT_WRITING_GUIDE_ref_en.md"
 KREA2_T2I_GUIDE_FILE = PROMPTS_DIR / "KREA2_PROMPT_WRITING_GUIDE_t2i_en.md"
 KREA2_EDIT_GUIDE_FILE = PROMPTS_DIR / "KREA2_PROMPT_WRITING_GUIDE_edit_en.md"
+H3_IMAGE_T2I_GUIDE_FILE = PROMPTS_DIR / "H3_IMAGE_PROMPT_WRITING_GUIDE_t2i_en.md"
+H3_IMAGE_EDIT_GUIDE_FILE = PROMPTS_DIR / "H3_IMAGE_PROMPT_WRITING_GUIDE_edit_en.md"
 
 # Glimmer video vision profile (28-px grid = patch 14 x merge 2, max 144 tok/frame, no pair merge)
 GLIMMER_GRID = 28
@@ -115,6 +117,69 @@ def load_krea2_guide(kind: str) -> str:
         if "edit" in kind
         else "Write a vivid, concrete Krea 2 Turbo T2I prompt in natural English."
     )
+
+
+def load_h3_image_guide(kind: str) -> str:
+    """Load the MiniMax H3 Image prompt guide ('h3_img_t2i' or 'h3_img_edit')."""
+    path = H3_IMAGE_EDIT_GUIDE_FILE if "edit" in kind else H3_IMAGE_T2I_GUIDE_FILE
+    if path.is_file():
+        return path.read_text(encoding="utf-8").strip()
+    return (
+        "Write a clear MiniMax H3 Image reference/edit description referencing <Picture 1>, <Picture 2>, etc."
+        if "edit" in kind
+        else "Write a rich, concrete MiniMax H3 Image T2I visual description in natural English."
+    )
+
+
+_H3_IMAGE_OUTPUT_CONTRACT = """
+## STRICT MINIMAX H3 IMAGE OUTPUT CONTRACT (MANDATORY)
+You are a MiniMax H3 Image prompt architect. Turn the user's request, chat history, and any attached <Picture i> reference images (up to 16) into a single ready-to-render MiniMax H3 Image prompt following the guide above.
+
+Follow this exact output format (keep all analysis strictly in your reasoning channel):
+
+Mode: <H3_IMG_T2I | H3_IMG_I2I | H3_IMG_REF>
+Aspect ratio: <W:H>
+
+```prompt
+<READY-TO-RENDER MINIMAX H3 IMAGE PROMPT>
+```
+
+Rules:
+- Live UI toggles arrive in `Current Target Defaults` and `[Studio Settings ...]` on the current turn. Echo `Mode` and `Aspect ratio` verbatim.
+- When 0 images are attached, emit `Mode: H3_IMG_T2I` and NEVER invent `<Picture i>` tags.
+- When 1..16 images are attached (`H3_IMG_I2I` or `H3_IMG_REF`), reference them explicitly inside the ```prompt block as `<Picture 1>`, `<Picture 2>`, ..., matching attachment indices without inventing indices beyond the attached image count.
+- Describe the intended finished still frame in one continuous, concrete English paragraph.
+- Never emit video timestamps (`[Shot 1]`), durations, `integrated_multimodal_description:`, `overall_soundscape:`, or `non_diegetic_music:`.
+- Put NO filler before `Mode:` or after the closing ``` fence.
+""".strip()
+
+
+H3_IMAGE_PROMPT_PRESETS: dict[str, dict[str, str]] = {
+    "h3_img_auto": {
+        "label": "Auto Contract (H3 Image)",
+        "guide": "auto",
+        "extra": "",
+        "system_prompt": "Automatically uses MiniMax H3 Image T2I or Edit/Ref prompt contract based on attached <Picture i> inputs.",
+    },
+    "h3_img_editorial": {
+        "label": "High-Res Editorial (H3 Image)",
+        "guide": "auto",
+        "extra": "Creative direction: maximize natural optical detail, tactile surface realism, fine fabric/skin micro-texture, and physically motivated light suited for 4-16MP generation.",
+        "system_prompt": "MiniMax H3 Image guide tuned for high-resolution editorial photography and realism.",
+    },
+    "h3_img_stylized": {
+        "label": "Artistic / Illustrated (H3 Image)",
+        "guide": "auto",
+        "extra": "Creative direction: emphasize cohesive artistic medium, expressive brushwork/linework, deliberate color harmony, and strong silhouette composition.",
+        "system_prompt": "MiniMax H3 Image guide tuned for illustration, concept art, and stylized artwork.",
+    },
+    "h3_img_literal": {
+        "label": "Strict Literal (H3 Image)",
+        "guide": "auto",
+        "extra": "Creative direction: preserve exact user phrasing and reference structure with zero unrequested props or decorative additions.",
+        "system_prompt": "MiniMax H3 Image guide with strict literal adherence.",
+    },
+}
 
 
 _KREA2_OUTPUT_CONTRACT = """
@@ -229,8 +294,9 @@ def build_system_prompt(
     use_video_audio: bool = True,
     modality: str = "video",
     edit_profile: str | None = None,
+    image_adapter: str | None = None,
 ) -> tuple[str, str]:
-    """Assemble the full system prompt for MiniMax H3 (video) or Krea 2 Turbo (image)."""
+    """Assemble the full system prompt for MiniMax H3 Video, MiniMax H3 Image, or Krea 2 Turbo."""
     if custom_system_prompt:
         return custom_system_prompt, "custom"
 
@@ -240,7 +306,35 @@ def build_system_prompt(
     n_aud = sum(1 for a in atts if a.get("kind") == "audio")
     safe_ar = aspect_ratio if aspect_ratio in H3_ASPECT_RATIOS else ("16:9" if modality == "image" else "9:16")
 
-    if str(modality).lower() == "image" or str(mode).upper() in ("KREA2_T2I", "KREA2_EDIT"):
+    mode_up = str(mode or "").upper()
+    is_h3_image = str(image_adapter or "").lower() == "minimax_h3_image" or mode_up.startswith("H3_IMG")
+    if str(modality).lower() == "image" and is_h3_image:
+        pinfo = H3_IMAGE_PROMPT_PRESETS.get(preset, H3_IMAGE_PROMPT_PRESETS["h3_img_auto"])
+        if n_img <= 0:
+            eff_mode = "H3_IMG_T2I"
+        elif mode_up in ("H3_IMG_I2I", "H3_IMG_REF"):
+            eff_mode = mode_up
+        else:
+            eff_mode = "H3_IMG_REF"
+        guide_kind = "h3_img_edit" if eff_mode in ("H3_IMG_I2I", "H3_IMG_REF") else "h3_img_t2i"
+        guide_text = load_h3_image_guide(guide_kind)
+        parts = [
+            guide_text,
+            _H3_IMAGE_OUTPUT_CONTRACT,
+            (
+                f"Current Target Defaults (toggles are authoritative; adopt silently, echo verbatim): "
+                f"Mode={eff_mode}, Aspect ratio={safe_ar}. "
+                f"Render hints: Resolution={(f'{float(megapixels):g}MP' if megapixels is not None else '4MP')}, "
+                f"Steps={(int(steps) if steps is not None else 6)}, CFG=1.0 (MiniMax H3 Image PDD). "
+                f"Attached reference images: {min(16, n_img)}."
+            ),
+        ]
+        extra = pinfo.get("extra", "").strip()
+        if extra:
+            parts.append(extra)
+        return "\n\n---\n\n".join(parts), guide_kind
+
+    if str(modality).lower() == "image" or mode_up in ("KREA2_T2I", "KREA2_EDIT"):
         pinfo = KREA2_PROMPT_PRESETS.get(preset, KREA2_PROMPT_PRESETS["krea2_auto"])
         is_edit = n_img > 0 and str(mode).upper() != "KREA2_T2I"
         guide_kind = "krea2_edit" if is_edit else "krea2_t2i"
@@ -600,6 +694,50 @@ def parse_krea2_response(
     )
 
 
+@dataclass
+class ParsedH3ImageResponse:
+    mode: str
+    aspect_ratio: str
+    enhanced_prompt: str
+    raw_text: str
+
+
+def parse_h3_image_response(
+    text: str,
+    default_mode: str = "H3_IMG_T2I",
+    default_aspect_ratio: str = "16:9",
+) -> ParsedH3ImageResponse:
+    """Extract Mode, Aspect ratio, and clean MiniMax H3 Image prompt from LLM output."""
+    m_mode = _MODE_RE.search(text)
+    m_ar = _AR_RE.search(text)
+    m_fence = _FENCE_RE.search(text)
+
+    mode = (m_mode.group(1).upper() if m_mode else default_mode).strip()
+    if mode not in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"):
+        mode = default_mode if default_mode in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF") else "H3_IMG_T2I"
+    aspect_ratio = m_ar.group(1).replace(" ", "") if m_ar else default_aspect_ratio
+    if aspect_ratio not in H3_ASPECT_RATIOS:
+        aspect_ratio = default_aspect_ratio if default_aspect_ratio in H3_ASPECT_RATIOS else "16:9"
+
+    if m_fence:
+        prompt_body = m_fence.group(1).strip()
+    else:
+        lines = []
+        for ln in text.splitlines():
+            st = ln.strip()
+            if _MODE_RE.match(st) or _AR_RE.match(st):
+                continue
+            lines.append(ln)
+        prompt_body = "\n".join(lines).strip() or text.strip()
+
+    return ParsedH3ImageResponse(
+        mode=mode,
+        aspect_ratio=aspect_ratio,
+        enhanced_prompt=prompt_body,
+        raw_text=text,
+    )
+
+
 def parse_h3_response(
     text: str,
     default_mode: str = "REF2VA",
@@ -774,13 +912,20 @@ class VisionLLMClient:
         mode_s = str(turn_settings.get("mode") or "REF2VA").upper()
         ar_s = str(turn_settings.get("aspect_ratio") or "9:16")
         if str(turn_settings.get("modality") or "video").lower() == "image":
-            ep_s = str(turn_settings.get("edit_profile") or "none")
-            fields = [
-                _fmt_change("Mode", mode_s, prev_meta.get("mode").upper() if prev_meta.get("mode") else None),
-                _fmt_change("Edit Profile", ep_s, prev_meta.get("edit_profile")),
-                _fmt_change("Aspect ratio", ar_s, prev_meta.get("aspect_ratio")),
-                "CFG=1.0 (Turbo)",
-            ]
+            if str(turn_settings.get("image_adapter") or "") == "minimax_h3_image" or mode_s.startswith("H3_IMG"):
+                fields = [
+                    _fmt_change("Mode", mode_s, prev_meta.get("mode").upper() if prev_meta.get("mode") else None),
+                    _fmt_change("Aspect ratio", ar_s, prev_meta.get("aspect_ratio")),
+                    "CFG=1.0 (MiniMax H3 Image)",
+                ]
+            else:
+                ep_s = str(turn_settings.get("edit_profile") or "none")
+                fields = [
+                    _fmt_change("Mode", mode_s, prev_meta.get("mode").upper() if prev_meta.get("mode") else None),
+                    _fmt_change("Edit Profile", ep_s, prev_meta.get("edit_profile")),
+                    _fmt_change("Aspect ratio", ar_s, prev_meta.get("aspect_ratio")),
+                    "CFG=1.0 (Turbo)",
+                ]
             return (
                 "[Studio Settings — authoritative for this turn; apply silently without commenting: "
                 + " | ".join(fields)
@@ -902,6 +1047,7 @@ class VisionLLMClient:
         use_video_audio: bool = True,
         modality: str = "video",
         edit_profile: str | None = None,
+        image_adapter: str | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Acquire Berth LLM turn and stream reasoning + content deltas as dicts."""
@@ -951,6 +1097,7 @@ class VisionLLMClient:
             use_video_audio=use_video_audio,
             modality=modality,
             edit_profile=edit_profile,
+            image_adapter=image_adapter,
         )
         yield {
             "type": "status",
@@ -959,6 +1106,7 @@ class VisionLLMClient:
 
         turn_settings = {
             "modality": modality,
+            "image_adapter": image_adapter or "",
             "mode": default_mode,
             "edit_profile": edit_profile or ("identity_v2_restage" if default_mode == "KREA2_EDIT" else "none"),
             "duration": default_duration,
@@ -1098,20 +1246,37 @@ class VisionLLMClient:
             )
 
         if str(modality).lower() == "image":
-            parsed_k2 = parse_krea2_response(
-                full_content,
-                default_mode=default_mode if default_mode in ("KREA2_T2I", "KREA2_EDIT") else "KREA2_T2I",
-                default_edit_profile=edit_profile or "identity_v2_restage",
-                default_aspect_ratio=default_aspect_ratio,
-            )
-            parsed_dict = {
-                "modality": "image",
-                "mode": parsed_k2.mode,
-                "edit_profile": parsed_k2.edit_profile,
-                "aspect_ratio": parsed_k2.aspect_ratio,
-                "enhanced_prompt": parsed_k2.enhanced_prompt,
-                "guide": guide_kind,
-            }
+            is_h3_img = str(image_adapter or "") == "minimax_h3_image" or str(default_mode).upper().startswith("H3_IMG")
+            if is_h3_img:
+                parsed_h3img = parse_h3_image_response(
+                    full_content,
+                    default_mode=default_mode if str(default_mode).upper() in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF") else "H3_IMG_T2I",
+                    default_aspect_ratio=default_aspect_ratio,
+                )
+                parsed_dict = {
+                    "modality": "image",
+                    "adapter": "minimax_h3_image",
+                    "mode": parsed_h3img.mode,
+                    "aspect_ratio": parsed_h3img.aspect_ratio,
+                    "enhanced_prompt": parsed_h3img.enhanced_prompt,
+                    "guide": guide_kind,
+                }
+            else:
+                parsed_k2 = parse_krea2_response(
+                    full_content,
+                    default_mode=default_mode if default_mode in ("KREA2_T2I", "KREA2_EDIT") else "KREA2_T2I",
+                    default_edit_profile=edit_profile or "identity_v2_restage",
+                    default_aspect_ratio=default_aspect_ratio,
+                )
+                parsed_dict = {
+                    "modality": "image",
+                    "adapter": "krea2_turbo_kredit",
+                    "mode": parsed_k2.mode,
+                    "edit_profile": parsed_k2.edit_profile,
+                    "aspect_ratio": parsed_k2.aspect_ratio,
+                    "enhanced_prompt": parsed_k2.enhanced_prompt,
+                    "guide": guide_kind,
+                }
         else:
             parsed = parse_h3_response(
                 full_content,

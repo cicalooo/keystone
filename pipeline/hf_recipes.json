@@ -203,6 +203,90 @@
       ]
     },
     {
+      "id": "minimax_h3_image_w4a8",
+      "name": "MiniMax H3 Image · W4A8 (6-step, T2I/I2I/Ref)",
+      "modality": "image",
+      "category": "Image",
+      "repo": "Comfy-Org/MiniMax-H3-Image",
+      "description": "Distilled 6-step CFG 1.0 MiniMax H3 Image W4A8 UNET + Qwen3-VL 32B NVFP4 CLIP + MiniMax H3 Image VAE (reuses H3 CLIP if already installed).",
+      "est_vram_gib": 18.5,
+      "stack_template": {
+        "id": "minimax_h3_image_studio",
+        "name": "MiniMax H3 Image · T2I, I2I & Ref",
+        "modality": "image",
+        "adapter": "minimax_h3_image",
+        "engine_badge": "Keystone + H3 Image"
+      },
+      "files": [
+        {
+          "slot": "unet",
+          "repo_path": "diffusion_models/minimax_h3_image_pruned_w4a8.safetensors",
+          "filename": "minimax_h3_image_pruned_w4a8.safetensors",
+          "subdir": "diffusion_models",
+          "size_gb": 12.55,
+          "required": true
+        },
+        {
+          "slot": "clip",
+          "repo_path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+          "filename": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+          "subdir": "text_encoders",
+          "size_gb": 15.69,
+          "required": true
+        },
+        {
+          "slot": "vae",
+          "repo_path": "vae/minimax_h3_image_vae_fp16.safetensors",
+          "filename": "minimax_h3_image_vae_fp16.safetensors",
+          "subdir": "vae",
+          "size_gb": 1.17,
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "minimax_h3_image_int8",
+      "name": "MiniMax H3 Image · INT8 ConvRot (6-step, T2I/I2I/Ref)",
+      "modality": "image",
+      "category": "Image",
+      "repo": "Comfy-Org/MiniMax-H3-Image",
+      "description": "INT8 ConvRot MiniMax H3 Image checkpoint + Qwen3-VL 32B NVFP4 CLIP + MiniMax H3 Image VAE.",
+      "est_vram_gib": 24.0,
+      "stack_template": {
+        "id": "minimax_h3_image_studio",
+        "name": "MiniMax H3 Image · T2I, I2I & Ref",
+        "modality": "image",
+        "adapter": "minimax_h3_image",
+        "engine_badge": "Keystone + H3 Image"
+      },
+      "files": [
+        {
+          "slot": "unet",
+          "repo_path": "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+          "filename": "minimax_h3_image_pruned_int8_convrot.safetensors",
+          "subdir": "diffusion_models",
+          "size_gb": 20.98,
+          "required": true
+        },
+        {
+          "slot": "clip",
+          "repo_path": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+          "filename": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+          "subdir": "text_encoders",
+          "size_gb": 15.69,
+          "required": true
+        },
+        {
+          "slot": "vae",
+          "repo_path": "vae/minimax_h3_image_vae_fp16.safetensors",
+          "filename": "minimax_h3_image_vae_fp16.safetensors",
+          "subdir": "vae",
+          "size_gb": 1.17,
+          "required": true
+        }
+      ]
+    },
+    {
       "id": "minimax_h3_core",
       "name": "MiniMax H3 · Video + Audio Core",
       "modality": "video",

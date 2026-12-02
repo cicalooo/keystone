@@ -65,6 +65,7 @@ def main() -> int:
         "test_krea2_edit_nodes",
         "test_stacks",
         "test_krea2_workflow",
+        "test_h3_image_workflow",
         "test_hf_hub_and_downloads",
         "test_model_stores_and_llm",
         "test_vault_encryption",
