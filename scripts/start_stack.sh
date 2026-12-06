@@ -89,15 +89,28 @@ cleanup() {
   fi
   exec 9>&- 2>/dev/null || true
 
-  local i
-  for (( i=${#STARTED_PIDS[@]}-1; i>=0; i-- )); do
-    local name="${STARTED_NAMES[$i]}"
-    local pid="${STARTED_PIDS[$i]}"
-    stop_one_pid "$pid"
-    rm -f "$PID_DIR/$name.pid"
+  # Order matters: stop the Studio server first (no new LLM/ComfyUI work), then let
+  # stop_stack.sh ask Berth to stop the LLM engines and ComfyUI while berthd and the
+  # gateway are still alive (an engine whose broker is gone is orphaned, and ninfer
+  # needs a clean SIGTERM to save its prefix cache). Only then sweep what is left.
+  local name
+  for name in studio comfyui-log; do
+    local i
+    for (( i=0; i<${#STARTED_NAMES[@]}; i++ )); do
+      if [ "${STARTED_NAMES[$i]}" = "$name" ]; then
+        stop_one_pid "${STARTED_PIDS[$i]}"
+        rm -f "$PID_DIR/$name.pid"
+      fi
+    done
   done
 
-  "$KEYSTONE_DIR/scripts/stop_stack.sh" --all --fast >/dev/null 2>&1 || true
+  "$KEYSTONE_DIR/scripts/stop_stack.sh" --all --fast --from-start-stack >/dev/null 2>&1 || true
+
+  local i
+  for (( i=${#STARTED_PIDS[@]}-1; i>=0; i-- )); do
+    stop_one_pid "${STARTED_PIDS[$i]}"
+    rm -f "$PID_DIR/${STARTED_NAMES[$i]}.pid"
+  done
   echo "[keystone] Stopped." 2>/dev/null || true
 }
 
@@ -165,7 +178,7 @@ try:
         except OSError:
             pass
         with open(log_path, "ab") as lf:
-            subprocess.run([stop_script, "--all", "--fast"], stdout=lf, stderr=lf, check=False)
+            subprocess.run([stop_script, "--all", "--fast", "--from-start-stack"], stdout=lf, stderr=lf, check=False)
 finally:
     if sel is not None:
         sel.close()

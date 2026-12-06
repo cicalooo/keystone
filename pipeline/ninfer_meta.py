@@ -46,6 +46,7 @@ class NinferArtifact:
     names_ngram_table: bool = False  # the text component expects an external n-gram table
     is_ngram_table: bool = False  # this file IS a standalone n-gram table (no text)
     proposal: str = ""  # "full" | "indexed" | ""
+    moe: bool = False  # routed experts: --expert-residency applies
     source: str = "header"  # "header" | "filename"
     extra: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)
 
@@ -124,6 +125,7 @@ def _from_toc(path: str, toc: dict[str, Any]) -> NinferArtifact:
         names_ngram_table=names_table,
         is_ngram_table="ngram" in comps and "text" not in comps and has_rows,
         proposal=str(proposal.get("domain") or "") if isinstance(proposal, dict) else "",
+        moe=int(cfg.get("num_experts") or cfg.get("n_routed_experts") or 0) > 1,
         source="header",
     )
 
@@ -134,8 +136,9 @@ def _from_filename(path: str) -> NinferArtifact:
         return NinferArtifact(path=path, readable=False, components=("ngram",), is_ngram_table=True, source="filename")
     comps = ["text"] + [k for k, rx in _NAME_COMPONENT_HINTS.items() if rx.search(stem)]
     fam = "qwen4" if re.search(r"qwen4|flash-?next", stem, re.I) else ""
+    moe = fam == "qwen4" or bool(re.search(r"\bA\d+(\.\d+)?B\b|-a\d+b", stem, re.I))
     return NinferArtifact(path=path, readable=False, components=tuple(sorted(set(comps))),
-                          model_type=fam, names_ngram_table=fam == "qwen4", source="filename")
+                          model_type=fam, names_ngram_table=fam == "qwen4", moe=moe, source="filename")
 
 
 def inspect_ninfer(path: str | Path) -> NinferArtifact:

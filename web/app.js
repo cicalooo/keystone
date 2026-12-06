@@ -5866,6 +5866,7 @@ function renderModelStoresModal() {
   if ($("llm-kv-ni")) $("llm-kv-ni").value = llm.ninfer_kv_dtype || "int8";
   if ($("llm-think-ni")) $("llm-think-ni").value = llm.reasoning_strength || "high";
   if ($("llm-spec-ni")) $("llm-spec-ni").value = llm.ninfer_spec || "auto";
+  if ($("llm-experts-ni")) $("llm-experts-ni").value = llm.ninfer_expert_residency || "auto";
   if ($("llm-draft-ni")) $("llm-draft-ni").value = llm.ninfer_draft_tokens ?? 0;
   if ($("llm-ngram-draft-ni")) $("llm-ngram-draft-ni").value = llm.ninfer_ngram_draft_tokens ?? -1;
   if ($("llm-vision-ni")) $("llm-vision-ni").checked = llm.ninfer_vision !== false;
@@ -5977,6 +5978,7 @@ function bindKeystoneStoresUI() {
             ninfer_kv_dtype: $("llm-kv-ni").value,
             reasoning_strength: $("llm-think-ni").value,
             ninfer_spec: $("llm-spec-ni").value || "auto",
+            ninfer_expert_residency: $("llm-experts-ni").value || "auto",
             ninfer_draft_tokens: parseInt($("llm-draft-ni").value || "0", 10),
             ninfer_ngram_draft_tokens: parseInt($("llm-ngram-draft-ni").value || "-1", 10),
             ninfer_draft_model: $("sel-ninfer-drafter").value,
@@ -6005,7 +6007,7 @@ function bindKeystoneStoresUI() {
           ? ` · ${sp.type === "draft-mtp" ? `MTP ×${sp.draft_n_max}` : sp.type}${sp.source === "filename" ? " (from filename)" : ""}`
           : (sp.detail ? ` · speculation off (${sp.detail})` : "");
         const label = ni
-          ? `NInfer · ${shortLlmName(payload.ninfer_model_path)}${specTag}${sp.suspend ? " · suspends on render" : ""}`
+          ? `NInfer · ${shortLlmName(payload.ninfer_model_path)}${specTag}${sp.expert_residency ? ` · experts: ${sp.expert_residency}` : ""}${sp.suspend ? " · suspends on render" : ""}`
           : `llama.cpp · ${shortLlmName(payload.model_path)}${specTag}`;
         statusEl.textContent = res.ok
           ? (res.note

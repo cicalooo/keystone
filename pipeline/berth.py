@@ -237,7 +237,7 @@ def ninfer_can_suspend(llm: LLMConfig) -> bool:
     return inspect_ninfer(llm.ninfer_model_path).family == "qwen3"
 
 
-def build_ninfer_serve_command(llm: LLMConfig) -> list[str]:
+def build_ninfer_serve_command(llm: LLMConfig, vram_gib: float = 24.0) -> list[str]:
     """ninfer-serve command line. Never passes --request-log-jsonl (prompts stay private).
 
     Every optional flag is checked against this binary's --help, so an older build keeps
@@ -256,6 +256,9 @@ def build_ninfer_serve_command(llm: LLMConfig) -> list[str]:
         "--kv-headroom-mib", str(max(256, int(llm.ninfer_kv_headroom_mib))),
         "--host-cache-mib", str(max(0, int(llm.ninfer_host_cache_mib))),
     ]
+    residency = ninfer_expert_residency(llm, vram_gib)
+    if residency and has("--expert-residency"):
+        cmd += ["--expert-residency", residency]
     kv_dt = (llm.ninfer_kv_dtype or "auto").strip().lower()
     if kv_dt and kv_dt != "auto":
         cmd += ["--kv-dtype", kv_dt]
@@ -294,7 +297,7 @@ def build_ninfer_serve_command(llm: LLMConfig) -> list[str]:
 NINFER_LAUNCH_KEYS = (
     "ninfer_serve_bin", "ninfer_model_path", "ninfer_model_id", "ninfer_ngram_table", "ninfer_context_length",
     "ninfer_kv_dtype", "ninfer_vision", "ninfer_vision_residency", "ninfer_vision_max_merged",
-    "ninfer_kv_headroom_mib", "ninfer_host_cache_mib", "ninfer_spec", "ninfer_draft_tokens",
+    "ninfer_kv_headroom_mib", "ninfer_host_cache_mib", "ninfer_expert_residency", "ninfer_spec", "ninfer_draft_tokens",
     "ninfer_ngram_draft_tokens", "ninfer_lookup_ngram", "ninfer_draft_model", "ninfer_prefill_chunk",
     "ninfer_suspend", "ninfer_stats_port",
 )
@@ -321,6 +324,9 @@ def apply_ninfer_settings(llm: LLMConfig, body: dict[str, Any]) -> None:
     if body.get("ninfer_kv_dtype") is not None:
         k = str(body["ninfer_kv_dtype"]).strip().lower()
         llm.ninfer_kv_dtype = k if k in _NINFER_KV_DTYPES else "int8"
+    if body.get("ninfer_expert_residency") is not None:
+        r = str(body["ninfer_expert_residency"]).strip().lower()
+        llm.ninfer_expert_residency = r if r in ("auto", "device", "host", "disk") else "auto"
     if body.get("ninfer_vision_residency") is not None:
         r = str(body["ninfer_vision_residency"]).strip().lower()
         llm.ninfer_vision_residency = r if r in ("resident", "overlay", "cpu") else "overlay"
@@ -343,17 +349,50 @@ def ninfer_speculation_report(llm: LLMConfig) -> dict[str, Any]:
         art, llm.ninfer_spec, int(llm.ninfer_draft_tokens or 0), int(llm.ninfer_ngram_draft_tokens),
         int(llm.ninfer_lookup_ngram), llm.ninfer_draft_model)
     report.update(components=list(art.components), source=art.source, engine="ninfer",
+                  expert_residency=ninfer_expert_residency(llm),
                   ngram_table=ninfer_ngram_table(llm), suspend=ninfer_can_suspend(llm))
     return report
 
 
-def ninfer_needs_mib(llm: LLMConfig, vram_gib: float = 24.0) -> int:
-    """Berth's needs_mib for ninfer: weights + KV/workspace, at most the card less 1 GiB."""
+# VRAM left to the desktop (compositor, browser, chat apps) when sizing a ninfer lease:
+# Berth refuses a lease larger than the card minus what those processes hold.
+NINFER_DESKTOP_RESERVE_MIB = 2560
+# Runtime + workspace + vision overlay + KV beyond the weights (32K int8 context).
+NINFER_RUNTIME_OVERHEAD_MIB = 2600
+
+
+def _ninfer_weights_mib(llm: LLMConfig) -> float:
     try:
-        w = Path(llm.ninfer_model_path).stat().st_size / (1024 ** 2)
+        return Path(llm.ninfer_model_path).stat().st_size / (1024 ** 2)
     except OSError:
-        w = 16000
-    return int(min(max(2048, w + 2600), vram_gib * 1024 - 1024))
+        return 16000.0
+
+
+def ninfer_usable_mib(vram_gib: float = 24.0) -> int:
+    return int(vram_gib * 1024 - NINFER_DESKTOP_RESERVE_MIB)
+
+
+def ninfer_expert_residency(llm: LLMConfig, vram_gib: float = 24.0) -> str:
+    """'device' or 'host' for MoE artifacts, '' for dense ones (flag not passed)."""
+    art = inspect_ninfer(llm.ninfer_model_path)
+    if not art.moe:
+        return ""
+    mode = (llm.ninfer_expert_residency or "auto").strip().lower()
+    if mode in ("device", "host", "disk"):
+        return mode
+    fits = _ninfer_weights_mib(llm) + NINFER_RUNTIME_OVERHEAD_MIB <= ninfer_usable_mib(vram_gib)
+    return "device" if fits else "host"
+
+
+def ninfer_needs_mib(llm: LLMConfig, vram_gib: float = 24.0) -> int:
+    """Berth's needs_mib for ninfer: weights + KV/workspace, never more than the card less
+    the desktop reserve. With host experts the GPU holds a cache sized to what is free,
+    so the lease asks for the usable card."""
+    usable = ninfer_usable_mib(vram_gib)
+    want = _ninfer_weights_mib(llm) + NINFER_RUNTIME_OVERHEAD_MIB
+    if ninfer_expert_residency(llm, vram_gib) in ("host", "disk"):
+        want = usable
+    return int(min(max(2048, want), usable))
 
 
 def _fmt_gb_arg(val: float) -> str:
@@ -594,7 +633,7 @@ def generate_berth_toml(config: PipelineConfig) -> str:
 
     # 2. NInfer engine (when ninfer-serve and a .ninfer artifact are configured)
     if resolve_ninfer_bin(llm) and llm.ninfer_model_path and Path(llm.ninfer_model_path).is_file():
-        ncmd = build_ninfer_serve_command(llm)
+        ncmd = build_ninfer_serve_command(llm, float(config.hardware.vram_gib or 24.0))
         nid = llm.effective_ninfer_model_id()
         lines += [
             "[[engine]]",
@@ -935,7 +974,7 @@ class BerthClient:
 
     def build_active_llm_command(self) -> list[str]:
         if self.llm_config.is_ninfer():
-            return build_ninfer_serve_command(self.llm_config)
+            return build_ninfer_serve_command(self.llm_config, float(self.pipeline_config.hardware.vram_gib or 24.0))
         return build_llama_server_command(self.llm_config)
 
     async def _is_direct_llm_healthy(self, url: str | None = None) -> bool:

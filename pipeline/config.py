@@ -524,6 +524,9 @@ class LLMConfig:
     ninfer_vision_residency: str = "overlay"  # resident | overlay | cpu
     ninfer_vision_max_merged: int = 4096
     ninfer_kv_headroom_mib: int = 1024
+    # MoE experts: auto = on the GPU when the artifact fits the card with room for the
+    # desktop, else pinned host RAM with a GPU expert cache. device | host force it.
+    ninfer_expert_residency: str = "auto"
     ninfer_host_cache_mib: int = 4096
     # Speculation: auto | mtp | adaptive-mtp | dflash | dflash2 | dspark | dspine | off
     ninfer_spec: str = "auto"

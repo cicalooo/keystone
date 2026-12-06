@@ -102,11 +102,11 @@ engine/comfyui/models/
 ./scripts/start_stack.sh            # Starts Berth, ComfyUI & UI at http://127.0.0.1:8190 (the LLM starts on first chat)
 ./scripts/start_stack.sh --verbose  # Stream full ComfyUI & server logs
 
-./scripts/stop_stack.sh             # Stop Studio UI and unload active LLM
-./scripts/stop_stack.sh --all       # Stop all managed services & stale :8190 listeners (--fast for bounded exit)
+./scripts/stop_stack.sh             # Stop everything: Studio, LLM engines, ComfyUI, Berth (--fast for bounded waits)
+./scripts/stop_stack.sh --llm-only  # Stop only the Studio UI and LLM engines; leave ComfyUI & Berth up
 ```
 
-Closing the terminal running `start_stack.sh` tears down the stack cleanly; `berth.toml` and `extra_model_paths.yaml` regenerate automatically on startup.
+Ctrl+C, closing the terminal running `start_stack.sh`, or `stop_stack.sh` from another terminal all tear down the whole stack: the Studio stops first, Berth then stops the LLM engine (NInfer saves its prefix cache) and ComfyUI, and a watchdog finishes the job if the terminal kills the script outright. `berth.toml` and `extra_model_paths.yaml` regenerate automatically on startup.
 
 - **Composer & References**: Scroll the mouse wheel over **Resolution (`MP`)**, **Steps**, **Seconds (`s`)**, **Seed**, or **Batch** pills to adjust values; use **Sync** (`Synced`) on reference cards to lock aspect ratios or **Trim** to pin a looping `[start, end]` window.
 - **Viewers & Previews**: Click any generated image or video in chat to open the **Lightbox** viewer; live previews run inline cleanly by modality (and optional PiP in **Settings → Live Preview**).
@@ -160,7 +160,7 @@ curl -fsSL https://github.com/cicalooo/ninfer-linux/releases/latest/download/ins
 <summary>Common issues &amp; diagnostics</summary>
 
 - **`VaultLockedError` / keyring prompt**: Ensure GNOME Keyring or KWallet is unlocked and `secret-tool` works in your desktop session.
-- **Berth lease error / LLM switch stalls**: Inspect `~/.local/share/keystone/logs/` and recycle cleanly with `./scripts/stop_stack.sh --all && ./scripts/start_stack.sh`.
+- **Berth lease error / LLM switch stalls**: Inspect `~/.local/share/keystone/logs/` and recycle cleanly with `./scripts/stop_stack.sh && ./scripts/start_stack.sh`.
 - **Missing models or partial files**: Confirm `.safetensors` / `.gguf` extensions, add folders under **Models → Transfers & Storage**, and check for corrupted-header notices.
 - **`sol_attn is not available on this GPU`**: Sparse CurveAttn needs CUDA PyTorch + `sm_80+` (RTX 30xx+) or WMMA HIP; otherwise `KeystoneCurveAttnSparse` falls back to dense attention. Verify with `.venv/bin/python -c "import torch,comfy_kitchen as ck; print(torch.__version__, torch.cuda.is_available(), ck.sol_attn_is_available())"`.
 - **No live previews**: Enable **Settings → Live Preview → Enable KeystoneLivePreview** with a decoder in `vae_approx/` for MiniMax H3, or **Krea 2 ComfyUI Native Live Preview** (`--preview-method`) + ComfyUI restart for Krea 2.

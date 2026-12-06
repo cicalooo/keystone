@@ -630,6 +630,14 @@
                     <option value="off">off</option>
                   </select>
                 </label>
+                <label class="field-label">MoE Experts
+                  <select id="llm-experts-ni" title="auto: on the GPU when the model fits the card with room for the desktop, otherwise in host RAM with a GPU expert cache (a 20 GiB Qwen4 does not fit a 24 GB card beside a desktop).">
+                    <option value="auto">auto</option>
+                    <option value="device">GPU (device)</option>
+                    <option value="host">host RAM + GPU cache</option>
+                    <option value="disk">disk + GPU cache</option>
+                  </select>
+                </label>
                 <label class="field-label">Draft Tokens (0 = auto)
                   <input type="number" min="0" max="15" step="1" id="llm-draft-ni" />
                 </label>

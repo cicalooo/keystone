@@ -46,6 +46,7 @@
     "ninfer_vision_residency": "overlay",
     "ninfer_vision_max_merged": 4096,
     "ninfer_kv_headroom_mib": 1024,
+    "ninfer_expert_residency": "auto",
     "ninfer_host_cache_mib": 4096,
     "ninfer_spec": "auto",
     "ninfer_draft_tokens": 0,

@@ -3,20 +3,38 @@ set -euo pipefail
 
 BERTH_BIN="${BERTH_BIN:-$(command -v berth 2>/dev/null || echo "$HOME/.local/bin/berth")}"
 PID_DIR="$HOME/.local/share/keystone/pids"
-STOP_ALL=0
+# Default: stop everything Keystone runs (Studio, LLM engines, ComfyUI, Berth).
+#   --llm-only   stop only the Studio UI and the LLM engines (leave ComfyUI + Berth up)
+#   --fast       bounded waits, for terminal-close teardown
+#   --all        accepted for compatibility (same as the default)
+STOP_ALL=1
 FAST=0
+FROM_START=0
 for arg in "$@"; do
   case "$arg" in
     --all) STOP_ALL=1 ;;
+    --llm-only) STOP_ALL=0 ;;
     --fast) FAST=1 ;;
+    --from-start-stack) FROM_START=1 ;;
   esac
 done
 
 LLM_WAIT=15
 COMFY_WAIT=30
+# ninfer-serve writes its prefix-cache file on SIGTERM; never cut that short.
+NINFER_WAIT=20
 if [ "$FAST" -eq 1 ]; then
   LLM_WAIT=3
   COMFY_WAIT=4
+  NINFER_WAIT=10
+fi
+
+# Run from another terminal while start_stack.sh is up: stopping the Studio makes
+# start_stack.sh run its own full teardown, so let that finish instead of racing it.
+if [ "$FROM_START" -eq 0 ] && [ "$STOP_ALL" -eq 1 ]; then
+  start_pid="$(pgrep -u "$USER" -f "scripts/start_stack\.sh" 2>/dev/null | head -n1 || true)"
+else
+  start_pid=""
 fi
 
 stop_pid_tree() {
@@ -57,7 +75,7 @@ stop_pidfile() {
 # with old code while start_stack.sh silently reuses the port. Sweep anything
 # still matching our supervised engines and report.
 ensure_dead() {
-    local pattern="$1" label="$2" pids=""
+    local pattern="$1" label="$2" grace="${3:-25}" pids=""
     pids="$(pgrep -u "$USER" -f "$pattern" 2>/dev/null || true)"
     if [ -z "$pids" ]; then
         return 0
@@ -66,7 +84,7 @@ ensure_dead() {
     # shellcheck disable=SC2086
     kill -TERM $pids 2>/dev/null || true
     local _i
-    for _i in $(seq 1 25); do
+    for _i in $(seq 1 "$grace"); do
         pids="$(pgrep -u "$USER" -f "$pattern" 2>/dev/null || true)"
         if [ -z "$pids" ]; then
             echo "[keystone] $label stopped."
@@ -93,7 +111,15 @@ stop_pidfile "watchdog"
 if [ -x "$BERTH_BIN" ]; then
     timeout "$LLM_WAIT" "$BERTH_BIN" stop keystone-llamacpp --wait >/dev/null 2>&1 || true
     # ninfer-serve saves its prefix-cache file on stop: let it finish.
-    timeout "$LLM_WAIT" "$BERTH_BIN" stop keystone-ninfer --wait >/dev/null 2>&1 || true
+    timeout "$NINFER_WAIT" "$BERTH_BIN" stop keystone-ninfer --wait >/dev/null 2>&1 || true
+fi
+
+if [ -n "$start_pid" ] && kill -0 "$start_pid" 2>/dev/null; then
+    echo "[keystone] Waiting for start_stack.sh (pid=$start_pid) to finish its teardown..."
+    for _ in $(seq 1 300); do
+        kill -0 "$start_pid" 2>/dev/null || break
+        sleep 0.2
+    done
 fi
 
 if [ "$STOP_ALL" -eq 1 ]; then
@@ -106,7 +132,8 @@ if [ "$STOP_ALL" -eq 1 ]; then
     stop_pidfile "berth-gateway"
     stop_pidfile "berth-daemon"
     ensure_dead "llama-server.*(keystone-llamacpp|--port 8081)" "stale llama-server"
-    ensure_dead "ninfer(-serve|-multicall).*--port 8082" "stale ninfer-serve"
+    ensure_dead "ninfer(-serve|-multicall).*--port 8082" "stale ninfer-serve" 75
+    ensure_dead "berth run.*--as keystone-(llamacpp|ninfer)" "stale LLM supervisor" 75
     ensure_dead "berth run.*keystone-comfyui" "stale ComfyUI supervisor"
     ensure_dead "comfyui/main\.py.*keystone" "stale ComfyUI worker"
     ensure_dead "berth gateway" "stale berth gateway"

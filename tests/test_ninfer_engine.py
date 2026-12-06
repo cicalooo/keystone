@@ -44,7 +44,7 @@ def _write_ninfer(path: Path, components: dict, bindings: dict | None = None, na
 def _qwen4_model(d: Path) -> Path:
     comps = {
         "text": {"config": {"architectures": ["Qwen4ExpForCausalLM"], "model_type": "qwen4_exp_text",
-                            "ngram_size": 3}},
+                            "ngram_size": 3, "num_experts": 256, "num_experts_per_tok": 8}},
         "vision": {"config": {}}, "mtp": {"config": {}}, "dflash2": {"config": {}},
         "ngram": {"config": {"architectures": ["Qwen4ExpNgramTable"]}},
     }
@@ -242,3 +242,25 @@ def test_ninfer_503_loading_is_retried_then_streams(tmp_path):
     assert any("Reading prompt 100/100" in m and "40 cached" in m for m in msgs)
     assert "".join(e.get("delta", "") for e in events if e.get("type") == "content_delta") == "hello"
     assert calls["n"] == 2
+
+
+def test_ninfer_expert_residency_and_lease_fit_the_card(tmp_path):
+    from pipeline.berth import ninfer_expert_residency, ninfer_needs_mib, ninfer_usable_mib
+
+    model = _qwen4_model(tmp_path)
+    with open(model, "r+b") as f:  # sparse 20.4 GiB file, like the Qwen4 IQ4_XS artifact
+        f.truncate(int(20.45 * 1024 ** 3))
+    llm = LLMConfig(backend="ninfer", ninfer_serve_bin=str(_fake_serve(tmp_path, _ALL_FLAGS + " --expert-residency")),
+                    ninfer_model_path=str(model))
+    usable = ninfer_usable_mib(24.0)
+    assert ninfer_expert_residency(llm, 24.0) == "host"  # does not fit beside a desktop
+    assert ninfer_needs_mib(llm, 24.0) <= usable <= 22446  # Berth could free 22446 MiB here
+    berth_mod._HELP_CACHE.clear()
+    cmd = build_ninfer_serve_command(llm, 24.0)
+    assert cmd[cmd.index("--expert-residency") + 1] == "host"
+    assert ninfer_expert_residency(llm, 48.0) == "device"  # a bigger card keeps experts on the GPU
+    llm.ninfer_expert_residency = "device"
+    assert ninfer_expert_residency(llm, 24.0) == "device" and ninfer_needs_mib(llm, 24.0) == usable
+
+    dense = LLMConfig(backend="ninfer", ninfer_model_path=str(_qwen35_model(tmp_path)))
+    assert ninfer_expert_residency(dense, 24.0) == ""  # no experts: flag not passed
