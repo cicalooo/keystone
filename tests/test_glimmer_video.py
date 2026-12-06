@@ -264,7 +264,7 @@ def test_h3_contracts_cover_all_scenarios_and_midturn_settings(tmp_path):
 
     sys_p, kind = build_system_prompt(
         "auto_official",
-        mode="V2V_GUIDE",
+        mode="REF2VA",
         duration=10.0,
         aspect_ratio="16:9",
         attachments=[{"kind": "video", "path": "clip.mp4"}, {"kind": "audio", "path": "bgm.wav"}],
@@ -275,6 +275,7 @@ def test_h3_contracts_cover_all_scenarios_and_midturn_settings(tmp_path):
     for marker in (
         "Pure Text-to-Video",
         "First-Frame / Keyframe Anchor",
+        "Last-Frame Anchor",
         "Video Keyframe Extension / Continuation",
         "Video Editing",
         "Object Swap",
@@ -323,3 +324,48 @@ def test_h3_contracts_cover_all_scenarios_and_midturn_settings(tmp_path):
     )
     assert aparts[0] == {"type": "text", "text": "<Audio 1> (voice.wav, 4.2s):"}
     assert anotes[0]["duration_s"] == 4.2
+
+def test_keep_ref_audio_labels_video_soundtrack_like_the_encoder(tmp_path):
+    """Keep ref audio=on: a video's soundtrack becomes <Audio N> (Ref guide §2.5),
+    numbered before standalone audio exactly as KeystoneReferenceEncodes does."""
+    import shutil
+    import subprocess
+
+    from pipeline.vision_llm import reference_audio_labels
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return
+    with_audio = tmp_path / "talk.mp4"
+    subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=64x64:d=1:r=10",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-shortest", "-c:v", "mpeg4",
+                    "-c:a", "aac", str(with_audio)], check=True)
+    silent = tmp_path / "silent.mp4"
+    _write_test_clip(silent, seconds=1.0)
+    song = tmp_path / "song.wav"
+    subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=1", str(song)], check=True)
+
+    atts = [
+        {"kind": "audio", "path": str(song), "filename": "song.wav"},
+        {"kind": "video", "path": str(silent), "filename": "silent.mp4"},
+        {"kind": "video", "path": str(with_audio), "filename": "talk.mp4"},
+    ]
+    sounds, standalone = reference_audio_labels(atts, True)
+    assert sounds == {2: "<Audio 1>"} and standalone == {0: "<Audio 2>"}
+    sounds_off, standalone_off = reference_audio_labels(atts, False)
+    assert sounds_off == {} and standalone_off == {0: "<Audio 1>"}
+
+    client = VisionLLMClient(LLMConfig(), berth=None)  # type: ignore[arg-type]
+    parts, notes = client.build_multimodal_user_content("Swap the speaker.", atts, keep_video_audio=True)
+    texts = [p["text"] for p in parts if p["type"] == "text"]
+    assert any(t.startswith("<Audio 2> (song.wav") for t in texts)
+    assert any(t.startswith("<Audio 1> = synchronized audio track of <Video 2>") for t in texts)
+    assert any(n.get("of") == "<Video 2>" for n in notes)
+
+    sys_prompt, _ = build_system_prompt("auto_official", mode="REF2VA", duration=5, aspect_ratio="9:16",
+                                        attachments=atts, use_video_audio=True)
+    assert "2 audio(s) — <Audio 1> = synchronized audio track of <Video 2>" in sys_prompt
+    assert "fully_copy" in sys_prompt and "audio reuse" in sys_prompt
+    sys_off, _ = build_system_prompt("auto_official", mode="REF2VA", duration=5, aspect_ratio="9:16",
+                                     attachments=atts, use_video_audio=False)
+    assert "1 audio(s)." in sys_off

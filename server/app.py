@@ -28,11 +28,19 @@ from pipeline.config import (
     HARDWARE_PROFILES,
     _pick_existing,
     discover_local_models,
+    normalize_attention_preset,
     is_valid_aspect_ratio,
     parse_aspect_ratio_wh,
     save_pipeline_config,
 )
-from pipeline.berth import resolve_comfy_launch_flags, write_berth_toml
+from pipeline.berth import (
+    NINFER_LAUNCH_KEYS,
+    apply_ninfer_settings,
+    ninfer_speculation_report,
+    resolve_comfy_launch_flags,
+    write_berth_toml,
+)
+from pipeline.gguf_meta import speculation_args
 from pipeline.hf_hub import inspect_repo_files, load_curated_recipes, search_models
 from pipeline.krea2_workflow import KREA2_EDIT_PROFILES, MissingEditLoraError
 from pipeline.stacks import (
@@ -51,7 +59,14 @@ from server.store import StudioStore
 from server.vault import VaultError, VaultLockedError
 
 LOGGER = logging.getLogger("keystone.server")
-_VIDEO_MODES = ("T2VA", "I2VA", "REF2VA", "V2V_GUIDE")
+_VIDEO_MODES = ("T2VA", "I2VA", "L2VA", "REF2VA")
+# Retired modes still stored in old conversations/messages.
+_LEGACY_VIDEO_MODES = {"V2V_GUIDE": "REF2VA", "FL2VA": "I2VA"}
+
+
+def _normalize_video_mode(mode: Any) -> str:
+    m = str(mode or "").strip().upper()
+    return _LEGACY_VIDEO_MODES.get(m, m)
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = STUDIO_ROOT / "web"
 SESSION_COOKIE = "keystone_chat_session"
@@ -242,6 +257,9 @@ class StudioServer:
         self._telemetry_task: asyncio.Task[None] | None = None
         self._last_prompt_id: str | None = None
         self._job_timing: dict[str, dict[str, Any]] = {}
+        self._watchdog_task: asyncio.Task[None] | None = None
+        self._comfy_unreachable_since: float | None = None
+        self._job_missing_since: dict[str, float] = {}
         self._unlock_failures: dict[str, list[float]] = {}
         self.downloads = DownloadManager(
             pipeline=pipeline,
@@ -388,6 +406,8 @@ class StudioServer:
         ev_type = event.get("type")
         data = event.get("data") or {}
         prompt_id = data.get("prompt_id") or self._last_prompt_id
+        if prompt_id and str(prompt_id) in self._job_timing:
+            self._job_timing[str(prompt_id)]["last_event_at"] = time.monotonic()
 
         if ev_type == "comfy_ws_status":
             if event.get("connected"):
@@ -431,6 +451,7 @@ class StudioServer:
                             title = (nspec.get("_meta") or {}).get("title")
                             ctype = nspec.get("class_type") or ""
                             label = f"{title} ({ctype})" if (title and ctype and title != ctype) else (title or ctype or node_str)
+                    t["last_node_label"] = label
                     LOGGER.info("[comfy] [%s] Node %s: %s", pid[:8], node_str, label)
 
         elif ev_type == "progress":
@@ -562,6 +583,7 @@ class StudioServer:
                 except VaultLockedError:
                     job = None
                 await self.broadcast({"type": "job_done", "prompt_id": pid, "job": job, "outputs": files})
+                self._after_render_prefetch()
 
         elif ev_type == "execution_success":
             pid = str(data.get("prompt_id") or prompt_id or "")
@@ -590,6 +612,7 @@ class StudioServer:
                     except VaultLockedError:
                         pass
                     await self.broadcast({"type": "job_done", "prompt_id": pid, "job": job, "outputs": job["outputs"] if job else []})
+                    self._after_render_prefetch()
                 else:
                     self._job_timing.pop(pid, None)
                 await self.pipeline.comfy.delete_history(pid)
@@ -609,6 +632,15 @@ class StudioServer:
                 await self.pipeline.comfy.delete_history(pid)
                 out_type = "job_cancelled" if is_cancel else "job_error"
                 await self.broadcast({"type": out_type, "prompt_id": pid, "job": job, "error": err})
+
+    def _after_render_prefetch(self) -> None:
+        """A finished render is usually followed by a chat turn: warm the GGUF now."""
+        try:
+            prefetch = getattr(self.pipeline, "prefetch_llm_weights", None)
+            if callable(prefetch):
+                prefetch()
+        except Exception as exc:  # best-effort; never affects job bookkeeping
+            LOGGER.debug("LLM prefetch skipped: %s", exc)
 
     @staticmethod
     def _extract_output_files(output: dict[str, Any]) -> list[dict[str, Any]]:
@@ -646,6 +678,113 @@ class StudioServer:
         for node_out in outputs_map.values():
             out.extend(self._extract_output_files(node_out))
         return out
+
+    # ---------- ComfyUI job watchdog ----------
+    # A ComfyUI that dies or wedges mid-job (crash, kernel fault, killed process) never
+    # sends execution_error, which used to leave the job "running" and the chat waiting
+    # forever. These limits turn that into a visible job error.
+    WATCHDOG_POLL_S = 5.0
+    WATCHDOG_UNREACHABLE_S = 45.0   # ComfyUI not answering /queue at all
+    WATCHDOG_MISSING_S = 20.0       # job absent from queue and history (ComfyUI restarted)
+    WATCHDOG_STALL_S = 900.0        # alive but no event for this job (very slow loads fit)
+
+    def _active_comfy_jobs(self) -> list[dict[str, Any]]:
+        try:
+            jobs = self.store.list_jobs(limit=50)
+        except Exception:
+            return []
+        return [j for j in jobs if j.get("status") in ("queued", "running") and j.get("prompt_id")]
+
+    async def _fail_comfy_job(self, pid: str, err: str) -> None:
+        self._job_timing.pop(pid, None)
+        self._job_missing_since.pop(pid, None)
+        LOGGER.warning("[comfy] [%s] ERROR (watchdog): %s", pid[:8], err)
+        try:
+            job = self.store.update_job_by_prompt_id(pid, status="error", error=err, finished_at=time.time())
+        except VaultLockedError:
+            job = None
+        await self.broadcast({"type": "job_error", "prompt_id": pid, "job": job, "error": err})
+
+    async def _watchdog_tick(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        active = self._active_comfy_jobs()
+        if not active:
+            self._comfy_unreachable_since = None
+            self._job_missing_since.clear()
+            return
+        comfy = self.pipeline.comfy
+        queue = await comfy.get_queue_strict()
+        if queue is None:
+            if self._comfy_unreachable_since is None:
+                self._comfy_unreachable_since = now
+                LOGGER.warning("[comfy] Not responding with %d job(s) active; waiting %ds before failing them",
+                               len(active), int(self.WATCHDOG_UNREACHABLE_S))
+            elif now - self._comfy_unreachable_since >= self.WATCHDOG_UNREACHABLE_S:
+                for job in active:
+                    pid = str(job["prompt_id"])
+                    t = self._job_timing.get(pid) or {}
+                    node = t.get("last_node_label") or t.get("last_node") or ""
+                    await self._fail_comfy_job(
+                        pid,
+                        "ComfyUI stopped responding"
+                        + (f" during {node}" if node else "")
+                        + f" (no answer for {int(now - self._comfy_unreachable_since)}s: the process crashed, "
+                        "was killed, or is stuck). See logs/comfyui.log and the system journal; "
+                        "restart the stack if it does not come back.",
+                    )
+                self._comfy_unreachable_since = None
+            return
+        self._comfy_unreachable_since = None
+        in_queue: set[str] = set()
+        for key in ("queue_running", "queue_pending"):
+            for item in queue.get(key) or []:
+                if isinstance(item, (list, tuple)) and len(item) > 1:
+                    in_queue.add(str(item[1]))
+        for job in active:
+            pid = str(job["prompt_id"])
+            if pid in in_queue:
+                self._job_missing_since.pop(pid, None)
+                timing = self._job_timing.get(pid)
+                if job.get("status") == "running" and timing:
+                    last = timing.get("last_event_at")
+                    if last is None:
+                        last = timing.get("started_at", now)
+                    if now - last >= self.WATCHDOG_STALL_S:
+                        node = timing.get("last_node_label") or timing.get("last_node") or "unknown node"
+                        await comfy.interrupt()
+                        await self._fail_comfy_job(
+                            pid, f"ComfyUI made no progress for {int(now - last)}s at {node}; interrupted.")
+                continue
+            first = self._job_missing_since.setdefault(pid, now)
+            if now - first < self.WATCHDOG_MISSING_S:
+                continue
+            try:
+                hist = await comfy.get_history(pid)
+            except Exception:
+                hist = {}
+            entry = (hist or {}).get(pid)
+            if entry:
+                # Finished but the WS event was missed: finalize through the normal path.
+                self._job_missing_since.pop(pid, None)
+                status = (entry.get("status") or {}).get("status_str")
+                if status == "error":
+                    await self.on_comfy_event({"type": "execution_error",
+                                               "data": {"prompt_id": pid, "exception_message": "ComfyUI reported an error (see logs/comfyui.log)"}})
+                else:
+                    await self.on_comfy_event({"type": "execution_success", "data": {"prompt_id": pid}})
+            else:
+                await self._fail_comfy_job(
+                    pid, "ComfyUI lost this job (it restarted or its queue was cleared). Queue it again.")
+
+    async def _watchdog_loop(self) -> None:
+        while True:
+            try:
+                await self._watchdog_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOGGER.debug("Job watchdog error: %s", exc)
+            await asyncio.sleep(self.WATCHDOG_POLL_S)
 
     async def _telemetry_loop(self) -> None:
         while True:
@@ -1115,31 +1254,16 @@ class StudioServer:
                 if preset not in KREA2_PROMPT_PRESETS:
                     preset = "krea2_auto"
         else:
+            mode = _normalize_video_mode(mode)
             if mode not in _VIDEO_MODES:
                 mode = "REF2VA" if attachments else "T2VA"
             elif attachments and mode == "T2VA":
                 mode = "REF2VA"
-            elif not attachments and mode in ("REF2VA", "I2VA", "V2V_GUIDE"):
+            elif not attachments and mode in ("REF2VA", "I2VA", "L2VA"):
                 mode = "T2VA"
             if preset in H3_IMAGE_PROMPT_PRESETS or preset in KREA2_PROMPT_PRESETS or preset not in PROMPT_PRESETS:
                 preset = "auto_official"
         use_video_audio = bool(body.get("use_video_audio", cfg.generation.use_video_audio))
-        has_video_ref = any(a.get("kind") == "video" for a in attachments)
-        if modality == "video" and mode == "REF2VA" and has_video_ref:
-            low_txt = user_text.lower()
-            wants_swap_or_pin = bool(
-                re.search(
-                    r"(same|keep|retain|preserve).{0,40}(motion|action|camera|pose|move|rhythm|sound|audio)"
-                    r"|(swap|replace|change)\b.{0,28}\b(subject|person|face|man|woman|character|outfit|clothes|object|item|prop|product|car|vehicle|bottle|phone|bag|weapon|animal|pet)",
-                    low_txt,
-                )
-            )
-            pure_extend = bool(
-                re.search(r"\b(extend|continue|continuation|after this clip)\b", low_txt)
-            ) and not wants_swap_or_pin
-            if wants_swap_or_pin and not pure_extend:
-                mode = "V2V_GUIDE"
-
         self.store.update_conversation(cid, h3_mode=mode, preset=preset)
 
         history = self.store.list_messages(cid)
@@ -1206,11 +1330,19 @@ class StudioServer:
                     )
                     p_info = ev["parsed"]
                     m_info = ev["metrics"]
+                    spec_note = (
+                        f" | draft {m_info['draft_accepted']}/{m_info['draft_tokens']} accepted"
+                        if m_info.get("draft_tokens") else ""
+                    )
                     LOGGER.info(
-                        "[llm] Done in %ss | %s tok (%s t/s) | Mode=%s %ss %s",
+                        "[llm] Done in %ss | %s tok (%s t/s; decode %s t/s, prefill %s tok @ %s t/s%s) | Mode=%s %ss %s",
                         m_info.get("elapsed_s", 0),
                         m_info.get("completion_tokens", 0),
                         m_info.get("tok_per_s", 0),
+                        m_info.get("decode_tok_per_s", "?"),
+                        m_info.get("prefill_tokens", "?"),
+                        m_info.get("prefill_tok_per_s", "?"),
+                        spec_note,
                         p_info.get("mode", mode),
                         p_info.get("duration", duration),
                         p_info.get("aspect_ratio", aspect_ratio),
@@ -1226,7 +1358,8 @@ class StudioServer:
             LOGGER.exception("Chat stream error")
             await send_sse({"type": "error", "error": str(exc)})
         finally:
-            self._active_chat_cancel = None
+            if self._active_chat_cancel is cancel_ev:  # a newer turn may own it already
+                self._active_chat_cancel = None
             try:
                 await resp.write(b"data: [DONE]\n\n")
             except Exception:
@@ -1241,7 +1374,7 @@ class StudioServer:
             msg = self.store.get_message(str(body["message_id"]))
             if msg and msg.get("attachments"):
                 attachments = msg["attachments"]
-        requested_mode = str(body.get("mode") or "").upper()
+        requested_mode = _normalize_video_mode(body.get("mode"))
         if requested_mode not in _VIDEO_MODES:
             requested_mode = ""
         if not attachments and body.get("conversation_id") and requested_mode != "T2VA":
@@ -1323,7 +1456,6 @@ class StudioServer:
             ref_videos=ref_videos,
             ref_audios=ref_audios,
             use_video_audio=bool(body.get("use_video_audio", cfg.generation.use_video_audio)),
-            guide_audio=bool(body.get("guide_audio", False)),
             video_trims=dict(video_trims),
             loras=list(loras_in or []),
             lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
@@ -1873,16 +2005,22 @@ class StudioServer:
     async def _reconcile_cancelled_jobs(self, running_pids: list[str]) -> None:
         if not running_pids:
             return
-        await asyncio.sleep(2.0)
-        try:
-            q = await self.pipeline.comfy.get_queue()
-            still_running = {
-                str(item[1])
-                for item in (q.get("queue_running") or [])
-                if isinstance(item, (list, tuple)) and len(item) >= 2
-            }
-        except Exception:
-            still_running = set()
+        # An interrupt lands between nodes/steps; a long VAE decode or encode can take a while.
+        # Re-check for up to ~60 s so a job is never left "running" (which blocks the UI).
+        still_running: set[str] = set(running_pids)
+        for delay in (2.0, 3.0, 5.0, 10.0, 20.0, 20.0):
+            await asyncio.sleep(delay)
+            try:
+                q = await self.pipeline.comfy.get_queue()
+                still_running = {
+                    str(item[1])
+                    for item in (q.get("queue_running") or [])
+                    if isinstance(item, (list, tuple)) and len(item) >= 2
+                }
+            except Exception:
+                still_running = set()
+            if not still_running.intersection(running_pids):
+                break
         for pid in running_pids:
             if pid in still_running:
                 continue
@@ -1907,10 +2045,22 @@ class StudioServer:
                 )
 
     async def handle_cancel(self, request: web.Request) -> web.Response:
+        # scope: "chat" stops only the streaming LLM turn, "render" only ComfyUI jobs, "all" both.
+        # Stopping a render must never kill a chat turn that is already running (and vice versa).
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            body = {}
+        scope = str((body or {}).get("scope") or "all").lower()
+        if scope not in ("all", "chat", "render"):
+            scope = "all"
         chat_cancelled = False
-        if self._active_chat_cancel:
+        if scope in ("all", "chat") and self._active_chat_cancel:
             self._active_chat_cancel.set()
             chat_cancelled = True
+        if scope == "chat":
+            return web.json_response({"chat_cancelled": chat_cancelled, "comfy_interrupted": False,
+                                      "cancelled_jobs": [], "scope": scope})
         comfy_interrupted = await self.pipeline.cancel_comfy()
         cancelled_ids: list[str] = []
         running_pids: list[str] = []
@@ -1945,6 +2095,7 @@ class StudioServer:
                 "chat_cancelled": chat_cancelled,
                 "comfy_interrupted": comfy_interrupted,
                 "cancelled_jobs": cancelled_ids,
+                "scope": scope,
             }
         )
 
@@ -2003,10 +2154,21 @@ class StudioServer:
                 cfg.comfy.default_tae_decoder, discovered["tae_decoders"], "taehv"
             )
         cfg.live_preview.tae_decoder = cfg.comfy.default_tae_decoder
+        comfy_reload: dict[str, Any] = {"ok": False, "skipped": True}
+        if str(request.query.get("reload") or "").lower() in ("1", "true", "yes"):
+            # Top-bar refresh: also make a running ComfyUI see new/removed files without a restart.
+            try:
+                yaml_path = self.pipeline.sync_extra_model_paths()
+                if await self.pipeline.comfy.is_reachable():
+                    comfy_reload = await self.pipeline.comfy.reload_model_paths(yaml_path)
+            except Exception as exc:
+                LOGGER.warning("ComfyUI model-path reload failed: %s", exc)
+                comfy_reload = {"ok": False, "error": str(exc)}
         return web.json_response({
             "discovered_models": discovered,
             "stacks": self.pipeline.get_stacks_with_readiness(),
             "config": cfg.to_dict(),
+            "comfy_reload": comfy_reload,
         })
 
     async def handle_update_settings(self, request: web.Request) -> web.Response:
@@ -2059,6 +2221,9 @@ class StudioServer:
                             setattr(target, k, bool(v))
                         else:
                             setattr(target, k, str(v or ""))
+                        continue
+                    if sec_name == "attention" and k == "preset":
+                        setattr(target, k, normalize_attention_preset(v))
                         continue
                     if sec_name == "live_preview" and k == "vae_preview":
                         setattr(target, k, str(v) if cfg.hardware.allow_vae_preview else "off")
@@ -2208,6 +2373,15 @@ class StudioServer:
                             cm = str(v or "auto").lower()
                             if cm in ("auto", "ram", "lru", "none"):
                                 setattr(target, k, cm)
+                            continue
+                        if k == "prefetch_weights":
+                            setattr(target, k, v if isinstance(v, bool) else str(v).lower() in ("1", "true", "on", "yes"))
+                            continue
+                        if k == "prefetch_max_gib":
+                            try:
+                                setattr(target, k, round(max(0.0, min(64.0, float(v))), 1))
+                            except (TypeError, ValueError):
+                                pass
                             continue
                         if k == "disable_pinned_memory":
                             pm = str(v or "auto").lower()
@@ -2876,13 +3050,24 @@ class StudioServer:
             return deny
         body = await request.json()
         llm = self.pipeline.config.llm
-        backend = str(body.get("backend") or "llamacpp").strip().lower()
-        if backend != "llamacpp":
+        backend = str(body.get("backend") or llm.backend or "llamacpp").strip().lower()
+        if backend not in ("llamacpp", "ninfer"):
             return web.json_response(
-                {"error": f"Unsupported LLM backend: {backend}. Only 'llamacpp' is supported."},
+                {"error": f"Unsupported LLM backend: {backend}. Use 'llamacpp' or 'ninfer'."},
                 status=400,
             )
-        llm.backend = "llamacpp"
+        if backend == "ninfer":
+            npath = str(body.get("ninfer_model_path") or llm.ninfer_model_path or "")
+            if not npath or not Path(npath).is_file():
+                return web.json_response({"error": "Pick a .ninfer model for the NInfer engine."}, status=400)
+        # Settings that only shape the chat request (applied per message) vs. settings baked
+        # into the engine command line (need the engine restarted).
+        launch_keys = ("backend", "model_path", "mmproj_path", "model_alias", "kv_cache_type", "context_length",
+                       "cpu_embed", "cpu_mmproj", "video_fps", "speculation", "spec_draft_n_max",
+                       *NINFER_LAUNCH_KEYS)
+        before = {k: getattr(llm, k, None) for k in launch_keys}
+        llm.backend = backend
+        apply_ninfer_settings(llm, body)
 
         for key in (
             "model_path",
@@ -2901,31 +3086,61 @@ class StudioServer:
                 setattr(llm, key, bool(body[key]))
         if "video_fps" in body and body["video_fps"] is not None:
             llm.video_fps = float(body["video_fps"])
+        if body.get("speculation") is not None:
+            spec = str(body["speculation"]).strip().lower()
+            llm.speculation = spec if spec in ("auto", "mtp", "ngram", "off") else "auto"
+        if body.get("spec_draft_n_max") is not None:
+            llm.spec_draft_n_max = max(0, min(8, int(body["spec_draft_n_max"])))
 
         if body.get("model_path") and not body.get("model_alias"):
             llm.model_alias = Path(llm.model_path).stem.lower().replace(" ", "-")
 
         self.pipeline.refresh_models()
         self.pipeline.save_config()
-        reload_res = await self.pipeline.berth.reload_llm_engine()
+        berth = self.pipeline.berth
+        changed = sorted(k for k in launch_keys if getattr(llm, k, None) != before[k])
+        reload_res: dict[str, Any] = {"ok": True, "changed": changed}
         model_id = self.pipeline.config.llm.active_model_id()
-        model_ready = model_id in await self.pipeline.berth.served_model_ids()
-        reloaded = bool(reload_res.get("daemon_reloaded") or reload_res.get("gateway_reloaded"))
-        if model_ready:
-            note = None
-        elif reloaded:
-            note = "Engine is (re)loading the model in the background; chat waits for it automatically."
+        if not changed:
+            # Thinking strength / max tokens travel with each chat request: nothing to restart.
+            ok, model_ready = True, True
+            note = None  # applies to the next message; nothing to restart
+        elif not await berth.is_gateway_reachable():
+            # Fallback mode: Keystone launches llama-server itself on each LLM turn, from the
+            # current config. Stopping it is enough; the next chat turn starts it fresh.
+            await berth.stop_llm()
+            try:
+                write_berth_toml(self.pipeline.config)
+            except Exception as exc:
+                LOGGER.warning("Failed to update berth.toml after LLM change: %s", exc)
+            reload_res.update({"mode": "fallback", "stopped": True})
+            ok, model_ready = True, False
+            note = "Saved. The LLM restarts with the new settings on your next chat message."
         else:
-            note = (
-                "Berth did not pick up the new model config — run stop_stack.sh --all && "
-                "start_stack.sh, then chat. No background load was started."
-            )
+            reload_res.update(await berth.reload_llm_engine())
+            model_ready = model_id in await berth.served_model_ids()
+            reloaded = bool(reload_res.get("daemon_reloaded") or reload_res.get("gateway_reloaded"))
+            ok = bool(reload_res.get("ok", True)) and reloaded
+            if model_ready:
+                note = None
+            elif reloaded:
+                note = "Engine is (re)loading the model in the background; chat waits for it automatically."
+            else:
+                note = (
+                    "Berth did not pick up the new model config — run stop_stack.sh --all && "
+                    "start_stack.sh, then chat. No background load was started."
+                )
+        LOGGER.info("[llm] Settings applied (%s)", ", ".join(changed) if changed else "per-request only")
         return web.json_response(
             {
-                "ok": bool(reload_res.get("ok", True)) and reloaded,
+                "ok": ok,
                 "reload": reload_res,
                 "model_ready": model_ready,
                 "note": note,
+                "speculation": (
+                    ninfer_speculation_report(llm) if llm.is_ninfer()
+                    else speculation_args(llm.model_path, llm.speculation, int(llm.spec_draft_n_max or 0))[1]
+                ),
                 "config": self.pipeline.config.to_dict(),
                 "discovered_models": self.pipeline.config.discovered_models,
             }
@@ -3030,8 +3245,11 @@ def create_app(
     async def on_startup(_app: web.Application) -> None:
         await pipe.start()
         srv._telemetry_task = asyncio.create_task(srv._telemetry_loop(), name="studio_telemetry")
+        srv._watchdog_task = asyncio.create_task(srv._watchdog_loop(), name="comfy_job_watchdog")
 
     async def on_cleanup(_app: web.Application) -> None:
+        if srv._watchdog_task:
+            srv._watchdog_task.cancel()
         if srv._telemetry_task:
             srv._telemetry_task.cancel()
             try:

@@ -432,7 +432,7 @@ def test_stream_chat_waits_for_model_served_then_streams():
             vllm_mod.aiohttp.ClientSession = real_session
             vllm_mod.MODEL_SERVED_POLL_S = real_poll
         kinds = [e["type"] for e in events]
-        assert any(e.get("type") == "status" and "Loading" in (e.get("message") or "") for e in events)
+        assert any(e.get("type") == "status" and "loading" in (e.get("message") or "").lower() for e in events)
         assert kinds[-1] == "done"
         assert berth.served_model_ids.call_count >= 3
 
@@ -614,7 +614,7 @@ def test_keep_audio_request_mapping_and_audio_tag(tmp_path):
     assert notes and notes[0]["kind"] == "audio"
 
 
-def test_chat_stream_autoroutes_object_person_swap_and_preserves_extension(tmp_path):
+def test_chat_stream_honours_user_mode_and_migrates_v2v_guide(tmp_path):
     import re
     from server.app import STREAM_TOKEN_HEADER
 
@@ -656,20 +656,232 @@ def test_chat_stream_autoroutes_object_person_swap_and_preserves_extension(tmp_p
             assert m
             hdrs = {STREAM_TOKEN_HEADER: m.group(1)}
 
-            # Object swap with video ref routes to V2V_GUIDE
+            # A swap request no longer gets silently re-routed: the user's mode is kept.
             r1 = await client.post(
                 "/api/chat/stream",
                 headers=hdrs,
                 json={"message": "Swap the phone on the desk for a retro rotary phone", "attachment_ids": [vatt["id"]], "mode": "REF2VA"},
             )
             await r1.text()
-            # Pure video extension stays REF2VA
+            # The retired V2V_GUIDE mode (old conversations / clients) maps to REF2VA.
             r2 = await client.post(
                 "/api/chat/stream",
                 headers=hdrs,
-                json={"message": "Extend this clip by 5 seconds as she walks out the door", "attachment_ids": [vatt["id"]], "mode": "REF2VA"},
+                json={"message": "Keep the same motion", "attachment_ids": [vatt["id"]], "mode": "V2V_GUIDE"},
             )
             await r2.text()
-            assert seen_modes == ["V2V_GUIDE", "REF2VA"]
+            assert seen_modes == ["REF2VA", "REF2VA"]
+
+    asyncio.run(_run())
+
+
+def _watchdog_fixture(tmp_path):
+    pipe = load_pipeline(tmp_path / "config.json")
+    pipe.config.state_dir = str(tmp_path)
+    pipe.comfy.delete_history = AsyncMock(return_value=True)
+    pipe.comfy.interrupt = AsyncMock(return_value=True)
+    st = _make_store(tmp_path)
+    srv = StudioServer(pipe, st)
+    broadcasts: list[dict] = []
+
+    async def _capture(payload: dict):
+        broadcasts.append(payload)
+
+    srv.broadcast = _capture  # type: ignore[method-assign]
+    conv = st.create_conversation(title="Watchdog", h3_mode="T2VA")
+    msg = st.add_message(conv["id"], "assistant", "prompt")
+    st.create_job(prompt_id="pid_wd", conversation_id=conv["id"], message_id=msg["id"],
+                  aspect_ratio="16:9", duration=5.0, mode="T2VA", attention_preset="h3_auto",
+                  cache_preset="off", total_steps=6)
+    return pipe, st, srv, broadcasts
+
+
+def test_watchdog_fails_running_job_when_comfy_stops_responding(tmp_path):
+    """The hang: ComfyUI dies mid-load and never sends execution_error."""
+    async def _run():
+        pipe, st, srv, broadcasts = _watchdog_fixture(tmp_path)
+        try:
+            await srv.on_comfy_event({"type": "execution_start", "data": {"prompt_id": "pid_wd"}})
+            await srv.on_comfy_event({"type": "executing", "data": {"prompt_id": "pid_wd", "node": "1"}})
+            pipe.comfy.get_queue_strict = AsyncMock(return_value=None)
+            await srv._watchdog_tick(now=1000.0)
+            assert st.get_job_by_prompt_id("pid_wd")["status"] == "running"  # grace period
+            await srv._watchdog_tick(now=1000.0 + srv.WATCHDOG_UNREACHABLE_S)
+            job = st.get_job_by_prompt_id("pid_wd")
+            assert job["status"] == "error"
+            assert "stopped responding" in job["error"]
+            assert any(b["type"] == "job_error" and b["prompt_id"] == "pid_wd" for b in broadcasts)
+        finally:
+            st.close()
+
+    asyncio.run(_run())
+
+
+def test_watchdog_recovers_after_brief_outage_and_ignores_queued_jobs_in_queue(tmp_path):
+    async def _run():
+        pipe, st, srv, _ = _watchdog_fixture(tmp_path)
+        try:
+            pipe.comfy.get_queue_strict = AsyncMock(return_value=None)
+            await srv._watchdog_tick(now=100.0)
+            pipe.comfy.get_queue_strict = AsyncMock(
+                return_value={"queue_running": [], "queue_pending": [[0, "pid_wd", {}, {}, []]]})
+            await srv._watchdog_tick(now=130.0)
+            pipe.comfy.get_queue_strict = AsyncMock(return_value=None)
+            await srv._watchdog_tick(now=140.0)  # outage clock restarted, not 40 s old
+            assert st.get_job_by_prompt_id("pid_wd")["status"] == "queued"
+        finally:
+            st.close()
+
+    asyncio.run(_run())
+
+
+def test_watchdog_fails_job_lost_by_restarted_comfy_and_finalizes_missed_success(tmp_path):
+    async def _run():
+        pipe, st, srv, broadcasts = _watchdog_fixture(tmp_path)
+        try:
+            empty = {"queue_running": [], "queue_pending": []}
+            pipe.comfy.get_queue_strict = AsyncMock(return_value=empty)
+            pipe.comfy.get_history = AsyncMock(return_value={})
+            await srv._watchdog_tick(now=10.0)
+            assert st.get_job_by_prompt_id("pid_wd")["status"] == "queued"
+            await srv._watchdog_tick(now=10.0 + srv.WATCHDOG_MISSING_S)
+            job = st.get_job_by_prompt_id("pid_wd")
+            assert job["status"] == "error" and "lost this job" in job["error"]
+
+            # A second job finished, but its WS event was missed: finalized as done.
+            conv = st.create_conversation(title="Missed", h3_mode="T2VA")
+            msg = st.add_message(conv["id"], "assistant", "p")
+            st.create_job(prompt_id="pid_ok", conversation_id=conv["id"], message_id=msg["id"],
+                          aspect_ratio="16:9", duration=5.0, mode="T2VA", attention_preset="h3_auto",
+                          cache_preset="off", total_steps=6)
+            hist = {"pid_ok": {"status": {"status_str": "success"}, "outputs": {"9": {"images": [
+                {"filename": "keystone_00001_.mp4", "subfolder": "video", "type": "output"}]}}}}
+            pipe.comfy.get_history = AsyncMock(return_value=hist)
+            await srv._watchdog_tick(now=50.0)
+            await srv._watchdog_tick(now=50.0 + srv.WATCHDOG_MISSING_S)
+            assert st.get_job_by_prompt_id("pid_ok")["status"] == "done"
+        finally:
+            st.close()
+
+    asyncio.run(_run())
+
+
+def test_watchdog_interrupts_stalled_job(tmp_path):
+    async def _run():
+        pipe, st, srv, _ = _watchdog_fixture(tmp_path)
+        try:
+            await srv.on_comfy_event({"type": "execution_start", "data": {"prompt_id": "pid_wd"}})
+            srv._job_timing["pid_wd"]["last_event_at"] = 0.0
+            pipe.comfy.get_queue_strict = AsyncMock(
+                return_value={"queue_running": [[0, "pid_wd", {}, {}, []]], "queue_pending": []})
+            await srv._watchdog_tick(now=srv.WATCHDOG_STALL_S - 1)
+            assert st.get_job_by_prompt_id("pid_wd")["status"] == "running"
+            await srv._watchdog_tick(now=srv.WATCHDOG_STALL_S + 1)
+            assert st.get_job_by_prompt_id("pid_wd")["status"] == "error"
+            pipe.comfy.interrupt.assert_awaited()
+        finally:
+            st.close()
+
+    asyncio.run(_run())
+
+
+def test_cancel_scopes_keep_chat_and_render_independent(tmp_path):
+    async def _run():
+        pipe = load_pipeline(tmp_path / "config.json")
+        pipe.config.state_dir = str(tmp_path)
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
+        pipe.comfy.clear_queue = AsyncMock(return_value=True)
+        pipe.comfy.interrupt = AsyncMock(return_value=True)
+        st = _make_store(tmp_path)
+        app = create_app(pipeline=pipe, store=st)
+        srv: StudioServer = app["studio_server"]
+        async with TestClient(TestServer(app)) as client:
+            # Stopping a render must not end the chat turn that is streaming.
+            ev = asyncio.Event()
+            srv._active_chat_cancel = ev
+            data = await (await client.post("/api/cancel", json={"scope": "render"})).json()
+            assert data["comfy_interrupted"] is True and data["chat_cancelled"] is False
+            assert not ev.is_set()
+            # Stopping the chat must not interrupt ComfyUI.
+            pipe.comfy.interrupt.reset_mock()
+            data = await (await client.post("/api/cancel", json={"scope": "chat"})).json()
+            assert data["chat_cancelled"] is True and ev.is_set()
+            pipe.comfy.interrupt.assert_not_called()
+            # No body = global stop (both), as before.
+            ev2 = asyncio.Event()
+            srv._active_chat_cancel = ev2
+            data = await (await client.post("/api/cancel")).json()
+            assert data["scope"] == "all" and ev2.is_set() and data["comfy_interrupted"] is True
+        st.close()
+
+    asyncio.run(_run())
+
+
+def test_apply_llm_thinking_change_needs_no_engine_restart(tmp_path):
+    import re
+    from server.app import STREAM_TOKEN_HEADER
+
+    async def _run():
+        pipe = load_pipeline(tmp_path / "config.json")
+        pipe.config.state_dir = str(tmp_path)
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        pipe.berth.reload_llm_engine = AsyncMock(return_value={"ok": True})
+        pipe.berth.stop_llm = AsyncMock(return_value={"ok": True})
+        pipe.berth.is_gateway_reachable = AsyncMock(return_value=False)
+        st = _make_store(tmp_path)
+        app = create_app(pipeline=pipe, store=st)
+        async with TestClient(TestServer(app)) as client:
+            m = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', await (await client.get("/")).text())
+            hdrs = {STREAM_TOKEN_HEADER: m.group(1)}
+            cur = pipe.config.llm
+            body = {"backend": "llamacpp", "model_path": cur.model_path, "mmproj_path": cur.mmproj_path,
+                    "context_length": cur.context_length, "kv_cache_type": cur.kv_cache_type,
+                    "reasoning_strength": "low" if cur.reasoning_strength != "low" else "high"}
+            data = await (await client.post("/api/llm/apply", headers=hdrs, json=body)).json()
+            assert data["ok"] is True and data["reload"]["changed"] == []
+            assert pipe.config.llm.reasoning_strength == body["reasoning_strength"]
+            pipe.berth.reload_llm_engine.assert_not_called()
+            pipe.berth.stop_llm.assert_not_called()
+            # A launch setting (context) in fallback mode just stops the engine for a fresh start.
+            body["context_length"] = int(cur.context_length) + 4096
+            data = await (await client.post("/api/llm/apply", headers=hdrs, json=body)).json()
+            assert data["ok"] is True and data["reload"]["changed"] == ["context_length"]
+            pipe.berth.stop_llm.assert_called_once()
+            pipe.berth.reload_llm_engine.assert_not_called()
+        st.close()
+
+    asyncio.run(_run())
+
+
+def test_i2va_first_last_uses_base_guide_and_llm_cannot_override_mode():
+    from pipeline.vision_llm import build_system_prompt
+
+    imgs = [{"kind": "image", "path": "a.png"}, {"kind": "image", "path": "b.png"}]
+    _, kind = build_system_prompt("auto_official", mode="I2VA", duration=5.0, aspect_ratio="9:16", attachments=imgs)
+    assert kind == "base"
+    _, kind = build_system_prompt("auto_official", mode="L2VA", duration=5.0, aspect_ratio="9:16", attachments=imgs[:1])
+    assert kind == "base"
+    _, kind = build_system_prompt("auto_official", mode="REF2VA", duration=5.0, aspect_ratio="9:16", attachments=imgs)
+    assert kind == "ref"
+
+
+def test_managed_llm_stderr_is_drained():
+    async def _run():
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c",
+            "import sys\nfor i in range(20000): sys.stderr.write('log line %d padding padding padding\\n' % i)\nprint('ok')",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        from collections import deque
+        tail: deque[str] = deque(maxlen=5)
+        drain = asyncio.create_task(BerthClient._drain_stderr(proc, tail))
+        out = await asyncio.wait_for(proc.stdout.read(), timeout=20)  # would block forever undrained
+        await asyncio.wait_for(proc.wait(), timeout=10)
+        await drain
+        assert out.strip() == b"ok"
+        assert len(tail) == 5 and "19999" in tail[-1]
 
     asyncio.run(_run())

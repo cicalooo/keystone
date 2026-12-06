@@ -11,7 +11,7 @@ if str(KEYSTONE_ROOT) not in sys.path:
     sys.path.insert(0, str(KEYSTONE_ROOT))
 
 
-def test_keystone_nodes_register_all_15_and_power_shift():
+def test_keystone_nodes_register_all_14_and_power_shift():
     if str(COMFY_ROOT) not in sys.path:
         sys.path.insert(0, str(COMFY_ROOT))
 
@@ -28,7 +28,6 @@ def test_keystone_nodes_register_all_15_and_power_shift():
             "KeystoneLivePreview",
             "KeystoneCurveAttnSparse",
             "KeystoneCurveAttnCache",
-            "KeystoneSmallBigAttention",
             "KeystoneH3Frameset",
             "KeystoneLoadVideo",
             "KeystoneReferenceEncodes",

@@ -19,7 +19,6 @@ from .model_loader import KeystoneDiffusionModelLoader
 from .model_paths_api import register_model_paths_route
 from .reference import KeystoneReferenceEncodes, KeystoneReferenceGeneration
 from .samplers import KeystoneTurboPreset, register_power_shift_scheduler
-from .smallbig import KeystoneSmallBigAttention
 
 LOG = logging.getLogger("Keystone")
 
@@ -29,7 +28,6 @@ KEYSTONE_NODES: list[type[io.ComfyNode]] = [
     KeystoneLivePreview,
     KeystoneCurveAttnSparse,
     KeystoneCurveAttnCache,
-    KeystoneSmallBigAttention,
     KeystoneH3Frameset,
     KeystoneLoadVideo,
     KeystoneReferenceEncodes,

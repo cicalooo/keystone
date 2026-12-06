@@ -71,6 +71,9 @@ def main() -> int:
         "test_vault_encryption",
         "test_berth_and_server",
         "test_chat_and_jobs",
+        "test_prefetch_and_park",
+        "test_gguf_speculation",
+        "test_ninfer_engine",
     )
     for mod_name in modules:
         mod = __import__(mod_name)

@@ -15,7 +15,9 @@ const ASPECT_RATIO_GROUPS = [
   },
 ];
 
-const VIDEO_MODES = new Set(["T2VA", "I2VA", "REF2VA", "V2V_GUIDE"]);
+const VIDEO_MODES = new Set(["T2VA", "I2VA", "L2VA", "REF2VA"]);
+// Retired modes that may still be stored on older conversations/messages.
+const LEGACY_VIDEO_MODES = { V2V_GUIDE: "REF2VA", FL2VA: "I2VA" };
 const H3_IMG_MODES = new Set(["H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"]);
 const KREA2_MODES = new Set(["KREA2_T2I", "KREA2_EDIT"]);
 
@@ -218,6 +220,8 @@ const state = {
     cache_lru_size: 2,
     disable_pinned_memory: "auto",
     vram_headroom_gb: 1.0,
+    prefetch_weights: true,
+    prefetch_max_gib: 16,
   },
 
   // Auto-saved pipeline settings (single source of truth synced with config.json)
@@ -238,27 +242,20 @@ const state = {
   useVideoAudio: true,
   useVideoAudioTouched: false,
   pipAutoOpen: false,
-  attentionPreset: "curveattn_vsa_chunked",
+  attentionPreset: "h3_auto",
   attention: {
     auto_vram_guard: true,
     keep_percent: 10.0,
     keep_percent_end: -1.0,
     tau: 1.3,
     tau_end: -1.0,
-    qkv_mode: "chunked",
+    qkv_mode: "auto",
     dense_steps: "1",
     dense_last_steps: 0,
     min_tokens: 12288,
-    protect_audio: false,
+    protect_audio: true,
     protect_prefix: false,
     dense_backend: "comfy_kitchen_int8",
-    reblock_summary: "pooled",
-    reblock_updates: 1,
-    reblock_refresh: 2,
-    smallbig_profile: "Turbo",
-    smallbig_sparsity_ratio: 0.85,
-    smallbig_protect: "Off",
-    smallbig_stream_qkv: true,
     cache_preset: "off",
     cache_max_mib: 1024,
     cache_threshold: 0.05,
@@ -1085,11 +1082,15 @@ function buildSettingsPayload() {
       cache_lru_size: Number($("set-comfy-lru-size")?.value || state.comfy.cache_lru_size || 2),
       disable_pinned_memory: $("set-comfy-disable-pinning")?.value || state.comfy.disable_pinned_memory || "auto",
       vram_headroom_gb: Number($("set-comfy-vram-headroom")?.value ?? state.comfy.vram_headroom_gb ?? 1.0),
+      prefetch_weights: state.comfy.prefetch_weights !== false,
+      prefetch_max_gib: Number(state.comfy.prefetch_max_gib ?? 16),
     },
     attention: {
+      // Spread first: state.attention holds the boot-time `preset`, which must not
+      // override the preset the user picked since.
+      ...state.attention,
       preset: state.attentionPreset,
       cache_preset: state.cachePreset,
-      ...state.attention,
     },
     generation: {
       mode: state.mode,
@@ -1201,14 +1202,11 @@ function getPatchSummaryText() {
   const info = presets[state.attentionPreset];
   if (!info) return state.attentionPreset;
   if (info.backend === "curveattn") {
-    if (info.selection === "sol-attn") {
-      return `τ=${Number(state.attention.tau).toFixed(2)} · ${state.attention.qkv_mode}`;
-    }
-    const qkv = info.selection === "reblock" ? "native" : state.attention.qkv_mode;
-    return `${Number(state.attention.keep_percent).toFixed(0)}% · ${qkv}`;
-  }
-  if (info.backend === "smallbig") {
-    return `${state.attention.smallbig_profile} · ${Math.round(Number(state.attention.smallbig_sparsity_ratio) * 100)}%`;
+    const a = state.attention;
+    const qkv = a.qkv_mode === "auto" ? "" : ` · ${a.qkv_mode}`;
+    if (info.selection === "sol-attn") return `Sol τ${Number(a.tau).toFixed(2)}${qkv}`;
+    if (info.selection === "auto") return `Auto τ${Number(a.tau).toFixed(1)}/${Number(a.keep_percent).toFixed(0)}%${qkv}`;
+    return `VSA ${Number(a.keep_percent).toFixed(0)}%${qkv}`;
   }
   return "dense";
 }
@@ -1407,8 +1405,7 @@ function updateActiveBadges() {
   }
 
   const corrupted = state.bootstrap?.config?.discovered_models?.corrupted_models || [];
-  const noteParts = [];
-  if (info?.vram_note) noteParts.push(info.vram_note);
+  const noteParts = [];  // preset description lives under the select (#pipe-attn-hint)
   if (corrupted.length) {
     noteParts.push(`Skipped ${corrupted.length} corrupt safetensors (${corrupted.join(", ")})`);
   }
@@ -1419,41 +1416,22 @@ function updateActiveBadges() {
 
 function updateAttentionDrawerVisibility() {
   const presets = state.bootstrap?.attention_presets || {};
-  const info = presets[state.attentionPreset] || { backend: "curveattn", selection: "vsa" };
+  const info = presets[state.attentionPreset] || { backend: "curveattn", selection: "auto" };
   const isCurve = info.backend === "curveattn";
-  const isSmallBig = info.backend === "smallbig";
-  const sel = info.selection || "vsa";
+  const sel = info.selection || "auto";
 
   $("tuning-curveattn").classList.toggle("hidden", !isCurve);
-  $("tuning-smallbig").classList.toggle("hidden", !isSmallBig);
+  const hint = $("pipe-attn-hint");
+  if (hint) hint.textContent = info.vram_note || info.desc || "";
 
   if (isCurve) {
-    const isSol = sel === "sol-attn";
-    const isReblock = sel === "reblock";
-    $("wrap-att-keep").classList.toggle("hidden", isSol);
-    $("wrap-att-keep-end").classList.toggle("hidden", isSol);
-    $("wrap-att-tau").classList.toggle("hidden", !isSol);
-    $("wrap-att-tau-end").classList.toggle("hidden", !isSol);
-    $("wrap-reblock-summary").classList.toggle("hidden", !isReblock);
-    $("wrap-reblock-updates").classList.toggle("hidden", !isReblock);
-    $("wrap-reblock-refresh").classList.toggle("hidden", !isReblock);
-    const qkvEl = $("att-qkv");
-    if (isReblock) {
-      qkvEl.value = "native";
-      qkvEl.disabled = true;
-      state.attention.qkv_mode = "native";
-    } else {
-      qkvEl.disabled = false;
-    }
-  }
-
-  if (isSmallBig) {
-    const isTurbo = $("sb-profile").value === "Turbo";
-    $("sb-protect").disabled = isTurbo;
-    if (isTurbo) {
-      $("sb-protect").value = "Off";
-      state.attention.smallbig_protect = "Off";
-    }
+    // auto shows both: τ drives Sol on ungated checkpoints, keep % drives VSA on gated ones.
+    const showTau = sel === "sol-attn" || sel === "auto";
+    const showKeep = sel === "vsa" || sel === "sla" || sel === "auto";
+    $("wrap-att-keep").classList.toggle("hidden", !showKeep);
+    $("wrap-att-keep-end").classList.toggle("hidden", !showKeep || sel === "auto");
+    $("wrap-att-tau").classList.toggle("hidden", !showTau);
+    $("wrap-att-tau-end").classList.toggle("hidden", !showTau || sel === "auto");
   }
 
   const cacheOn = state.cachePreset !== "off" && info.supports_cache !== false;
@@ -1465,9 +1443,10 @@ function updateAttentionDrawerVisibility() {
 }
 
 function normalizeVideoMode(mode, hasAtts = state.attachments.length > 0) {
-  const m = String(mode || "").toUpperCase();
+  let m = String(mode || "").toUpperCase();
+  m = LEGACY_VIDEO_MODES[m] || m;
   if (!VIDEO_MODES.has(m)) return hasAtts ? "REF2VA" : "T2VA";
-  if (!hasAtts && (m === "REF2VA" || m === "I2VA" || m === "V2V_GUIDE")) return "T2VA";
+  if (!hasAtts && m !== "T2VA") return "T2VA";
   if (hasAtts && m === "T2VA") return "REF2VA";
   return m;
 }
@@ -1747,19 +1726,9 @@ function syncControlsFromState() {
   $("att-dense-last").value = a.dense_last_steps;
   $("att-min-tokens").value = a.min_tokens;
   $("att-dense-backend").value = a.dense_backend;
-  $("att-reblock-summary").value = a.reblock_summary;
-  $("att-reblock-updates").value = a.reblock_updates;
-  $("att-reblock-refresh").value = a.reblock_refresh;
   $("att-protect-audio").checked = !!a.protect_audio;
   $("att-protect-prefix").checked = !!a.protect_prefix;
   $("att-auto-guard").checked = !!a.auto_vram_guard;
-
-  $("sb-profile").value = a.smallbig_profile;
-  $("sb-sparsity").value = a.smallbig_sparsity_ratio;
-  $("sb-protect").value = a.smallbig_protect;
-  $("sb-stream-qkv").checked = !!a.smallbig_stream_qkv;
-  $("sb-dense-steps").value = a.dense_steps;
-  $("sb-dense-last").value = a.dense_last_steps;
 
   $("cache-max-mib").value = a.cache_max_mib;
   $("cache-threshold").value = a.cache_threshold;
@@ -1802,6 +1771,11 @@ function syncControlsFromState() {
   if ($("set-comfy-lru-size")) $("set-comfy-lru-size").value = state.comfy.cache_lru_size || 2;
   if ($("set-comfy-disable-pinning")) $("set-comfy-disable-pinning").value = state.comfy.disable_pinned_memory || "auto";
   if ($("set-comfy-vram-headroom")) $("set-comfy-vram-headroom").value = state.comfy.vram_headroom_gb ?? 1.0;
+  if ($("set-comfy-prefetch")) $("set-comfy-prefetch").checked = state.comfy.prefetch_weights !== false;
+  if ($("set-comfy-prefetch-max")) {
+    $("set-comfy-prefetch-max").value = state.comfy.prefetch_max_gib ?? 16;
+    $("set-comfy-prefetch-max").disabled = state.comfy.prefetch_weights === false;
+  }
   updateComfyCustomVisibility();
   renderComfyFlagsPreview();
   renderHfTokenStatus();
@@ -1821,23 +1795,13 @@ function applyPresetDefaultsToAttention(presetKey) {
     if (info.keep_percent_end !== undefined) state.attention.keep_percent_end = Number(info.keep_percent_end);
     if (info.tau !== undefined) state.attention.tau = Number(info.tau);
     if (info.tau_end !== undefined) state.attention.tau_end = Number(info.tau_end);
-    state.attention.qkv_mode = info.selection === "reblock" ? "native" : (info.qkv_mode || "chunked");
+    state.attention.qkv_mode = info.qkv_mode || "auto";
     state.attention.dense_steps = info.dense_steps ?? "1";
     state.attention.dense_last_steps = Number(info.dense_last_steps ?? 0);
     state.attention.min_tokens = Number(info.min_tokens ?? 12288);
     state.attention.protect_audio = !!info.protect_audio;
     state.attention.protect_prefix = !!info.protect_prefix;
     state.attention.dense_backend = info.dense_backend || "comfy_kitchen_int8";
-    if (info.reblock_summary) state.attention.reblock_summary = info.reblock_summary;
-    if (info.reblock_updates !== undefined) state.attention.reblock_updates = Number(info.reblock_updates);
-    if (info.reblock_refresh !== undefined) state.attention.reblock_refresh = Number(info.reblock_refresh);
-  } else if (info.backend === "smallbig") {
-    state.attention.smallbig_profile = info.profile || "Turbo";
-    state.attention.smallbig_sparsity_ratio = Number(info.sparsity_ratio ?? 0.85);
-    state.attention.smallbig_protect = info.protect || "Off";
-    state.attention.smallbig_stream_qkv = info.stream_qkv !== false;
-    state.attention.dense_steps = info.dense_steps ?? "";
-    state.attention.dense_last_steps = Number(info.dense_last_steps ?? 0);
   }
 }
 
@@ -2119,7 +2083,8 @@ async function refreshConversations(query = "") {
 }
 
 async function selectConversation(cid) {
-  if (state.activeConvId !== cid) {
+  const switching = state.activeConvId !== cid;
+  if (switching) {
     state.cardOpenOverrides.clear();
     state.syncedAspectRef = null;
     updateAspectButtonLabel();
@@ -2129,8 +2094,11 @@ async function selectConversation(cid) {
   if (conv) {
     // Route per-conversation mode & preset to the matching modality without
     // polluting Video state with Image modes/presets (and vice versa).
-    if (conv.h3_mode) {
-      const mUpper = String(conv.h3_mode).toUpperCase();
+    // Restore per-conversation mode only when opening a conversation; re-selecting the
+    // active one (after each turn) must not clobber the live toggles.
+    if (switching && conv.h3_mode) {
+      let mUpper = String(conv.h3_mode).toUpperCase();
+      mUpper = LEGACY_VIDEO_MODES[mUpper] || mUpper;
       if (VIDEO_MODES.has(mUpper)) {
         state.mode = mUpper;
         if ($("pipe-mode")) $("pipe-mode").value = state.mode;
@@ -2138,7 +2106,7 @@ async function selectConversation(cid) {
         state.h3_image.mode = mUpper;
       }
     }
-    if (conv.preset) {
+    if (switching && conv.preset) {
       const b = state.bootstrap || {};
       if (b.h3_image_prompt_presets?.[conv.preset]) {
         state.h3_image.prompt_preset = conv.preset;
@@ -2186,15 +2154,16 @@ function renderAttachments() {
         ? "KREA2_T2I: Bypassing refs (click to enable Edit)"
         : "KREA2_EDIT: <Picture 1> Base/Scene · <Picture 2> Subject"))
     : (hasVid
-      ? (state.mode === "V2V_GUIDE"
-        ? "V2V_GUIDE: Motion/Camera Guide (click for REF2VA)"
-        : "REF2VA: Video/Subject Ref (click for V2V_GUIDE)")
+      ? "REF2VA: Video/Subject Ref · edits & swaps"
       : (state.mode === "I2VA"
-        ? "I2VA: First / Last Frame Anchor (click for REF2VA)"
-        : "REF2VA: <Picture i> Subject/Scene Refs (click for I2VA)"));
+        ? "I2VA: First (+ Last) Frame (click for Last Frame only)"
+        : (state.mode === "L2VA"
+          ? "L2VA: Last Frame Anchor (click for REF2VA)"
+          : "REF2VA: <Picture i> Subject/Scene Refs (click for First Frame)")));
   header.innerHTML = `
     <span>Pinned references (${state.attachments.length}) · kept across chat turns</span>
-    ${(isImageMod && hasImg) || (!isImageMod && (hasVid || hasImg)) ? `<button class="ref-role-pill" id="btn-toggle-ref-role" title="Switch how attached references are used">${escapeHtml(roleLabel)}</button>` : ""}
+    ${(isImageMod && hasImg) || (!isImageMod && hasImg && !hasVid) ? `<button class="ref-role-pill" id="btn-toggle-ref-role" title="Switch how attached references are used (applies to the next turn)">${escapeHtml(roleLabel)}</button>` : ""}
+    ${!isImageMod && hasVid ? `<span class="ref-role-pill is-static" title="Video references always use REF2VA">${escapeHtml(roleLabel)}</span>` : ""}
     ${!isImageMod && hasVid ? `<button class="ref-role-pill" id="btn-toggle-ref-audio" title="Keep the original reference video audio instead of generating new audio · on by default for video">${state.useVideoAudio ? "✓ Keep ref audio" : "Keep ref audio"}</button>` : ""}
     <button class="ref-clear-btn" id="btn-clear-refs" title="Remove all pinned references">Clear refs</button>
   `;
@@ -2221,14 +2190,11 @@ function renderAttachments() {
         scheduleAutoSave(true);
         return;
       }
-      if (hasVid) {
-        state.mode = state.mode === "V2V_GUIDE" ? "REF2VA" : "V2V_GUIDE";
-      } else {
-        state.mode = state.mode === "I2VA" ? "REF2VA" : "I2VA";
-      }
+      const cycle = { REF2VA: "I2VA", I2VA: "L2VA", L2VA: "REF2VA" };
+      state.mode = cycle[normalizeVideoMode(state.mode, true)] || "REF2VA";
       $("pipe-mode").value = state.mode;
       renderAttachments();
-      updatePipelineSummaries();
+      updateActiveBadges();
       syncConversationMeta({ h3_mode: state.mode });
       scheduleAutoSave(true);
     });
@@ -2242,7 +2208,7 @@ function renderAttachments() {
     }
     syncModalityUI();
     renderAttachments();
-    updatePipelineSummaries();
+    updateActiveBadges();
     syncConversationMeta({ ref_attachments: [], h3_mode: state.mode });
     scheduleAutoSave(true);
   });
@@ -2254,7 +2220,9 @@ function renderAttachments() {
     let tag = "";
     if (att.kind === "image") {
       picN += 1;
-      tag = state.mode === "I2VA" && picN <= 2 ? (picN === 1 ? "First Frame" : "Last Frame") : `<Picture ${picN}>`;
+      tag = state.mode === "I2VA" && picN <= 2
+        ? (picN === 1 ? "First Frame" : "Last Frame")
+        : (state.mode === "L2VA" && picN === 1 ? "Last Frame" : `<Picture ${picN}>`);
     } else if (att.kind === "video") {
       tag = `<Video ${++vidN}>`;
     } else {
@@ -2297,7 +2265,7 @@ function renderAttachments() {
       }
       syncModalityUI();
       renderAttachments();
-      updatePipelineSummaries();
+      updateActiveBadges();
       syncConversationMeta({ ref_attachments: state.attachments, h3_mode: state.mode });
     });
     strip.appendChild(chip);
@@ -2322,7 +2290,7 @@ function pinAttachmentToTray(att) {
     }
     syncModalityUI();
     renderAttachments();
-    updatePipelineSummaries();
+    updateActiveBadges();
     syncConversationMeta({ ref_attachments: state.attachments, h3_mode: state.mode });
   }
 }
@@ -2863,8 +2831,8 @@ function createPreviewCardEl(job, outputItem = null) {
         ${isVideoDone ? `<button type="button" class="mini-action inline-ico-btn btn-card-frame" title="Extract last frame as <Picture 1> ref for shot chaining">${SVG_PLUS}Frame</button>` : ""}
         ${isImgDone ? `<button type="button" class="mini-action inline-ico-btn btn-card-krea-edit" title="Edit this image in active Image stack">Edit</button>` : ""}
         ${isImgDone ? `<button type="button" class="mini-action inline-ico-btn btn-card-h3-ref" title="Append to composer tray as <Picture i> reference">${SVG_PLUS}Ref</button>` : ""}
-        ${isImgDone ? `<button type="button" class="mini-action inline-ico-btn btn-card-i2va-first" title="Use as First Frame for MiniMax H3 I2VA">I2VA 1st</button>` : ""}
-        ${isImgDone ? `<button type="button" class="mini-action inline-ico-btn btn-card-i2va-last" title="Use as Last Frame for MiniMax H3 I2VA">I2VA 2nd</button>` : ""}
+        ${isImgDone ? `<button type="button" class="mini-action inline-ico-btn btn-card-i2va-first" title="Use as the First Frame (MiniMax H3 I2VA)">First frame</button>` : ""}
+        ${isImgDone ? `<button type="button" class="mini-action inline-ico-btn btn-card-i2va-last" title="Use as the Last Frame (I2VA with a first frame, otherwise L2VA)">Last frame</button>` : ""}
         ${isVideoDone ? `<button type="button" class="mini-action inline-ico-btn btn-card-ref" title="Insert render as <Video 1> ref">${SVG_PLUS}Ref</button>` : ""}
       </div>
       <span class="status-dot ${dotCls}"></span>
@@ -3184,7 +3152,8 @@ function renderChat() {
         <span class="metrics-span">
           <span>◎ ${(metrics.total_tokens || metrics.completion_tokens || 0).toLocaleString()} tokens</span>
           <span>⏱ ${metrics.elapsed_s || 0}s</span>
-          <span>⚡ ${metrics.tok_per_s || 0} t/s</span>
+          <span title="${metrics.decode_tok_per_s ? `Generation ${metrics.decode_tok_per_s} t/s · prompt ${metrics.prefill_tokens ?? "?"} tok at ${metrics.prefill_tok_per_s ?? "?"} t/s (wall-clock average ${metrics.tok_per_s || 0} t/s)` : "Wall-clock average"}">⚡ ${metrics.decode_tok_per_s || metrics.tok_per_s || 0} t/s</span>
+          ${metrics.draft_tokens ? `<span title="Speculative decoding: ${metrics.draft_accepted}/${metrics.draft_tokens} drafted tokens accepted">⇉ ${Math.round((metrics.draft_accept_rate || 0) * 100)}% drafts</span>` : ""}
         </span>
         <button class="tool-btn" data-act="copy" title="Copy prompt">⧉</button>
         <button class="tool-btn" data-act="edit" title="Toggle inline prompt edit">✎</button>
@@ -3302,7 +3271,7 @@ function renderChat() {
     });
     el.querySelector('[data-act="create"]').addEventListener("click", async () => {
       if (activeJob) {
-        await cancelActiveGeneration();
+        await cancelActiveGeneration("render");
         return;
       }
       const isImageMod = state.activeModality === "image";
@@ -3460,23 +3429,26 @@ async function stageImageForVideoH3(relPath, targetMode = "REF2VA", slot = "firs
       url: data.attachment.url || `/api/media/${data.attachment.id}`,
       thumb_url: data.attachment.thumb_url || `/api/media/${data.attachment.id}/thumb`,
     };
-    state.mode = targetMode;
-    if ($("pipe-mode")) $("pipe-mode").value = targetMode;
-    setModality("video", { persist: true });
+    let nextMode = targetMode;
     if (targetMode === "I2VA") {
-      if (slot === "last") {
-        if (state.attachments.length >= 2) state.attachments[1] = att;
-        else state.attachments.push(att);
-      } else {
-        if (state.attachments.length >= 1) state.attachments[0] = att;
-        else state.attachments.unshift(att);
-      }
+      // Frame anchors: keep the existing first/last frame, replace the chosen slot.
+      const prevMode = normalizeVideoMode(state.mode, state.attachments.length > 0);
+      const imgs = state.attachments.filter((a) => a.kind === "image");
+      let first = prevMode === "I2VA" ? (imgs[0] || null) : null;
+      let last = prevMode === "I2VA" ? (imgs[1] || null) : (prevMode === "L2VA" ? (imgs[0] || null) : null);
+      if (slot === "last") last = att;
+      else first = att;
+      state.attachments = [first, last].filter(Boolean);
+      nextMode = first ? "I2VA" : "L2VA";
     } else if (!state.attachments.some((a) => a.id === att.id)) {
       state.attachments.push(att);
     }
+    state.mode = nextMode;
+    if ($("pipe-mode")) $("pipe-mode").value = nextMode;
+    setModality("video", { persist: true });
     syncModalityUI();
     renderAttachments();
-    await syncConversationMeta({ ref_attachments: state.attachments, h3_mode: targetMode });
+    await syncConversationMeta({ ref_attachments: state.attachments, h3_mode: nextMode });
     switchTab("chat");
   }
 }
@@ -3504,12 +3476,18 @@ function setChatStreamingUI(streaming) {
     : "Chat with active LLM to form an official MiniMax H3 prompt";
 }
 
-async function cancelActiveGeneration() {
-  if (state.chatAbortController) {
+// scope: "chat" = stop the streaming LLM turn only; "render" = stop ComfyUI jobs only;
+// "all" = both (global stop). A render's Stop must not end a chat turn that is running.
+async function cancelActiveGeneration(scope = "all") {
+  if (scope !== "render" && state.chatAbortController) {
     try { state.chatAbortController.abort(); } catch {}
   }
   try {
-    await api("/api/cancel", { method: "POST" });
+    await api("/api/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope }),
+    });
   } catch (err) {
     console.warn("Cancel request failed:", err);
   }
@@ -3759,15 +3737,15 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
   }
 
   if (state.activeConvId && !streamError && !streamCancelled) {
-    const resolvedMode = assistantEvent?.parsed?.mode;
-    if (resolvedMode && state.activeModality !== "image" && resolvedMode !== state.mode) {
-      state.mode = resolvedMode;
-      if ($("pipe-mode")) $("pipe-mode").value = resolvedMode;
-      renderAttachments();
-      updatePipelineSummaries();
+    // The mode toggles are user-owned: never copy a turn's mode back into them (a change
+    // made while the turn was streaming must carry into the next turn).
+    // A failed refresh/re-render must never swallow the auto-render that follows.
+    try {
+      await refreshConversations();
+      await selectConversation(state.activeConvId);
+    } catch (err) {
+      console.error("Post-turn refresh failed:", err);
     }
-    await refreshConversations();
-    await selectConversation(state.activeConvId);
     if (autoGenerate && assistantEvent?.message) {
       const msg = assistantEvent.message;
       const meta = assistantEvent.parsed || msg.h3_meta || {};
@@ -3911,16 +3889,7 @@ function buildWorkflowRequestBody(overrides = {}) {
   const vidMode = normalizeVideoMode(overrides.mode || state.mode, vidAttIds.length > 0);
   const a = state.attention;
   const presetBackend = state.bootstrap?.attention_presets?.[state.attentionPreset]?.backend || "curveattn";
-  const attentionOverrides = presetBackend === "smallbig"
-    ? {
-        dense_steps: a.dense_steps,
-        dense_last_steps: a.dense_last_steps,
-        smallbig_profile: a.smallbig_profile,
-        smallbig_sparsity_ratio: a.smallbig_sparsity_ratio,
-        smallbig_protect: a.smallbig_protect,
-        smallbig_stream_qkv: a.smallbig_stream_qkv,
-      }
-    : (presetBackend === "curveattn"
+  const attentionOverrides = presetBackend === "curveattn"
       ? {
           keep_percent: a.keep_percent,
           keep_percent_end: a.keep_percent_end,
@@ -3933,11 +3902,8 @@ function buildWorkflowRequestBody(overrides = {}) {
           protect_audio: a.protect_audio,
           protect_prefix: a.protect_prefix,
           dense_backend: a.dense_backend,
-          reblock_summary: a.reblock_summary,
-          reblock_updates: a.reblock_updates,
-          reblock_refresh: a.reblock_refresh,
         }
-      : {});
+      : {};
   return {
     modality: "video",
     stack_id: vStack?.id || state.activeVideoStackId,
@@ -3988,7 +3954,6 @@ function buildWorkflowRequestBody(overrides = {}) {
         .map((a) => [a.id, [Number(a.trim_start) || 0, Number(a.trim_end)]])
     ),
     use_video_audio: !!state.useVideoAudio,
-    guide_audio: !!state.useVideoAudio && vidMode === "V2V_GUIDE",
     batch_count: overrides.batch_count || 1,
   };
 }
@@ -4366,9 +4331,9 @@ async function renderBerthTab() {
       <div class="kv-row"><span>Quant File Size</span><strong>${g.quant_gib ?? "--"} GiB</strong></div>
       <div class="kv-row"><span>GPU Weights (CPU embed)</span><strong>${g.gpu_weights_gib ?? "--"} GiB</strong></div>
       <div class="kv-row"><span>Vision Tower (mmproj Q8_0)</span><strong>${g.mmproj_gib ?? "--"} GiB</strong></div>
-      <div class="kv-row"><span>64K q8_0 KV + SWA + Compute</span><strong>${((g.kv_global_gib || 0) + (g.swa_ring_gib || 0) + (g.compute_gib || 0)).toFixed(2)} GiB</strong></div>
+      <div class="kv-row"><span>${Math.round((state.bootstrap?.config?.llm?.context_length || 32768) / 1024)}K ${escapeHtml(state.bootstrap?.config?.llm?.kv_cache_type || "q8_0")} KV + SWA + Compute</span><strong>${((g.kv_global_gib || 0) + (g.swa_ring_gib || 0) + (g.compute_gib || 0)).toFixed(2)} GiB</strong></div>
       <div class="kv-row"><span>Peak LLM VRAM</span><strong>${g.peak_llm_gib ?? "--"} / ${g.card_gib ?? getEffectiveVramGib()} GiB</strong></div>
-      <div class="kv-row"><span>Berth Handoff Headroom</span><strong style="color:#86efac">${g.headroom_gib ?? "--"} GiB free</strong></div>
+      <div class="kv-row"><span>Berth Handoff Headroom</span><strong style="color:var(--green)">${g.headroom_gib ?? "--"} GiB free</strong></div>
     </div>
     <div class="berth-card">
       <h4>Live GPU Processes (${escapeHtml(v.name || state.hardware.gpu_name || "GPU")})</h4>
@@ -4385,7 +4350,68 @@ async function renderBerthTab() {
     .join("");
 }
 
+function activeTabName() {
+  const panel = document.querySelector(".tab-panel.active");
+  return panel ? panel.id.replace(/^panel-/, "") : "";
+}
+
+let refreshAllInFlight = null;
+async function refreshAllModels() {
+  if (refreshAllInFlight) return refreshAllInFlight;
+  const btn = $("btn-refresh-all");
+  btn?.classList.remove("done", "failed");
+  btn?.classList.add("busy");
+  if (btn) btn.disabled = true;
+  refreshAllInFlight = (async () => {
+    try {
+      const data = await api("/api/models?reload=1");
+      if (data.config) {
+        const discovered = data.discovered_models;
+        state.bootstrap.config = { ...state.bootstrap.config, ...data.config, discovered_models: discovered };
+      } else {
+        state.bootstrap.config.discovered_models = data.discovered_models;
+      }
+      if (Array.isArray(data.stacks)) state.stacks = data.stacks;
+      populateModelDropdowns(data.discovered_models, data.config?.comfy || data.comfy);
+      renderModelStoresModal();
+      syncControlsFromState();
+      const tab = activeTabName();
+      if (tab === "output") renderOutputs();
+      else if (tab === "berth") renderBerthTab();
+      else if (tab === "models") renderModelsHubTab();
+      const n = Object.values(data.discovered_models || {}).reduce((a, v) => a + (Array.isArray(v) ? v.length : 0), 0);
+      const reload = data.comfy_reload || {};
+      const comfyNote = reload.ok ? "ComfyUI reloaded" : reload.skipped ? "ComfyUI not running" : "ComfyUI reload failed";
+      if (btn) btn.title = `Refreshed ${new Date().toLocaleTimeString()} · ${n} model files · ${comfyNote}`;
+      btn?.classList.add(reload.ok || reload.skipped ? "done" : "failed");
+    } catch (err) {
+      btn?.classList.add("failed");
+      if (btn) btn.title = `Refresh failed: ${err?.message || err}`;
+    } finally {
+      btn?.classList.remove("busy");
+      if (btn) btn.disabled = false;
+      setTimeout(() => btn?.classList.remove("done", "failed"), 2500);
+      refreshAllInFlight = null;
+    }
+  })();
+  return refreshAllInFlight;
+}
+
+let berthPollTimer = null;
+function setBerthPolling(on) {
+  if (on && !berthPollTimer) {
+    berthPollTimer = setInterval(() => {
+      if (document.hidden || activeTabName() !== "berth") return;
+      renderBerthTab().catch?.(() => {});
+    }, 5000);
+  } else if (!on && berthPollTimer) {
+    clearInterval(berthPollTimer);
+    berthPollTimer = null;
+  }
+}
+
 function switchTab(name) {
+  setBerthPolling(name === "berth");
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${name}`));
   if (name === "comfyui") {
@@ -4397,6 +4423,9 @@ function switchTab(name) {
     renderBerthTab();
   } else if (name === "models") {
     renderModelsHubTab();
+    // The refresh button lives in the Chat pipeline bar, so the hub rescans on open
+    // (picks up files copied in by hand; downloads already rescan server-side).
+    refreshAllModels();
   }
 }
 
@@ -4470,6 +4499,7 @@ function connectWs() {
       upsertJobInState(msg.job);
       revokeInlineCardUrl(msg.prompt_id);
       pip.applyJobDone(msg.prompt_id, msg.job.id, msg.outputs || msg.job.outputs || []);
+      if (activeTabName() === "output") renderOutputs();
       if (state.chatStreaming) {
         state.pendingChatRender = true;
       } else {
@@ -4720,7 +4750,7 @@ function populateSelectors() {
   state.videoVaeName = initVComps.video_vae || cfg.comfy.default_video_vae;
   state.audioVaeName = initVComps.audio_vae || cfg.comfy.default_audio_vae;
 
-  state.attentionPreset = att.preset || "curveattn_vsa_chunked";
+  state.attentionPreset = (att.preset && b.attention_presets?.[att.preset]) ? att.preset : "h3_auto";
   state.cachePreset = att.cache_preset || "off";
   state.attention = { ...state.attention, ...att };
 
@@ -4890,20 +4920,9 @@ function wireUI() {
   $("btn-customize-theme")?.addEventListener("click", () => openCustomThemeModal());
   wireCustomThemeModal();
 
-  $("btn-refresh-models").addEventListener("click", async () => {
-    const btn = $("btn-refresh-models");
-    btn.disabled = true;
-    try {
-      const data = await api("/api/models");
-      state.bootstrap.config.discovered_models = data.discovered_models;
-      if (Array.isArray(data.stacks)) state.stacks = data.stacks;
-      populateModelDropdowns(data.discovered_models, data.config?.comfy || data.comfy);
-      renderModelStoresModal();
-      syncControlsFromState();
-    } finally {
-      btn.disabled = false;
-    }
-  });
+  // One refresh for everything model-related: rescans folders, hot-reloads ComfyUI's
+  // model lists, then re-renders stacks, dropdowns, the LLM flyout and any open tab.
+  $("btn-refresh-all")?.addEventListener("click", () => refreshAllModels());
 
   // Modality Toggle (Video | Image), Krea 2 Profile, Batch & Stack Switcher
   document.querySelectorAll("#modality-seg [data-modality]").forEach((btn) => {
@@ -5109,19 +5128,9 @@ function wireUI() {
   bindNum("att-dense-last", (v) => { state.attention.dense_last_steps = Math.round(v); });
   bindNum("att-min-tokens", (v) => { state.attention.min_tokens = Math.round(v); });
   bindSel("att-dense-backend", (v) => { state.attention.dense_backend = v; });
-  bindSel("att-reblock-summary", (v) => { state.attention.reblock_summary = v; });
-  bindNum("att-reblock-updates", (v) => { state.attention.reblock_updates = Math.round(v); });
-  bindNum("att-reblock-refresh", (v) => { state.attention.reblock_refresh = Math.round(v); });
   bindChk("att-protect-audio", (v) => { state.attention.protect_audio = v; });
   bindChk("att-protect-prefix", (v) => { state.attention.protect_prefix = v; });
   bindChk("att-auto-guard", (v) => { state.attention.auto_vram_guard = v; });
-
-  bindSel("sb-profile", (v) => { state.attention.smallbig_profile = v; });
-  bindNum("sb-sparsity", (v) => { state.attention.smallbig_sparsity_ratio = v; });
-  bindSel("sb-protect", (v) => { state.attention.smallbig_protect = v; });
-  bindChk("sb-stream-qkv", (v) => { state.attention.smallbig_stream_qkv = v; });
-  $("sb-dense-steps").addEventListener("input", (e) => { state.attention.dense_steps = e.target.value; scheduleAutoSave(false); });
-  bindNum("sb-dense-last", (v) => { state.attention.dense_last_steps = Math.round(v); });
 
   bindNum("cache-max-mib", (v) => { state.attention.cache_max_mib = Math.round(v); });
   bindNum("cache-threshold", (v) => { state.attention.cache_threshold = v; });
@@ -5302,6 +5311,7 @@ function wireUI() {
     "set-krea2-preview-enabled", "set-krea2-preview-method", "set-krea2-preview-size",
     "set-comfy-ram-profile", "set-comfy-cache-mode", "set-comfy-disable-pinning",
     "set-comfy-ram-active", "set-comfy-ram-inactive", "set-comfy-lru-size", "set-comfy-vram-headroom",
+    "set-comfy-prefetch", "set-comfy-prefetch-max",
   ]) {
     $(id)?.addEventListener("change", () => {
       if (id === "set-pip-auto-open") {
@@ -5330,6 +5340,11 @@ function wireUI() {
         state.comfy.cache_lru_size = Number($("set-comfy-lru-size")?.value || 2);
       } else if (id === "set-comfy-vram-headroom") {
         state.comfy.vram_headroom_gb = Number($("set-comfy-vram-headroom")?.value ?? 1.0);
+      } else if (id === "set-comfy-prefetch") {
+        state.comfy.prefetch_weights = !!$("set-comfy-prefetch")?.checked;
+        if ($("set-comfy-prefetch-max")) $("set-comfy-prefetch-max").disabled = !state.comfy.prefetch_weights;
+      } else if (id === "set-comfy-prefetch-max") {
+        state.comfy.prefetch_max_gib = Math.max(0, Math.min(64, Number($("set-comfy-prefetch-max")?.value ?? 16)));
       }
       scheduleAutoSave(true);
     });
@@ -5609,7 +5624,7 @@ function wireUI() {
   });
   $("btn-send").addEventListener("click", () => {
     if (state.chatStreaming) {
-      cancelActiveGeneration();
+      cancelActiveGeneration("chat");
     } else {
       sendChatMessage({ autoGenerate: false });
     }
@@ -5634,8 +5649,6 @@ function wireUI() {
   });
 
   // Output & Berth buttons
-  $("btn-refresh-outputs").addEventListener("click", () => renderOutputs());
-  $("btn-berth-refresh").addEventListener("click", () => renderBerthTab());
   $("btn-berth-park").addEventListener("click", async () => {
     await api("/api/berth/park-comfy", { method: "POST" });
     await renderBerthTab();
@@ -5700,13 +5713,15 @@ let _fsTargetKind = "comfy"; // "comfy" | "llm"
 function shortLlmName(p) {
   if (!p) return "none";
   const base = String(p).split("/").pop() || p;
-  return base.replace(/\.gguf$/i, "");
+  return base.replace(/\.(gguf|ninfer)$/i, "");
 }
 
 function updateSidebarLlmBadge() {
   if (!state.bootstrap?.config?.llm) return;
   const llm = state.bootstrap.config.llm;
-  const shortText = `llama.cpp · ${shortLlmName(llm.model_path)}`;
+  const shortText = llm.backend === "ninfer"
+    ? `NInfer · ${shortLlmName(llm.ninfer_model_path)}`
+    : `llama.cpp · ${shortLlmName(llm.model_path)}`;
   const sum = $("summary-llm");
   if (sum) {
     sum.textContent = shortText;
@@ -5751,7 +5766,8 @@ function fillSelectWithItems(selId, items, currentPath, allowNoneLabel = "") {
     const opt = document.createElement("option");
     opt.value = it.path;
     const vis = it.has_vision ? " · vision" : "";
-    opt.textContent = `${it.name} (${it.size_gib} GiB${vis})`;
+    const mtp = it.mtp ? " · MTP" : "";
+    opt.textContent = `${it.name} (${it.size_gib} GiB${vis}${mtp})`;
     sel.appendChild(opt);
   });
   if (currentPath && ![...sel.options].some((o) => o.value === currentPath)) {
@@ -5761,6 +5777,62 @@ function fillSelectWithItems(selId, items, currentPath, allowNoneLabel = "") {
     sel.appendChild(opt);
   }
   sel.value = currentPath || (sel.options[0]?.value || "");
+}
+
+let _llmPaneBackend = "";
+
+function setLlmBackendPane(backend) {
+  _llmPaneBackend = backend === "ninfer" ? "ninfer" : "llamacpp";
+  const ni = _llmPaneBackend === "ninfer";
+  $("llm-pane-llamacpp")?.classList.toggle("hidden", ni);
+  $("llm-pane-ninfer")?.classList.toggle("hidden", !ni);
+  for (const [id, on] of [["btn-backend-llamacpp", !ni], ["btn-backend-ninfer", ni]]) {
+    const b = $(id);
+    if (!b) continue;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-checked", on ? "true" : "false");
+  }
+  // The video FPS field means frames-per-second sampled for either engine.
+  $("row-ninfer-drafter")?.classList.toggle("hidden", !ni || $("llm-spec-ni")?.value !== "dspine");
+}
+
+function fillNinferSelect(selId, items, currentPath, noneLabel = "") {
+  const sel = $(selId);
+  if (!sel) return;
+  sel.innerHTML = "";
+  if (noneLabel) {
+    const o = document.createElement("option");
+    o.value = "";
+    o.textContent = noneLabel;
+    sel.appendChild(o);
+  }
+  (items || []).forEach((it) => {
+    const o = document.createElement("option");
+    o.value = it.path;
+    const tags = (it.badges || []).length ? ` · ${it.badges.join(" · ")}` : "";
+    o.textContent = `${it.name} (${it.size_gib} GiB${tags})`;
+    sel.appendChild(o);
+  });
+  if (currentPath && ![...sel.options].some((o) => o.value === currentPath)) {
+    const o = document.createElement("option");
+    o.value = currentPath;
+    o.textContent = `${shortLlmName(currentPath)} (configured)`;
+    sel.appendChild(o);
+  }
+  sel.value = currentPath || (sel.options[0]?.value || "");
+}
+
+function updateNinferBadges() {
+  const el = $("ninfer-model-badges");
+  if (!el) return;
+  const items = state.bootstrap?.config?.discovered_models?.ninfer_items || [];
+  const it = items.find((x) => x.path === $("sel-ninfer-model")?.value);
+  if (!it) {
+    el.textContent = items.length ? "" : "No .ninfer models found in the LLM folders.";
+    return;
+  }
+  const comps = (it.components || []).join(", ");
+  el.textContent = `Components: ${comps || "unknown"}${it.source === "filename" ? " (from filename)" : ""}`;
 }
 
 function renderModelStoresModal() {
@@ -5781,9 +5853,26 @@ function renderModelStoresModal() {
   const be = disc.backends || {};
   const lcOk = Boolean(be.llamacpp?.available);
   if ($("dot-bin-llamacpp")) $("dot-bin-llamacpp").className = `dot ${lcOk ? "dot-green" : "dot-amber"}`;
+
+  const niOk = Boolean(be.ninfer?.available);
+  if ($("dot-bin-ninfer")) $("dot-bin-ninfer").className = `dot ${niOk ? "dot-green" : "dot-amber"}`;
   if ($("llm-bin-status")) {
-    $("llm-bin-status").textContent = `llama-server: ${be.llamacpp?.binary || "not found"}`;
+    $("llm-bin-status").textContent = `llama-server: ${be.llamacpp?.binary || "not found"} · ninfer-serve: ${be.ninfer?.binary || "not found"}`;
   }
+  fillNinferSelect("sel-ninfer-model", disc.ninfer_items || [], llm.ninfer_model_path || "");
+  fillNinferSelect("sel-ninfer-ngram", disc.ninfer_ngram_tables || [], llm.ninfer_ngram_table || "", "auto (beside the model)");
+  fillNinferSelect("sel-ninfer-drafter", disc.ninfer_items || [], llm.ninfer_draft_model || "", "None");
+  if ($("llm-ctx-ni")) $("llm-ctx-ni").value = llm.ninfer_context_length ?? 32768;
+  if ($("llm-kv-ni")) $("llm-kv-ni").value = llm.ninfer_kv_dtype || "int8";
+  if ($("llm-think-ni")) $("llm-think-ni").value = llm.reasoning_strength || "high";
+  if ($("llm-spec-ni")) $("llm-spec-ni").value = llm.ninfer_spec || "auto";
+  if ($("llm-draft-ni")) $("llm-draft-ni").value = llm.ninfer_draft_tokens ?? 0;
+  if ($("llm-ngram-draft-ni")) $("llm-ngram-draft-ni").value = llm.ninfer_ngram_draft_tokens ?? -1;
+  if ($("llm-vision-ni")) $("llm-vision-ni").checked = llm.ninfer_vision !== false;
+  if ($("llm-native-video-ni")) $("llm-native-video-ni").checked = llm.ninfer_native_video !== false;
+  if ($("llm-suspend-ni")) $("llm-suspend-ni").checked = llm.ninfer_suspend !== false;
+  setLlmBackendPane(_llmPaneBackend || llm.backend || "llamacpp");
+  updateNinferBadges();
 
   fillSelectWithItems("sel-gguf-model", disc.llm_gguf_items || [], llm.model_path || "");
   fillSelectWithItems("sel-mmproj-model", disc.mmproj_items || [], llm.mmproj_path || "", "None (text-only)");
@@ -5791,6 +5880,7 @@ function renderModelStoresModal() {
   if ($("llm-ctx-lc")) $("llm-ctx-lc").value = llm.context_length ?? 32768;
   if ($("llm-kv-lc")) $("llm-kv-lc").value = llm.kv_cache_type || "q8_0";
   if ($("llm-think-lc")) $("llm-think-lc").value = llm.reasoning_strength || "high";
+  if ($("llm-spec-lc")) $("llm-spec-lc").value = llm.speculation || "auto";
   if ($("llm-cpu-embed-lc")) $("llm-cpu-embed-lc").checked = Boolean(llm.cpu_embed);
   if ($("llm-cpu-mmproj-lc")) $("llm-cpu-mmproj-lc").checked = Boolean(llm.cpu_mmproj);
 
@@ -5865,40 +5955,64 @@ function bindKeystoneStoresUI() {
     const cur = state.bootstrap?.config?.model_stores?.llm_model_dirs?.[0] || "/mnt";
     openFolderPicker("llm", cur);
   });
-  $("btn-rescan-stores")?.addEventListener("click", async () => {
-    const stores = state.bootstrap?.config?.model_stores || {};
-    await saveModelStores({
-      comfy_model_dirs: stores.comfy_model_dirs || [],
-      llm_model_dirs: stores.llm_model_dirs || [],
-    });
-  });
+
+  $("btn-backend-llamacpp")?.addEventListener("click", () => setLlmBackendPane("llamacpp"));
+  $("btn-backend-ninfer")?.addEventListener("click", () => setLlmBackendPane("ninfer"));
+  $("sel-ninfer-model")?.addEventListener("change", updateNinferBadges);
+  $("llm-spec-ni")?.addEventListener("change", () => setLlmBackendPane(_llmPaneBackend));
 
   $("btn-apply-llm")?.addEventListener("click", async () => {
     const btn = $("btn-apply-llm");
     const statusEl = $("llm-apply-status");
+    const ni = _llmPaneBackend === "ninfer";
     btn.disabled = true;
-    if (statusEl) statusEl.textContent = "Applying llama.cpp config & syncing Berth…";
+    if (statusEl) statusEl.textContent = `Applying ${ni ? "NInfer" : "llama.cpp"} config & syncing Berth…`;
     try {
-      const payload = {
-        backend: "llamacpp",
-        model_path: $("sel-gguf-model").value,
-        mmproj_path: $("sel-mmproj-model").value,
-        context_length: parseInt($("llm-ctx-lc").value || "32768", 10),
-        kv_cache_type: $("llm-kv-lc").value,
-        reasoning_strength: $("llm-think-lc").value,
-        cpu_embed: $("llm-cpu-embed-lc").checked,
-        cpu_mmproj: $("llm-cpu-mmproj-lc").checked,
-      };
+      const payload = ni
+        ? {
+            backend: "ninfer",
+            ninfer_model_path: $("sel-ninfer-model").value,
+            ninfer_ngram_table: $("sel-ninfer-ngram").value,
+            ninfer_context_length: parseInt($("llm-ctx-ni").value || "32768", 10),
+            ninfer_kv_dtype: $("llm-kv-ni").value,
+            reasoning_strength: $("llm-think-ni").value,
+            ninfer_spec: $("llm-spec-ni").value || "auto",
+            ninfer_draft_tokens: parseInt($("llm-draft-ni").value || "0", 10),
+            ninfer_ngram_draft_tokens: parseInt($("llm-ngram-draft-ni").value || "-1", 10),
+            ninfer_draft_model: $("sel-ninfer-drafter").value,
+            ninfer_vision: $("llm-vision-ni").checked,
+            ninfer_native_video: $("llm-native-video-ni").checked,
+            ninfer_suspend: $("llm-suspend-ni").checked,
+          }
+        : {
+            backend: "llamacpp",
+            model_path: $("sel-gguf-model").value,
+            mmproj_path: $("sel-mmproj-model").value,
+            context_length: parseInt($("llm-ctx-lc").value || "32768", 10),
+            kv_cache_type: $("llm-kv-lc").value,
+            reasoning_strength: $("llm-think-lc").value,
+            speculation: $("llm-spec-lc")?.value || "auto",
+            cpu_embed: $("llm-cpu-embed-lc").checked,
+            cpu_mmproj: $("llm-cpu-mmproj-lc").checked,
+          };
       const res = await api("/api/llm/apply", { method: "POST", body: JSON.stringify(payload) });
       state.bootstrap.config = res.config;
       state.bootstrap.config.discovered_models = res.discovered_models;
       renderModelStoresModal();
       if (statusEl) {
-        const label = `llama.cpp · ${shortLlmName(payload.model_path)}`;
+        const sp = res.speculation || {};
+        const specTag = sp.type && sp.type !== "none"
+          ? ` · ${sp.type === "draft-mtp" ? `MTP ×${sp.draft_n_max}` : sp.type}${sp.source === "filename" ? " (from filename)" : ""}`
+          : (sp.detail ? ` · speculation off (${sp.detail})` : "");
+        const label = ni
+          ? `NInfer · ${shortLlmName(payload.ninfer_model_path)}${specTag}${sp.suspend ? " · suspends on render" : ""}`
+          : `llama.cpp · ${shortLlmName(payload.model_path)}${specTag}`;
         statusEl.textContent = res.ok
-          ? (res.model_ready === false
-              ? `Active (loading in background — chat starts when ready): ${label}`
-              : `Active: ${label}`)
+          ? (res.note
+              ? `${label} · ${res.note}`
+              : (res.model_ready === false
+                  ? `Active (loading in background — chat starts when ready): ${label}`
+                  : `Active: ${label}`))
           : (res.note || `Berth config warning: ${res.reload?.validation || "check config"}`);
       }
     } catch (err) {
@@ -6949,7 +7063,6 @@ function bindModelsHubUI() {
   document.querySelectorAll("#hub-subtab-seg [data-hub-tab]").forEach((btn) => {
     btn.addEventListener("click", () => switchHubSubtab(btn.dataset.hubTab));
   });
-  $("btn-hub-rescan")?.addEventListener("click", () => $("btn-refresh-models")?.click());
   $("btn-new-stack")?.addEventListener("click", () => openStackEditor({}));
   document.querySelectorAll(".btn-hf-token-settings").forEach((btn) => {
     btn.addEventListener("click", () => openSettingsModal("vault"));

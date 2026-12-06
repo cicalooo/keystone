@@ -18,7 +18,7 @@ class KeystoneCurveAttnSparse(io.ComfyNode):
             display_name="Keystone Sparse Attention",
             category=CATEGORY,
             is_experimental=True,
-            search_aliases=["SLA", "Sol-Attn", "VSA", "reblock", "sparse attention"],
+            search_aliases=["SLA", "Sol-Attn", "VSA", "reblock", "sparse attention", "auto"],
             description=(
                 "MiniMax H3 sparse attention on stock Comfy Kitchen sol_attn. "
                 "sla keeps a fixed top-k fraction of key blocks; sol-attn uses an adaptive "
@@ -31,6 +31,16 @@ class KeystoneCurveAttnSparse(io.ComfyNode):
             inputs=[
                 io.Model.Input("model", tooltip="MiniMax H3 model to patch."),
                 io.DynamicCombo.Input("selection", display_name="Selection", options=[
+                    io.DynamicCombo.Option("auto", [
+                        io.Float.Input("tau", display_name="Tau", default=1.3, min=0.0, max=4.0,
+                                       step=0.05,
+                                       tooltip="Sol-Attn threshold used on stock H3 checkpoints. "
+                                               "Higher is sparser and faster; 1.0 is closest to dense."),
+                        io.Float.Input("keep_percent", display_name="VSA keep %", default=10.0,
+                                       min=0.5, max=95.0, step=0.5,
+                                       tooltip="Used instead of Tau when the checkpoint is "
+                                               "VSA-distilled (has to_gate_compress)."),
+                    ]),
                     io.DynamicCombo.Option("sla", [
                         io.Float.Input("keep_percent", display_name="Keep %", default=20.0,
                                        min=0.5, max=95.0, step=0.5,
@@ -93,7 +103,8 @@ class KeystoneCurveAttnSparse(io.ComfyNode):
                                              "1 = replan every step. Cached plans are offloaded "
                                              "to system RAM between steps."),
                     ]),
-                ], tooltip="sla: fixed keep %. sol-attn: adaptive tau. vsa: 4x4x4 video cubes "
+                ], tooltip="auto: VSA on VSA-distilled checkpoints, else Sol-Attn (RTX 30xx tuned). "
+                           "sla: fixed keep %. sol-attn: adaptive tau. vsa: 4x4x4 video cubes "
                            "plus coarse gate when available. reblock: per-head clustered "
                            "blocks, reweighted tail."),
                 io.Int.Input("min_tokens", display_name="Min tokens", default=12288, min=0,

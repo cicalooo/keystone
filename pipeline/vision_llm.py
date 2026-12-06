@@ -5,6 +5,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import math
 import mimetypes
 import re
@@ -14,13 +15,15 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 import aiohttp
 from PIL import Image
 
 from .berth import BerthClient
 from .config import H3_ASPECT_RATIOS, LLMConfig, snap_h3_duration
+
+LOGGER = logging.getLogger("keystone.vision_llm")
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 BASE_GUIDE_FILE = PROMPTS_DIR / "VIDEO_PROMPT_WRITING_GUIDE_base_en.md"
@@ -60,16 +63,19 @@ Thinking & Reference Analysis (inside your reasoning channel):
     `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.` followed by one blank line. Also use this when continuing from an extracted last-frame `<Picture 1>`.
   - First + Last Frame (`Mode=I2VA`, 2 images = FL2VA): Follow the Base guide's FL2VA format starting with:
     `How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the S.SS-second mark of the target video.` (where `S.SS` matches the snapped effective duration) followed by one blank line.
-  - Reference / Video Continuation / Editing / Swaps (`Mode=REF2VA` or `Mode=V2V_GUIDE`): Follow the Ref guide's exact 6-section layout (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`). Use `<Subject N>` for reusable subjects/scenes/props/styles, standalone `<Picture N>` only for concrete keyframe/storyboard anchors, `<Video N>` only for whole-video edits/continuations/rhythm, and `<Audio N>` only for referenced audio.
-    - Video Keyframe Extension / Continuation: When continuing or extending `<Video k>`, state exact visual, motion, camera, and audio continuity carried from `<Video k>` into the extended timeline inside `retention_analysis:`, and set `Mode=REF2VA` (or `Mode=V2V_GUIDE` if pinning opening frames).
+  - Last-Frame Anchor (`Mode=L2VA`, 1 image): `<Picture 1>` is the FINAL frame of the video. Follow the Base guide's L2VA format starting with:
+    `How the reference pictures align with the target video — <Picture 1> (from [Shot N]) aligns with the S.SS-second mark of the target video.` (where `S.SS` matches the snapped effective duration) followed by one blank line. Infer a plausible opening state and describe how the scene converges onto `<Picture 1>` by the end.
+  - Reference / Video Continuation / Editing / Swaps (`Mode=REF2VA`): Follow the Ref guide's exact 6-section layout (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`). Use `<Subject N>` for reusable subjects/scenes/props/styles, standalone `<Picture N>` only for concrete keyframe/storyboard anchors, `<Video N>` only for whole-video edits/continuations/rhythm, and `<Audio N>` only for referenced audio.
+    - Video Keyframe Extension / Continuation: When continuing or extending `<Video k>`, state exact visual, motion, camera, and audio continuity carried from `<Video k>` into the extended timeline inside `retention_analysis:`.
     - Video Editing: When changing lighting, weather, style, color grade, or environment of `<Video k>`, explicitly separate preserved motion/framing/subjects from the edited elements inside `retention_analysis:`.
-    - Object Swap: When replacing an object/prop/item in `<Video k>` (using `<Picture i>` or a text description) while preserving scene, camera, and motion, use `Mode=V2V_GUIDE` when motion/layout is pinned, define the replacement object as `<Subject N>` in `subject_definitions:`, and state the exact swap plus retained camera/motion/setting in `retention_analysis:`.
-    - Person Swap: When replacing a person/character/face/wardrobe in `<Video k>` with `<Picture i>` while preserving `<Video k>`'s motion, pose, camera, and setting, use `Mode=V2V_GUIDE`, define the replacement person as `<Subject 1>` (linked to `<Picture i>`) in `subject_definitions:`, and state in `retention_analysis:` that the original person's identity is replaced by `<Subject 1>` while retaining `<Video k>`'s motion/choreography/framing.
-    - Audio References (`<Audio j>` & `Keep ref audio`): When `<Audio j>` is attached, explicitly bind `<Audio j>` in `subject_definitions:` and reference it in `retention_analysis:`, `overall_soundscape:`, and/or `non_diegetic_music:` (voice timbre, ambience, or score). When `Keep ref audio=on` with `<Video k>`, state in `retention_analysis:` and `overall_soundscape:` that `<Video k>`'s soundtrack is preserved; when `Keep ref audio=off`, design fresh audio.
+    - Object Swap: When replacing an object/prop/item in `<Video k>` (using `<Picture i>` or a text description) while preserving scene, camera, and motion, define the replacement object as `<Subject N>` in `subject_definitions:`, and state the exact swap plus retained camera/motion/setting in `retention_analysis:`.
+    - Person Swap: When replacing a person/character/face/wardrobe in `<Video k>` with `<Picture i>` while preserving `<Video k>`'s motion, pose, camera, and setting, define the replacement person as `<Subject 1>` (linked to `<Picture i>`) in `subject_definitions:`, and state in `retention_analysis:` that the original person's identity is replaced by `<Subject 1>` while retaining `<Video k>`'s motion/choreography/framing.
+    - Audio References (standalone `<Audio j>`): bind each attached `<Audio j>` in `subject_definitions:` with its role, give it a `retention_analysis:` marker (`fully_copy` / `partially_copy` / `reference` / `weak_reference`), and cite it in `overall_soundscape:` and/or `non_diegetic_music:`.
+    - Reference Video Audio (`Keep ref audio`): per the Ref guide §2.5, a reference video's sound only becomes `<Audio N>` when its synchronized track is enabled. When the media list shows `<Audio j> = synchronized audio track of <Video k>` (Keep ref audio=on), that track IS encoded as a reference: define it in `subject_definitions:` as `<Audio j> is the synchronized audio track of <Video k> and is reused in the target video.`, add `audio reuse` to the `summary:` task-type prefix (e.g. `[video editing + audio reuse]`), write `<Audio j>: fully_copy - <Audio j> is reused 1:1 as the target video's complete final audio track.` in `retention_analysis:` (use `partially_copy` only if the user asks to add, remove or replace sounds), and cite `<Audio j>` in `overall_soundscape:` (and `non_diegetic_music:` if it carries score). You cannot hear it: never invent its dialogue words; cite `<Audio j>` as the audible source instead. When Keep ref audio=off or the video has no audio track, there is NO `<Audio>` label for that video: never cite one, and design fresh audio.
 
 Follow this exact output format in your final user-facing response (keep all planning/thinking strictly inside your reasoning channel):
 
-Mode: <T2VA | I2VA | REF2VA | V2V_GUIDE>
+Mode: <T2VA | I2VA | L2VA | REF2VA>
 Duration: <N> seconds | Aspect ratio: <W:H>
 
 ```prompt
@@ -78,23 +84,23 @@ Duration: <N> seconds | Aspect ratio: <W:H>
 
 Rules:
 - Live UI toggles arrive in the `Current Target Defaults` block and in the `[Studio Settings ...]` prefix on the current user turn (NOT user conversation text). Adopt them silently and echo `Mode`, `Duration`, and `Aspect ratio` verbatim on the two header lines every turn, overriding any earlier turn's header values in conversation history. When Duration or Aspect ratio changed mid-turn, recalibrate shot cut timestamps strictly below the new snapped `S.SS` and adapt framing/composition to the new `<W:H>`. Never ask to confirm settings, never describe or acknowledge the setting change, never revert to history values, and never add a confirmation sentence before `Mode:`. All 19 official ratios (portrait, landscape, and square) are valid for `<W:H>`.
-- When 1+ `<Video N>` is attached and the user asks to swap/replace a person, face, wardrobe, character, or object/prop, or edit the video while keeping/retaining/preserving motion, action, pose, camera, rhythm, or sound/audio, emit `Mode: V2V_GUIDE` with the Ref guide's 6-section layout and describe the retained motion in `retention_analysis:`. Use `REF2VA` for subject, scene, style, keyframe refs, or open video continuations without motion pinning.
+- `Mode` is chosen by the user in the UI: always echo the `Mode` from `Current Target Defaults` and write the prompt for that mode. Never switch modes on your own.
 - Put NO conversational filler, greetings, or explanations before the `Mode:` line or after the closing ``` fence. Always emit the complete, standalone ready-to-render prompt inside the ```prompt block.
 - Never invent `<Picture i>`, `<Video k>`, or `<Audio j>` indices beyond the attached media counts.
 - `[Shot 1]` has NO timestamp; subsequent shots use strictly increasing `[Shot N] At MM:SS.mmm, ...` cut times strictly within the effective duration.
 - Inside the ```prompt block, write ONLY the final MiniMax H3 prompt in the exact section layout required by the official guide:
   - Base guide (T2VA / I2VA / FL2VA / L2VA): optional alignment line, then `integrated_multimodal_description:`, `overall_soundscape:`, and `non_diegetic_music:`.
-  - Ref guide (REF2VA / V2V_GUIDE): `subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, and `non_diegetic_music:`.
+  - Ref guide (REF2VA): `subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, and `non_diegetic_music:`.
 - Never omit `overall_soundscape:` or `non_diegetic_music:` (if unscored, write e.g. `No non-diegetic music; diegetic sound only.`).
 - Write all prompt structure and visual/audio descriptions in English; preserve original language only inside `<d>...</d>` spoken dialogue/lyrics and visible on-screen text.
 """.strip()
 
 _FALLBACK_BASE_GUIDE = (
-    "Write a MiniMax H3 Base prompt (T2VA / I2VA) with sections: "
+    "Write a MiniMax H3 Base prompt (T2VA / I2VA / L2VA) with sections: "
     "integrated_multimodal_description: [Shot 1] ..., overall_soundscape: ..., non_diegetic_music: ..."
 )
 _FALLBACK_REF_GUIDE = (
-    "Write a MiniMax H3 Reference prompt (REF2VA / V2V_GUIDE) with sections: "
+    "Write a MiniMax H3 Reference prompt (REF2VA) with sections: "
     "subject_definitions:, summary:, retention_analysis:, detailed_description:, overall_soundscape:, non_diegetic_music:."
 )
 
@@ -236,7 +242,7 @@ PROMPT_PRESETS: dict[str, dict[str, str]] = {
         "label": "Auto Contract (H3)",
         "guide": "auto",
         "extra": "",
-        "system_prompt": "Automatically uses official VIDEO_PROMPT_WRITING_GUIDE_base_en.md (T2VA/I2VA) or VIDEO_PROMPT_WRITING_GUIDE_ref_en.md (REF2VA/V2V_GUIDE) with strict H3 output contract.",
+        "system_prompt": "Automatically uses official VIDEO_PROMPT_WRITING_GUIDE_base_en.md (T2VA/I2VA/L2VA) or VIDEO_PROMPT_WRITING_GUIDE_ref_en.md (REF2VA) with strict H3 output contract.",
     },
     "dense_inventive": {
         "label": "Dense Cinematic (H3)",
@@ -272,7 +278,7 @@ PROMPT_PRESETS: dict[str, dict[str, str]] = {
         "system_prompt": "Uses official MiniMax H3 VIDEO_PROMPT_WRITING_GUIDE_base_en.md with strict H3 output contract.",
     },
     "official_ref": {
-        "label": "Ref Guide (REF2VA/V2V)",
+        "label": "Ref Guide (REF2VA)",
         "guide": "ref",
         "extra": "",
         "system_prompt": "Uses official MiniMax H3 VIDEO_PROMPT_WRITING_GUIDE_ref_en.md with strict H3 output contract.",
@@ -362,13 +368,15 @@ def build_system_prompt(
 
     if guide_sel == "auto":
         use_ref = (
-            mode.upper() in ("REF2VA", "V2V_GUIDE")
+            mode.upper() == "REF2VA"
             or n_vid > 0
             or n_aud > 0
             or n_img > 1
         )
         if mode.upper() == "T2VA" and not atts:
             use_ref = False
+        if mode.upper() in ("I2VA", "L2VA") and n_vid == 0 and n_aud == 0:
+            use_ref = False  # first/last-frame anchors follow the Base guide (I2VA/FL2VA/L2VA)
         guide_kind = "ref" if use_ref else "base"
     else:
         guide_kind = guide_sel
@@ -379,6 +387,16 @@ def build_system_prompt(
     snapped_frames, actual_s = snap_h3_duration(duration, snap_mode)
     dur_str = f"{float(duration):g}"
     audio_hint = f", Keep ref audio={'on' if use_video_audio else 'off'}" if n_vid > 0 else ""
+    sound_labels, _ = reference_audio_labels(atts, bool(use_video_audio)) if n_vid > 0 else ({}, {})
+    vid_order = {i: k for k, i in enumerate((i for i, a in enumerate(atts) if a.get("kind") == "video"), 1)}
+    media_count_line = f"Attached media counts: {n_img} image(s), {n_vid} video(s), {n_aud + len(sound_labels)} audio(s)"
+    if sound_labels:
+        media_count_line += " — " + "; ".join(
+            f"{lab} = synchronized audio track of <Video {vid_order[i]}> (encoded; reuse it)" for i, lab in sound_labels.items()
+        )
+    elif n_vid > 0 and use_video_audio:
+        media_count_line += " — the reference video(s) have no audio track, so no <Audio> label exists for them"
+    media_count_line += "."
     parts = [
         guide_text,
         _OUTPUT_CONTRACT,
@@ -391,8 +409,7 @@ def build_system_prompt(
             f"Resolution={(f'{float(megapixels):g}MP' if megapixels is not None else 'default')}, "
             f"Steps={(int(steps) if steps is not None else 'default')}, "
             f"Snap={snap_mode}{audio_hint}. "
-            f"Attached media counts: {n_img} image(s), {n_vid} video(s), {n_aud} audio(s). "
-            f"When video attached and user swaps a person or object, or edits while keeping motion/action/camera/sound, prefer Mode V2V_GUIDE."
+            f"{media_count_line}"
         ),
     ]
     if extra:
@@ -480,6 +497,54 @@ def _encode_image_data_uri(path: Path, max_side: int = 1024) -> str:
         return f"data:image/jpeg;base64,{b64}"
 
 
+_AUDIO_PROBE_CACHE: dict[tuple[str, float], bool] = {}
+
+
+def video_has_audio(path: Path | str) -> bool:
+    """True when the file has an audio stream (ffprobe; cached by path + mtime)."""
+    p = Path(path)
+    try:
+        key = (str(p), p.stat().st_mtime)
+    except OSError:
+        return False
+    if key in _AUDIO_PROBE_CACHE:
+        return _AUDIO_PROBE_CACHE[key]
+    ffprobe = shutil.which("ffprobe") or "/usr/bin/ffprobe"
+    try:
+        res = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(p)],
+            capture_output=True, text=True, timeout=20,
+        )
+        has = res.returncode == 0 and bool(res.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        has = False
+    _AUDIO_PROBE_CACHE[key] = has
+    return has
+
+
+def reference_audio_labels(attachments: list[dict[str, Any]], keep_video_audio: bool) -> tuple[dict[int, str], dict[int, str]]:
+    """Mirror the reference encoder's <Audio N> numbering.
+
+    The encoder walks videos in order and emits each video's enabled soundtrack as an
+    <Audio> item before standalone audio refs, so kept soundtracks take the first
+    <Audio> numbers. Returns ({attachment index: label} for video soundtracks,
+    {attachment index: label} for standalone audio).
+    """
+    soundtracks: dict[int, str] = {}
+    standalone: dict[int, str] = {}
+    n = 0
+    if keep_video_audio:
+        for i, att in enumerate(attachments):
+            if att.get("kind") == "video" and video_has_audio(att.get("path") or ""):
+                n += 1
+                soundtracks[i] = f"<Audio {n}>"
+    for i, att in enumerate(attachments):
+        if att.get("kind") == "audio":
+            n += 1
+            standalone[i] = f"<Audio {n}>"
+    return soundtracks, standalone
+
+
 def _probe_video(path: Path) -> tuple[int, int, float, float]:
     ffprobe = shutil.which("ffprobe") or "/usr/bin/ffprobe"
     res = subprocess.run(
@@ -542,6 +607,83 @@ def apply_attachment_trims(
                 att["trim_start"], att["trim_end"] = start, end
         out.append(att)
     return out
+
+# ninfer-serve decodes video itself (bundled FFmpeg + dav1d) and samples it at --video-fps,
+# so a native ``video_url`` part beats pre-extracted frames: fewer bytes, real timestamps.
+_NINFER_INLINE_VIDEO_MAX_BYTES = 24 * 1024 * 1024
+_NINFER_VIDEO_CACHE = Path(tempfile.gettempdir()) / "keystone-ninfer-video"
+
+
+def ninfer_video_clip(
+    path: Path,
+    *,
+    max_side: int = 1024,
+    fps: float = 2.0,
+    start_s: float | None = None,
+    end_s: float | None = None,
+    max_s: float = 120.0,
+) -> Path | None:
+    """A small silent H.264 clip of ``path`` (trim window, long side <= max_side, ~4x the
+    sampling fps) for ninfer's native video input. Cached by source mtime/size + settings.
+    None when ffmpeg is missing/fails or the result is still over the inline cap."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    side = max(224, min(1536, int(max_side or 1024)))
+    out_fps = max(2.0, min(24.0, float(fps or 2.0) * 4.0))
+    ss = max(0.0, float(start_s or 0.0))
+    dur = (float(end_s) - ss) if end_s is not None and float(end_s) > ss else None
+    dur = min(dur, max_s) if dur is not None else max_s
+    key = f"{path.resolve()}|{st.st_mtime_ns}|{st.st_size}|{side}|{out_fps:g}|{ss:.3f}|{dur:.3f}"
+    import hashlib
+
+    digest = hashlib.sha1(key.encode()).hexdigest()[:20]
+    _NINFER_VIDEO_CACHE.mkdir(parents=True, exist_ok=True)
+    out = _NINFER_VIDEO_CACHE / f"{digest}.mp4"
+    if out.is_file() and out.stat().st_size > 0:
+        return out if out.stat().st_size <= _NINFER_INLINE_VIDEO_MAX_BYTES else None
+    tmp = out.with_suffix(".part.mp4")
+    vf = (f"fps={out_fps:g},scale='if(gt(iw,ih),min({side},iw),-2)':'if(gt(iw,ih),-2,min({side},ih))'"
+          ":flags=bicubic,format=yuv420p")
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
+    if ss > 0:
+        cmd += ["-ss", f"{ss:.3f}"]
+    cmd += ["-i", str(path), "-t", f"{dur:.3f}", "-an", "-vf", vf,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-movflags", "+faststart", str(tmp)]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=180)
+        tmp.replace(out)
+    except (subprocess.SubprocessError, OSError) as exc:
+        LOGGER.warning("ninfer video clip failed for %s: %s", path.name, exc)
+        tmp.unlink(missing_ok=True)
+        return None
+    _prune_ninfer_video_cache()
+    if out.stat().st_size > _NINFER_INLINE_VIDEO_MAX_BYTES:
+        LOGGER.info("ninfer video clip %s is %.1f MiB (> cap); using frames", path.name, out.stat().st_size / 2**20)
+        return None
+    return out
+
+
+def _prune_ninfer_video_cache(max_bytes: int = 512 * 1024 * 1024) -> None:
+    """Keep the clip cache under max_bytes, dropping the least recently written clips."""
+    try:
+        clips = sorted(_NINFER_VIDEO_CACHE.glob("*.mp4"), key=lambda q: q.stat().st_mtime, reverse=True)
+        total = 0
+        for clip in clips:
+            total += clip.stat().st_size
+            if total > max_bytes:
+                clip.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _encode_video_data_uri(path: Path) -> str:
+    return "data:video/mp4;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+
 
 def extract_glimmer_video_parts(
     path: Path,
@@ -751,7 +893,8 @@ def parse_h3_response(
     m_fence = _FENCE_RE.search(text)
 
     mode = (m_mode.group(1).upper() if m_mode else default_mode).strip()
-    if mode not in ("T2VA", "I2VA", "REF2VA", "V2V_GUIDE"):
+    mode = {"V2V_GUIDE": "REF2VA", "FL2VA": "I2VA"}.get(mode, mode)
+    if mode not in ("T2VA", "I2VA", "L2VA", "REF2VA"):
         mode = default_mode
     duration = float(m_dur.group(1)) if m_dur else float(default_duration)
     duration = round(max(0.5, min(150.0, duration)), 2)
@@ -789,30 +932,59 @@ def parse_h3_response(
 # switch/apply (engine still loading weights) before failing with a clear
 # error instead of a raw 404. 30B-class GGUF loads take ~1-2 min on a 3090.
 MODEL_SERVED_TIMEOUT_S = 180.0
-MODEL_SERVED_POLL_S = 2.0
+MODEL_SERVED_POLL_S = 0.5
 MODEL_SERVED_STATUS_EVERY_S = 10
 
 
+class _ModelLoading(Exception):
+    """ninfer-serve answered 503 model_loading: retry after Retry-After."""
+
+
+def conversation_cache_key(messages: list[dict[str, Any]]) -> str:
+    """Stable per-conversation key: the system prompt plus the first user message's text
+    (both fixed for the life of a chat), so every turn lands on the same cached prefix."""
+    import hashlib
+
+    h = hashlib.sha1()
+    seen_user = False
+    for m in messages:
+        role = m.get("role")
+        if role not in ("system", "user"):
+            continue
+        content = m.get("content")
+        text = content if isinstance(content, str) else " ".join(
+            str(c.get("text") or "") for c in (content or []) if isinstance(c, dict) and c.get("type") == "text")
+        h.update(f"{role}:{text}\n".encode("utf-8", "replace"))
+        if role == "user":
+            seen_user = True
+            break
+    return "ks-" + h.hexdigest()[:24] if seen_user else ""
+
+
 class VisionLLMClient:
-    """Streams multimodal chat & prompt enhancement through Berth -> llama-server."""
+    """Streams multimodal chat & prompt enhancement through Berth -> llama-server or ninfer-serve."""
 
     def __init__(self, config: LLMConfig, berth: BerthClient) -> None:
         self.config = config
         self.berth = berth
+        # Called with the turn's modality once the LLM is serving: the pipeline uses it
+        # to warm the next render's weights while the model is still thinking.
+        self.on_ready: Callable[[str], None] | None = None
 
     def build_multimodal_user_content(
         self,
         text: str,
         attachments: list[dict[str, Any]],
+        keep_video_audio: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Convert attached images/videos into tagged <Picture i>/<Video k> multimodal parts."""
         parts: list[dict[str, Any]] = []
         media_notes: list[dict[str, Any]] = []
         pic_idx = 0
         vid_idx = 0
-        aud_idx = 0
+        sound_labels, audio_labels = reference_audio_labels(attachments, keep_video_audio)
 
-        for att in attachments:
+        for att_i, att in enumerate(attachments):
             kind = att.get("kind", "image")
             path = Path(att["path"])
             if not path.is_file():
@@ -825,8 +997,7 @@ class VisionLLMClient:
                 parts.append({"type": "image_url", "image_url": {"url": uri}})
                 media_notes.append({"label": label, "kind": "image", "filename": path.name})
             elif kind == "audio":
-                aud_idx += 1
-                label = f"<Audio {aud_idx}>"
+                label = audio_labels.get(att_i) or "<Audio ?>"
                 try:
                     aud_dur = float(att.get("duration_s") or 0.0)
                 except (TypeError, ValueError):
@@ -845,6 +1016,24 @@ class VisionLLMClient:
                 if trim_end is not None:
                     range_note = f" [reference trimmed to {trim_start or 0.0:.1f}-{trim_end:.1f}s]"
                 parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}):{range_note}"})
+                clip = (
+                    ninfer_video_clip(path, max_side=self.config.image_max_side, fps=self.config.video_fps,
+                                      start_s=trim_start, end_s=trim_end)
+                    if self.config.is_ninfer() and self.config.ninfer_native_video else None
+                )
+                if clip is not None:
+                    parts.append({"type": "video_url", "video_url": {"url": _encode_video_data_uri(clip)}})
+                    media_notes.append({"label": label, "kind": "video", "filename": path.name,
+                                        "transport": "ninfer_native_video_url",
+                                        "clip_bytes": clip.stat().st_size})
+                    sound = sound_labels.get(att_i)
+                    if sound:
+                        parts.append({"type": "text", "text": (
+                            f"{sound} = synchronized audio track of {label} (Keep ref audio=on: encoded as a "
+                            f"reference audio; reuse it per the Ref guide, fully_copy unless asked otherwise)."
+                        )})
+                        media_notes.append({"label": sound, "kind": "audio", "filename": path.name, "of": label})
+                    continue
                 v_parts, v_meta = extract_glimmer_video_parts(
                     path,
                     fps=self.config.video_fps,
@@ -855,6 +1044,13 @@ class VisionLLMClient:
                 )
                 parts.extend(v_parts)
                 media_notes.append({"label": label, "kind": "video", "filename": path.name, **v_meta})
+                sound = sound_labels.get(att_i)
+                if sound:
+                    parts.append({"type": "text", "text": (
+                        f"{sound} = synchronized audio track of {label} (Keep ref audio=on: encoded as a "
+                        f"reference audio; reuse it per the Ref guide, fully_copy unless asked otherwise)."
+                    )})
+                    media_notes.append({"label": sound, "kind": "audio", "filename": path.name, "of": label})
 
         if text.strip():
             parts.append({"type": "text", "text": text.strip()})
@@ -963,6 +1159,7 @@ class VisionLLMClient:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Build multi-turn chat messages preserving visual references with stable KV prefixes."""
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+        keep_audio = bool((turn_settings or {}).get("use_video_audio", False))
         seen_sigs: set[tuple[str, ...]] = set()
         last_injected_sig: tuple[str, ...] = ()
 
@@ -975,7 +1172,7 @@ class VisionLLMClient:
                 m_atts = m.get("attachments") or []
                 sig = self._attachment_sig(m_atts)
                 if sig and sig not in seen_sigs:
-                    parts, _ = self.build_multimodal_user_content(content, m_atts)
+                    parts, _ = self.build_multimodal_user_content(content, m_atts, keep_audio)
                     if parts:
                         messages.append({"role": "user", "content": parts})
                         seen_sigs.add(sig)
@@ -1003,7 +1200,7 @@ class VisionLLMClient:
             )
             if settings_banner:
                 prompt_text = f"{settings_banner}\n{prompt_text}" if prompt_text else settings_banner
-            parts, media_notes = self.build_multimodal_user_content(prompt_text, att_list)
+            parts, media_notes = self.build_multimodal_user_content(prompt_text, att_list, keep_audio)
             messages.append({"role": "user", "content": parts})
         else:
             body_text = (
@@ -1016,7 +1213,7 @@ class VisionLLMClient:
         return messages, media_notes
 
     def build_chat_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        """Construct OpenAI-compatible Chat Completions payload tailored for llama.cpp."""
+        """Construct OpenAI-compatible Chat Completions payload for llama-server or ninfer-serve."""
         effort = (self.config.reasoning_strength or "high").strip().lower()
         payload: dict[str, Any] = {
             "model": self.config.active_model_id(),
@@ -1026,8 +1223,21 @@ class VisionLLMClient:
             "top_p": self.config.top_p,
             "max_tokens": int(self.config.max_tokens),
             "stream_options": {"include_usage": True},
-            "chat_template_kwargs": {"reasoning_strength": effort},
         }
+        if self.config.is_ninfer():
+            # ninfer-serve takes reasoning_effort natively (it rejects a conflicting
+            # enable_thinking); "none" switches thinking off.
+            if effort in ("off", "false", "0"):
+                effort = "none"
+            if effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                effort = "high"
+            payload["reasoning_effort"] = effort
+            # Stream prefill progress (video prefill can take a while) and keep this
+            # conversation's prefix in its own cache lane.
+            payload["return_progress"] = True
+            payload["prompt_cache_key"] = conversation_cache_key(messages)
+        else:
+            payload["chat_template_kwargs"] = {"reasoning_strength": effort}
         return payload
 
     async def stream_chat(
@@ -1054,32 +1264,51 @@ class VisionLLMClient:
         if cancel_event and cancel_event.is_set():
             yield {"type": "cancelled"}
             return
-        backend_label = "llama.cpp"
+        backend_label = "ninfer-serve" if self.config.is_ninfer() else "llama.cpp"
         yield {"type": "status", "message": f"Acquiring Berth GPU lease for {backend_label} ({self.config.active_model_id()})..."}
         turn = await self.berth.acquire_llm_turn()
         model_id = self.config.active_model_id()
         if turn.get("mode") == "berth_gateway" and model_id not in await self.berth.served_model_ids():
             yield {"type": "status", "message": f"Engine starting, loading {model_id} into VRAM..."}
-            waited = 0.0
+            started = time.monotonic()
+            next_status = MODEL_SERVED_STATUS_EVERY_S
+            wait_supported = True
             while True:
                 if cancel_event and cancel_event.is_set():
                     yield {"type": "cancelled"}
                     return
-                await asyncio.sleep(MODEL_SERVED_POLL_S)
-                waited += MODEL_SERVED_POLL_S
-                if model_id in await self.berth.served_model_ids():
+                waited = time.monotonic() - started
+                served = None
+                if wait_supported:
+                    # Berth's gateway blocks until the engine answers: no poll latency.
+                    slice_s = max(0.5, min(float(MODEL_SERVED_STATUS_EVERY_S), MODEL_SERVED_TIMEOUT_S - waited))
+                    served = await self.berth.wait_model_served(model_id, timeout_s=slice_s)
+                    if served is None:
+                        wait_supported = False
+                if not served:
+                    if not wait_supported:
+                        await asyncio.sleep(MODEL_SERVED_POLL_S)
+                    served = model_id in await self.berth.served_model_ids()
+                if served:
                     break
+                waited = time.monotonic() - started
                 if waited >= MODEL_SERVED_TIMEOUT_S:
                     raise RuntimeError(
                         f"LLM engine is not serving {model_id!r} after {int(MODEL_SERVED_TIMEOUT_S)}s. "
                         "The engine may have failed to load (wrong model path, OOM) or berth.toml "
                         "registers a different model id; berth GET /v1/models lists what is served."
                     )
-                if int(waited) % MODEL_SERVED_STATUS_EVERY_S == 0:
+                if waited >= next_status:
+                    next_status += MODEL_SERVED_STATUS_EVERY_S
                     yield {"type": "status", "message": f"Loading {model_id} into VRAM... ({int(waited)}s)"}
         if cancel_event and cancel_event.is_set():
             yield {"type": "cancelled"}
             return
+        if self.on_ready is not None:
+            try:
+                self.on_ready(modality)
+            except Exception as exc:  # prefetch is best-effort
+                LOGGER.debug("on_ready hook failed: %s", exc)
 
         att_list = attachments or []
         snap_mode = str(default_snap or "nearest").lower()
@@ -1143,95 +1372,127 @@ class VisionLLMClient:
         in_think_tag = False
         completion_tokens = 0
         prompt_tokens = 0
+        server_timings: dict[str, Any] | None = None
 
         timeout = aiohttp.ClientTimeout(total=600, sock_read=240)
         async with aiohttp.ClientSession(timeout=timeout) as sess:
-            async with sess.post(url, json=payload, headers=headers) as resp:
-                if resp.status != 200:
-                    err_txt = await resp.text()
-                    raise RuntimeError(f"LLM backend ({backend_label}) HTTP {resp.status}: {err_txt[:800]}")
+            # ninfer-serve binds its port before the weights are loaded and answers
+            # 503 model_loading (Retry-After: 2) until warmup ends: wait, don't fail.
+            load_deadline = time.monotonic() + 300.0
+            last_progress = 0.0
+            while True:
+                try:
+                    async with sess.post(url, json=payload, headers=headers) as resp:
+                        if resp.status == 503 and time.monotonic() < load_deadline:
+                            busy = await resp.text()
+                            if "loading" in busy.lower():
+                                raise _ModelLoading()
+                            raise RuntimeError(f"LLM backend ({backend_label}) HTTP 503: {busy[:800]}")
+                        if resp.status != 200:
+                            err_txt = await resp.text()
+                            raise RuntimeError(f"LLM backend ({backend_label}) HTTP {resp.status}: {err_txt[:800]}")
 
-                while True:
+                        while True:
+                            if cancel_event and cancel_event.is_set():
+                                yield {"type": "cancelled"}
+                                return
+                            if cancel_event is not None:
+                                read_task = asyncio.create_task(resp.content.readline())
+                                cancel_task = asyncio.create_task(cancel_event.wait())
+                                done_tasks, pending_tasks = await asyncio.wait(
+                                    {read_task, cancel_task},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                for pt in pending_tasks:
+                                    pt.cancel()
+                                    try:
+                                        await pt
+                                    except asyncio.CancelledError:
+                                        pass
+                                if cancel_task in done_tasks:
+                                    yield {"type": "cancelled"}
+                                    return
+                                raw_line = read_task.result()
+                            else:
+                                raw_line = await resp.content.readline()
+                            if not raw_line:
+                                break
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line:
+                                continue
+                            if line.startswith(":"):
+                                yield {"type": "status", "message": line.lstrip(": ").strip()}
+                                continue
+                            if not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+
+                            if "error" in chunk:
+                                err_obj = chunk["error"]
+                                msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                                raise RuntimeError(f"LLM stream error: {msg}")
+
+                            prog = chunk.get("prompt_progress")
+                            if isinstance(prog, dict):
+                                now = time.monotonic()
+                                total = int(prog.get("total") or 0)
+                                done = int(prog.get("processed") or 0)
+                                if total > 0 and (now - last_progress >= 1.0 or done >= total):
+                                    last_progress = now
+                                    cached = int(prog.get("cache") or 0)
+                                    yield {"type": "status", "message": (
+                                        f"Reading prompt {done}/{total} tokens ({100 * done // total}%"
+                                        + (f", {cached} cached" if cached else "") + ")")}
+                            if isinstance(chunk.get("timings"), dict):
+                                server_timings = chunk["timings"]
+                            usage = chunk.get("usage")
+                            if isinstance(usage, dict):
+                                completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
+                                prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
+
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+
+                            r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                            if r_piece:
+                                reasoning_buf.append(r_piece)
+                                completion_tokens += 1
+                                yield {"type": "reasoning_delta", "delta": r_piece}
+
+                            c_piece = delta.get("content") or ""
+                            if c_piece:
+                                if "<think>" in c_piece:
+                                    in_think_tag = True
+                                    c_piece = c_piece.replace("<think>", "")
+                                if "</think>" in c_piece:
+                                    before, after = c_piece.split("</think>", 1)
+                                    if before:
+                                        reasoning_buf.append(before)
+                                        yield {"type": "reasoning_delta", "delta": before}
+                                    in_think_tag = False
+                                    c_piece = after
+                                if c_piece:
+                                    if in_think_tag:
+                                        reasoning_buf.append(c_piece)
+                                        yield {"type": "reasoning_delta", "delta": c_piece}
+                                    else:
+                                        content_buf.append(c_piece)
+                                        yield {"type": "content_delta", "delta": c_piece}
+                    break
+                except _ModelLoading:
+                    yield {"type": "status", "message": f"{backend_label} is loading the model..."}
                     if cancel_event and cancel_event.is_set():
                         yield {"type": "cancelled"}
                         return
-                    if cancel_event is not None:
-                        read_task = asyncio.create_task(resp.content.readline())
-                        cancel_task = asyncio.create_task(cancel_event.wait())
-                        done_tasks, pending_tasks = await asyncio.wait(
-                            {read_task, cancel_task},
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        for pt in pending_tasks:
-                            pt.cancel()
-                            try:
-                                await pt
-                            except asyncio.CancelledError:
-                                pass
-                        if cancel_task in done_tasks:
-                            yield {"type": "cancelled"}
-                            return
-                        raw_line = read_task.result()
-                    else:
-                        raw_line = await resp.content.readline()
-                    if not raw_line:
-                        break
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    if line.startswith(":"):
-                        yield {"type": "status", "message": line.lstrip(": ").strip()}
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-
-                    if "error" in chunk:
-                        err_obj = chunk["error"]
-                        msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
-                        raise RuntimeError(f"LLM stream error: {msg}")
-
-                    usage = chunk.get("usage")
-                    if isinstance(usage, dict):
-                        completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
-                        prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
-
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-
-                    r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
-                    if r_piece:
-                        reasoning_buf.append(r_piece)
-                        completion_tokens += 1
-                        yield {"type": "reasoning_delta", "delta": r_piece}
-
-                    c_piece = delta.get("content") or ""
-                    if c_piece:
-                        if "<think>" in c_piece:
-                            in_think_tag = True
-                            c_piece = c_piece.replace("<think>", "")
-                        if "</think>" in c_piece:
-                            before, after = c_piece.split("</think>", 1)
-                            if before:
-                                reasoning_buf.append(before)
-                                yield {"type": "reasoning_delta", "delta": before}
-                            in_think_tag = False
-                            c_piece = after
-                        if c_piece:
-                            if in_think_tag:
-                                reasoning_buf.append(c_piece)
-                                yield {"type": "reasoning_delta", "delta": c_piece}
-                            else:
-                                content_buf.append(c_piece)
-                                yield {"type": "content_delta", "delta": c_piece}
+                    await asyncio.sleep(2.0)
 
         elapsed = max(0.05, time.monotonic() - t0)
         full_content = "".join(content_buf)
@@ -1256,7 +1517,8 @@ class VisionLLMClient:
                 parsed_dict = {
                     "modality": "image",
                     "adapter": "minimax_h3_image",
-                    "mode": parsed_h3img.mode,
+                    "mode": (str(default_mode).upper() if str(default_mode).upper() in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF")
+                             else parsed_h3img.mode),
                     "aspect_ratio": parsed_h3img.aspect_ratio,
                     "enhanced_prompt": parsed_h3img.enhanced_prompt,
                     "guide": guide_kind,
@@ -1271,7 +1533,7 @@ class VisionLLMClient:
                 parsed_dict = {
                     "modality": "image",
                     "adapter": "krea2_turbo_kredit",
-                    "mode": parsed_k2.mode,
+                    "mode": default_mode if default_mode in ("KREA2_T2I", "KREA2_EDIT") else parsed_k2.mode,
                     "edit_profile": parsed_k2.edit_profile,
                     "aspect_ratio": parsed_k2.aspect_ratio,
                     "enhanced_prompt": parsed_k2.enhanced_prompt,
@@ -1284,9 +1546,11 @@ class VisionLLMClient:
                 default_duration=default_duration,
                 default_aspect_ratio=default_aspect_ratio,
             )
+            # The UI's mode is authoritative: the LLM only echoes it, it never picks one.
+            user_mode = str(default_mode or "").upper()
             parsed_dict = {
                 "modality": "video",
-                "mode": parsed.mode,
+                "mode": user_mode if user_mode in ("T2VA", "I2VA", "L2VA", "REF2VA") else parsed.mode,
                 "duration": parsed.duration,
                 "aspect_ratio": parsed.aspect_ratio,
                 "enhanced_prompt": parsed.enhanced_prompt,
@@ -1305,8 +1569,27 @@ class VisionLLMClient:
                 "total_tokens": prompt_tokens + completion_tokens,
                 "elapsed_s": round(elapsed, 2),
                 "tok_per_s": round(completion_tokens / elapsed, 1),
+                **_server_timing_metrics(server_timings),
             },
         }
+
+
+def _server_timing_metrics(t: dict[str, Any] | None) -> dict[str, Any]:
+    """llama-server's own timings: decode/prefill speed and speculative acceptance."""
+    if not isinstance(t, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for src, dst in (("predicted_per_second", "decode_tok_per_s"), ("prompt_per_second", "prefill_tok_per_s"),
+                     ("prompt_n", "prefill_tokens"), ("cache_n", "cached_prompt_tokens")):
+        val = t.get(src)
+        if isinstance(val, (int, float)):
+            out[dst] = round(float(val), 1) if isinstance(val, float) else int(val)
+    d_n, d_ok = t.get("draft_n"), t.get("draft_n_accepted")
+    if isinstance(d_n, int) and d_n > 0 and isinstance(d_ok, int):
+        out["draft_tokens"] = d_n
+        out["draft_accepted"] = d_ok
+        out["draft_accept_rate"] = round(d_ok / d_n, 3)
+    return out
 
 
 def load_vision_llm(config: LLMConfig, berth: BerthClient) -> VisionLLMClient:

@@ -70,7 +70,7 @@ def vae_encode_cached(vae, recipe, pixels_fn, enabled: bool = True, label: str =
     if enabled and recipe is not None:
         z = cache_get(vae, recipe)
         if z is not None:
-            from .cf_log import cf_log
+            from .log import cf_log
             cf_log(f"[{label}] VAE encode cache hit {tuple(z.shape)}: resize + encode skipped.")
             return z
     z = vae.encode(pixels_fn())

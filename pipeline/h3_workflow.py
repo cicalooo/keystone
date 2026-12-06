@@ -8,6 +8,8 @@ from typing import Any
 from .config import (
     ATTENTION_PRESETS,
     CACHE_PRESETS,
+    LEGACY_ATTENTION_PRESETS,
+    normalize_attention_preset,
     H3_ASPECT_RATIOS,
     H3GenerationRequest,
     PipelineConfig,
@@ -61,103 +63,99 @@ def _normalize_lora_rows(raw_loras: list[dict[str, Any]] | None) -> list[dict[st
 def _sol_sparse_available() -> bool:
     """True when the compiled Kitchen sol_attn kernels can run on this host.
 
-    Unknown/probe failure returns True: the CurveAttn node re-probes at apply
-    time and falls back to dense per call, so the builder only steps down to
-    dense_kitchen on a definitive False.
+    Probed after ``comfy.quant_ops`` when ComfyUI is importable, because ComfyUI
+    disables Kitchen's CUDA backend on PyTorch builds older than cu130 (and the
+    sparse kernels with it). Unknown/probe failure returns True: the CurveAttn
+    node re-probes at apply time and falls back to dense per call, so the
+    builder only steps down to h3_dense on a definitive False.
     """
     try:
         import comfy_kitchen as ck
     except Exception:
         return True
     try:
+        import torch
+
+        cuda = getattr(torch.version, "cuda", None)
+        if cuda and not getattr(torch.version, "hip", None):
+            if tuple(int(x) for x in str(cuda).split(".")[:1]) < (13,):
+                return False
+    except Exception:
+        pass
+    try:
         return bool(ck.sol_attn_is_available())
     except Exception:
         return True
+
+
+_CURVE_OVERRIDE_KEYS = (
+    "keep_percent", "keep_percent_end", "tau", "tau_end", "qkv_mode", "dense_steps",
+    "dense_last_steps", "min_tokens", "protect_audio", "protect_prefix", "dense_backend",
+    "start_percent", "end_percent", "extra_tokens", "tail",
+)
+
+
+def _estimate_h3_tokens(frames: int, megapixels: float, aspect_w: float, aspect_h: float, multiple: int = 32) -> int:
+    """Target-video DiT tokens: H3 packs 17k+5 frames into 5k+2 latent frames, 32 px per token."""
+    k = max(0, (int(frames) - 5) // 17)
+    latent_t = 5 * k + 2
+    ratio = max(1e-6, float(aspect_w) / max(1e-6, float(aspect_h)))
+    w = math.sqrt(max(0.01, float(megapixels)) * 1_000_000.0 * ratio)
+    h = w / ratio
+    mult = max(16, int(multiple or 32))
+    w_px = max(mult, int(w // mult) * mult)
+    h_px = max(mult, int(h // mult) * mult)
+    return latent_t * (h_px // 32) * (w_px // 32)
+
+
+def _native_qkv_token_budget(vram_gib: float) -> int:
+    """Largest sequence that keeps full QKV resident without crowding a W6A8 DiT.
+
+    Native QKV skips chunked Sol's first-step statistics pass (~25 ms per layer at
+    14k tokens on an RTX 3090) at the cost of ~3 x tokens x 14 KiB of VRAM.
+    """
+    if vram_gib <= 17.0:
+        return 0
+    if vram_gib <= 25.0:
+        return 16384
+    if vram_gib <= 33.0:
+        return 32768
+    return 65536
 
 
 def _resolve_attention_preset(
     req: H3GenerationRequest,
     config: PipelineConfig,
     megapixels: float,
+    *,
+    est_tokens: int = 0,
 ) -> tuple[str, dict[str, Any], list[str]]:
     notes: list[str] = []
-    key = req.attention_preset or config.attention.preset
-    if key not in ATTENTION_PRESETS:
-        notes.append(f"Unknown attention preset '{key}', falling back to curveattn_vsa_chunked.")
-        key = "curveattn_vsa_chunked"
+    raw_key = req.attention_preset or config.attention.preset
+    key = normalize_attention_preset(raw_key)
+    if raw_key and raw_key != key:
+        if raw_key in ATTENTION_PRESETS or raw_key in LEGACY_ATTENTION_PRESETS:
+            notes.append(f"Attention preset '{raw_key}' was retired; using '{key}'.")
+        else:
+            notes.append(f"Unknown attention preset '{raw_key}', falling back to '{key}'.")
 
     preset = dict(ATTENTION_PRESETS[key])
-    if key == config.attention.preset:
-        ac = config.attention
-        if preset["backend"] == "curveattn":
-            preset["keep_percent"] = float(ac.keep_percent)
-            preset["keep_percent_end"] = float(ac.keep_percent_end)
-            preset["tau"] = float(ac.tau)
-            preset["tau_end"] = float(ac.tau_end)
-            preset["qkv_mode"] = str(ac.qkv_mode)
-            preset["dense_steps"] = str(ac.dense_steps)
-            preset["dense_last_steps"] = int(ac.dense_last_steps)
-            preset["min_tokens"] = int(ac.min_tokens)
-            preset["protect_audio"] = bool(ac.protect_audio)
-            preset["protect_prefix"] = bool(ac.protect_prefix)
-            preset["dense_backend"] = str(ac.dense_backend)
-            preset["reblock_summary"] = str(ac.reblock_summary)
-            preset["reblock_updates"] = int(ac.reblock_updates)
-            preset["reblock_refresh"] = int(ac.reblock_refresh)
-        elif preset["backend"] == "smallbig":
-            preset["profile"] = str(ac.smallbig_profile)
-            preset["sparsity_ratio"] = float(ac.smallbig_sparsity_ratio)
-            preset["protect"] = str(ac.smallbig_protect)
-            preset["stream_qkv"] = bool(ac.smallbig_stream_qkv)
-            preset["dense_steps"] = str(ac.dense_steps)
-            preset["dense_last_steps"] = int(ac.dense_last_steps)
-
-    ov = req.attention_overrides or {}
     if preset["backend"] == "curveattn":
-        curve_keys = {
-            "keep_percent", "keep_percent_end", "tau", "tau_end", "qkv_mode",
-            "dense_steps", "dense_last_steps", "min_tokens", "protect_audio",
-            "protect_prefix", "dense_backend", "reblock_summary", "reblock_updates",
-            "reblock_refresh", "start_percent", "end_percent", "extra_tokens", "tail",
-        }
-        for k, v in ov.items():
-            if v is not None and k in curve_keys:
+        if key == config.attention.preset:
+            ac = config.attention
+            for k in _CURVE_OVERRIDE_KEYS:
+                if hasattr(ac, k):
+                    preset[k] = getattr(ac, k)
+        for k, v in (req.attention_overrides or {}).items():
+            if v is not None and k in _CURVE_OVERRIDE_KEYS:
                 preset[k] = v
-    elif preset["backend"] == "smallbig":
-        smallbig_map = {
-            "smallbig_profile": "profile",
-            "smallbig_sparsity_ratio": "sparsity_ratio",
-            "smallbig_protect": "protect",
-            "smallbig_stream_qkv": "stream_qkv",
-        }
-        sb_keys = {"profile", "sparsity_ratio", "protect", "stream_qkv", "min_seq_len", "dense_steps", "dense_last_steps"}
-        for k, v in ov.items():
-            if v is None:
-                continue
-            mapped = smallbig_map.get(k, k)
-            if mapped in sb_keys:
-                preset[mapped] = v
 
-    guard_on = req.auto_vram_guard and config.attention.auto_vram_guard
-    if guard_on and key == "curveattn_reblock_pooled":
-        hw = config.hardware
-        max_mp = float(hw.vram_guard_max_mp)
-        max_dur = float(hw.vram_guard_max_duration)
-        if req.duration > max_dur or megapixels > max_mp or (float(hw.vram_gib) <= 24.5 and len(req.ref_videos) >= 2):
-            hw_label = hw.gpu_name or f"{float(hw.vram_gib):.0f} GiB GPU"
-            notes.append(
-                f"VRAM guard ({hw_label}) stepped down Keystone Reblock -> Keystone VSA (chunked QKV) "
-                f"for duration={req.duration}s, mp={megapixels:.2f}, ref_videos={len(req.ref_videos)}."
-            )
-            key = "curveattn_vsa_chunked"
-            preset = dict(ATTENTION_PRESETS[key])
     if preset["backend"] == "curveattn" and not _sol_sparse_available():
         notes.append(
-            "Comfy Kitchen sol_attn is not available on this GPU "
-            "(needs sm_80+ CUDA or WMMA HIP); stepped down "
-            f"{key} -> dense_kitchen (dense reference attention)."
+            "Comfy Kitchen sol_attn is not available (needs PyTorch cu130+ and an sm_80+ "
+            f"CUDA GPU, or WMMA HIP); stepped down {key} -> h3_dense (Kitchen INT8 dense)."
         )
-        key = "dense_kitchen"
+        key = "h3_dense"
         preset = dict(ATTENTION_PRESETS[key])
 
     if preset["backend"] == "curveattn":
@@ -169,32 +167,31 @@ def _resolve_attention_preset(
         preset["tau_end"] = -1.0 if te < 0.0 else _clamp(te, 0.0, 4.0)
         preset["min_tokens"] = max(0, min(1 << 20, int(preset.get("min_tokens", 12288))))
         preset["dense_last_steps"] = max(0, min(16, int(preset.get("dense_last_steps", 0))))
-        if preset.get("qkv_mode") not in ("native", "owned_bf16", "chunked"):
-            preset["qkv_mode"] = "chunked"
+        preset["dense_steps"] = str(preset.get("dense_steps", "1") or "")
+        if preset.get("qkv_mode") not in ("auto", "native", "owned_bf16", "chunked"):
+            preset["qkv_mode"] = "auto"
+        if preset["qkv_mode"] == "auto":
+            budget = _native_qkv_token_budget(float(config.hardware.vram_gib))
+            fits = 0 < est_tokens <= budget and not req.ref_videos
+            preset["qkv_mode"] = "native" if fits else "chunked"
         if preset.get("dense_backend") not in ("comfy_kitchen_int8", "pytorch"):
             preset["dense_backend"] = "comfy_kitchen_int8"
-        if preset.get("selection") == "reblock":
-            preset["qkv_mode"] = "native"
-            if preset.get("reblock_summary") not in ("pooled", "reweighted", "off"):
-                preset["reblock_summary"] = "pooled"
-            preset["reblock_updates"] = max(0, min(4, int(preset.get("reblock_updates", 1))))
-            preset["reblock_refresh"] = max(1, min(8, int(preset.get("reblock_refresh", 2))))
-    elif preset["backend"] == "smallbig":
-        if preset.get("profile") not in ("Turbo", "Protected"):
-            preset["profile"] = "Turbo"
-        preset["sparsity_ratio"] = _clamp(preset.get("sparsity_ratio", 0.85), 0.0, 0.95)
-        if preset["profile"] == "Turbo":
-            preset["protect"] = "Off"
-        elif preset.get("protect") not in ("Off", "Lang + audio", "Full"):
-            preset["protect"] = "Lang + audio"
-        preset["min_seq_len"] = max(0, min(1 << 20, int(preset.get("min_seq_len", 12228))))
-        preset["dense_last_steps"] = max(0, min(8, int(preset.get("dense_last_steps", 0))))
-        sb_db = str(preset.get("dense_backend", "comfy_kitchen"))
-        if sb_db == "comfy_kitchen_int8":
-            sb_db = "comfy_kitchen"
-        if sb_db not in ("comfy_kitchen", "pytorch", "auto"):
-            sb_db = "comfy_kitchen"
-        preset["dense_backend"] = sb_db
+        # VRAM guard: long or large clips (or several ref videos on <=24 GiB) always stream QKV.
+        guard_on = req.auto_vram_guard and config.attention.auto_vram_guard
+        if guard_on and preset["qkv_mode"] != "chunked":
+            hw = config.hardware
+            heavy = (
+                req.duration > float(hw.vram_guard_max_duration)
+                or megapixels > float(hw.vram_guard_max_mp)
+                or (float(hw.vram_gib) <= 24.5 and len(req.ref_videos) >= 2)
+            )
+            if heavy:
+                notes.append(
+                    f"VRAM guard ({hw.gpu_name or f'{float(hw.vram_gib):.0f} GiB GPU'}) switched QKV "
+                    f"{preset['qkv_mode']} -> chunked for duration={req.duration}s, mp={megapixels:.2f}, "
+                    f"ref_videos={len(req.ref_videos)}."
+                )
+                preset["qkv_mode"] = "chunked"
 
     return key, preset, notes
 
@@ -206,8 +203,7 @@ def _wire_attention_patch(
     *,
     disable_fp16_accum: bool = True,
 ) -> list[Any]:
-    backend = preset["backend"]
-    if backend == "curveattn":
+    if preset["backend"] == "curveattn":
         sel = preset["selection"]
         inputs: dict[str, Any] = {
             "model": model_ref,
@@ -226,13 +222,9 @@ def _wire_attention_patch(
             "qkv_mode": str(preset.get("qkv_mode", "chunked")),
             "verbose": False,
         }
-        if sel == "reblock":
-            inputs["selection.keep_percent"] = float(preset.get("keep_percent", 20.0))
-            inputs["selection.keep_percent_end"] = float(preset.get("keep_percent_end", -1.0))
-            inputs["selection.reblock_summary"] = str(preset.get("reblock_summary", "pooled"))
-            inputs["selection.reblock_updates"] = int(preset.get("reblock_updates", 1))
-            inputs["selection.reblock_refresh"] = int(preset.get("reblock_refresh", 2))
-            inputs["qkv_mode"] = "native"
+        if sel == "auto":
+            inputs["selection.tau"] = float(preset.get("tau", 1.3))
+            inputs["selection.keep_percent"] = float(preset.get("keep_percent", 10.0))
         elif sel in ("vsa", "sla"):
             inputs["selection.keep_percent"] = float(preset.get("keep_percent", 10.0 if sel == "vsa" else 20.0))
             inputs["selection.keep_percent_end"] = float(preset.get("keep_percent_end", -1.0))
@@ -242,30 +234,10 @@ def _wire_attention_patch(
         nid = g.add("KeystoneCurveAttnSparse", inputs, title=f"Keystone Sparse Attention ({sel})")
         return [nid, 0]
 
-    if backend == "smallbig":
-        nid = g.add(
-            "KeystoneSmallBigAttention",
-            {
-                "model": model_ref,
-                "profile": str(preset.get("profile", "Turbo")),
-                "sparsity_ratio": float(preset.get("sparsity_ratio", 0.85)),
-                "protect": str(preset.get("protect", "Off")),
-                "stream_qkv": bool(preset.get("stream_qkv", True)),
-                "min_seq_len": int(preset.get("min_seq_len", 12228)),
-                "dense_steps": str(preset.get("dense_steps", "")),
-                "dense_last_steps": int(preset.get("dense_last_steps", 0)),
-                "dense_backend": str(preset.get("dense_backend", "comfy_kitchen")),
-                "disable_fp16_accum": bool(disable_fp16_accum),
-                "enabled": True,
-            },
-            title=f"Keystone SmallBig Attention ({preset.get('profile', 'Turbo')})",
-        )
-        return [nid, 0]
-
     nid = g.add(
         "ModelAttentionBackend",
         {"model": model_ref, "attention": str(preset.get("attention", "comfy kitchen attention"))},
-        title="ModelAttentionBackend (Dense Kitchen)",
+        title="ModelAttentionBackend (Kitchen INT8 dense)",
     )
     return [nid, 0]
 
@@ -303,7 +275,10 @@ def build_h3_workflow(
     if snap_mode not in ("nearest", "down", "up"):
         snap_mode = "nearest"
     snapped_frames, actual_duration_s = snap_h3_duration(req.duration, snap_mode)
-    attn_key, attn_preset, notes = _resolve_attention_preset(req, config, megapixels)
+    attn_key, attn_preset, notes = _resolve_attention_preset(
+        req, config, megapixels,
+        est_tokens=_estimate_h3_tokens(snapped_frames, megapixels, ar_w, ar_h, int(cf.multiple or 32)),
+    )
 
     # 1. Load MiniMax H3 diffusion model via KeystoneDiffusionModelLoader
     unet_id = g.add(
@@ -522,7 +497,7 @@ def build_h3_workflow(
     mode_upper = req.mode.upper()
 
     # 8. Conditioning & AV Latent
-    if mode_upper == "I2VA" and img_node_refs and not vid_node_refs and not aud_node_refs:
+    if mode_upper in ("I2VA", "L2VA") and img_node_refs and not vid_node_refs and not aud_node_refs:
         i2v_inputs: dict[str, Any] = {
             "clip": [clip_id, 0],
             "vae": [v_vae_id, 0],
@@ -530,15 +505,17 @@ def build_h3_workflow(
             "width": width_ref,
             "height": height_ref,
             "length": length_val,
-            "first_frame": img_node_refs[0],
         }
-        if len(img_node_refs) >= 2:
-            i2v_inputs["last_frame"] = img_node_refs[1]
-        ref_gen_id = g.add(
-            "MiniMaxH3ImageToVideo",
-            i2v_inputs,
-            title="MiniMax H3 I2VA (First/Last Frame)",
-        )
+        if mode_upper == "L2VA":
+            # Last-frame anchor: <Picture 1> is where the video lands.
+            i2v_inputs["last_frame"] = img_node_refs[0]
+            title = "MiniMax H3 L2VA (Last Frame)"
+        else:
+            i2v_inputs["first_frame"] = img_node_refs[0]
+            if len(img_node_refs) >= 2:
+                i2v_inputs["last_frame"] = img_node_refs[1]
+            title = "MiniMax H3 I2VA (First/Last Frame)"
+        ref_gen_id = g.add("MiniMaxH3ImageToVideo", i2v_inputs, title=title)
     elif has_refs:
         use_vid_own_audio = bool(req.use_video_audio) if vid_node_refs else False
         enc_inputs: dict[str, Any] = {
@@ -615,33 +592,6 @@ def build_h3_workflow(
 
     pos_ref: list[Any] = [ref_gen_id, 0]
     latent_ref: list[Any] = [ref_gen_id, 1]
-
-    # 9. Optional V2V Motion/Camera Guide via KeystoneH3AddGuide
-    if mode_upper == "V2V_GUIDE" and vid_node_refs:
-        guide_mode = str(req.guide_mode or cf.guide_mode or "keyframes")
-        if guide_mode not in ("keyframes", "clip"):
-            guide_mode = "keyframes"
-        guide_stride = max(1, min(600, int(req.guide_stride if req.guide_stride is not None else cf.guide_stride)))
-        guide_id = g.add(
-            "KeystoneH3AddGuide",
-            {
-                "positive": pos_ref,
-                "latent": latent_ref,
-                "vae": [v_vae_id, 0],
-                "video": vid_node_refs[0],
-                "mode": guide_mode,
-                "stride": guide_stride,
-                "start_frame": 0,
-                "end_frame": -1,
-                "clip_max_frames": 0,
-                "video_fps": 0.0,
-                "guide_audio": bool(req.guide_audio),
-                "audio_vae": [a_vae_id, 0],
-            },
-            title="Keystone Add Guide (Keyframes)",
-        )
-        pos_ref = [guide_id, 0]
-        latent_ref = [guide_id, 1]
 
     # 10. Guider + SamplerCustomAdvanced
     neg_id = g.add("ConditioningZeroOut", {"conditioning": pos_ref}, title="Negative (ZeroOut)")

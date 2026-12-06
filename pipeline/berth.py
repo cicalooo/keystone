@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -14,6 +16,8 @@ from typing import Any
 
 import aiohttp
 
+from .gguf_meta import speculation_args
+from .ninfer_meta import NINFER_SPEC_MODES, find_ngram_table, inspect_ninfer, ninfer_speculation_args
 from .config import (
     BerthConfig,
     GIB,
@@ -125,6 +129,32 @@ def _toml_str_list(items: list[str]) -> str:
     return "[\n" + ",\n".join(f"  {_toml_str(x)}" for x in items) + "\n]"
 
 
+_HELP_CACHE: dict[tuple[str, float], str] = {}
+
+
+def llama_server_supports(llama_bin: str, token: str) -> bool:
+    """True when ``llama-server --help`` mentions ``token`` (cached per binary + mtime)."""
+    return binary_supports(llama_bin, token)
+
+
+def binary_supports(binary: str, token: str) -> bool:
+    """True when ``<binary> --help`` mentions ``token`` (cached per resolved binary + mtime)."""
+    path = shutil.which(binary) or binary
+    try:
+        key = (str(Path(path).resolve()), Path(path).stat().st_mtime)
+    except OSError:
+        return False
+    text = _HELP_CACHE.get(key)
+    if text is None:
+        try:
+            res = subprocess.run([path, "--help"], capture_output=True, text=True, timeout=30)
+            text = (res.stdout or "") + (res.stderr or "")
+        except (OSError, subprocess.SubprocessError):
+            text = ""
+        _HELP_CACHE[key] = text
+    return token in text
+
+
 def build_llama_server_command(llm: LLMConfig) -> list[str]:
     llama_bin = (
         resolve_binary(llm.llama_server_bin, (str(Path.home() / ".local" / "bin" / "llama-server"), "llama-server"))
@@ -163,6 +193,15 @@ def build_llama_server_command(llm: LLMConfig) -> list[str]:
             cmd += ["--no-mmproj-offload"]
     if llm.cpu_embed:
         cmd += ["-ot", r"token_embd\.weight=CPU"]
+    spec_args, spec_report = speculation_args(
+        llm.model_path, getattr(llm, "speculation", "auto"), int(getattr(llm, "spec_draft_n_max", 0) or 0))
+    if spec_args and spec_report.get("type", "").startswith("draft-") and not llama_server_supports(llama_bin, spec_report["type"]):
+        LOGGER.warning("llama-server at %s has no --spec-type %s; speculation off (update llama.cpp)",
+                       llama_bin, spec_report["type"])
+        spec_args = []
+    if spec_args:
+        LOGGER.info("llama-server speculation: %s (%s)", " ".join(spec_args), spec_report.get("detail", spec_report.get("mode")))
+    cmd += spec_args
     if llm.slot_save_path:
         Path(llm.slot_save_path).mkdir(parents=True, exist_ok=True)
         try:
@@ -171,6 +210,150 @@ def build_llama_server_command(llm: LLMConfig) -> list[str]:
             pass
         cmd += ["--slot-save-path", llm.slot_save_path]
     return cmd
+
+
+def resolve_ninfer_bin(llm: LLMConfig) -> str:
+    return (
+        resolve_binary(llm.ninfer_serve_bin, ("ninfer-serve", "/opt/ninfer/ninfer-serve", "/usr/local/bin/ninfer-serve"))
+        or ""
+    )
+
+
+def ninfer_ngram_table(llm: LLMConfig) -> str:
+    """The n-gram table this ninfer model needs: the configured one, else the one beside it."""
+    if llm.ninfer_ngram_table and Path(llm.ninfer_ngram_table).is_file():
+        return llm.ninfer_ngram_table
+    art = inspect_ninfer(llm.ninfer_model_path)
+    if not art.names_ngram_table:
+        return ""
+    return find_ngram_table(llm.ninfer_model_path)
+
+
+def ninfer_can_suspend(llm: LLMConfig) -> bool:
+    """--model-suspend applies to Qwen3.5-family artifacts only (Qwen4/Flash-Next, Gemma 4,
+    Inkling 2, DeepSeek and Flint refuse it at startup)."""
+    if not llm.ninfer_suspend:
+        return False
+    return inspect_ninfer(llm.ninfer_model_path).family == "qwen3"
+
+
+def build_ninfer_serve_command(llm: LLMConfig) -> list[str]:
+    """ninfer-serve command line. Never passes --request-log-jsonl (prompts stay private).
+
+    Every optional flag is checked against this binary's --help, so an older build keeps
+    starting (it just lacks the feature)."""
+    nbin = resolve_ninfer_bin(llm) or llm.ninfer_serve_bin or "ninfer-serve"
+    has = lambda flag: binary_supports(nbin, flag)  # noqa: E731
+    art = inspect_ninfer(llm.ninfer_model_path)
+    cmd = [
+        nbin,
+        llm.ninfer_model_path,
+        "--host", "127.0.0.1",
+        "--port", str(_port_from_url(llm.ninfer_direct_url, 8082)),
+        "--max-context", str(max(2048, int(llm.ninfer_context_length))),
+        "--max-concurrency", "1",
+        "--model-id", llm.effective_ninfer_model_id(),
+        "--kv-headroom-mib", str(max(256, int(llm.ninfer_kv_headroom_mib))),
+        "--host-cache-mib", str(max(0, int(llm.ninfer_host_cache_mib))),
+    ]
+    kv_dt = (llm.ninfer_kv_dtype or "auto").strip().lower()
+    if kv_dt and kv_dt != "auto":
+        cmd += ["--kv-dtype", kv_dt]
+    if llm.ninfer_vision and (art.has("vision") or not art.readable):
+        cmd.append("--vision")
+        res = (llm.ninfer_vision_residency or "overlay").strip().lower()
+        cmd += ["--vision-residency", res if res in ("resident", "overlay", "cpu") else "overlay"]
+        if int(llm.ninfer_vision_max_merged) >= 64:
+            cmd += ["--vision-max-merged", str(min(16384, int(llm.ninfer_vision_max_merged)))]
+        fps = float(llm.video_fps or 0)
+        if fps > 0 and abs(fps - 2.0) > 1e-6 and has("--video-fps"):
+            cmd += ["--video-fps", f"{min(8.0, fps):g}"]
+    table = ninfer_ngram_table(llm)
+    if table and has("--ngram-table"):
+        cmd += ["--ngram-table", table]
+    spec_args, _ = ninfer_speculation_args(
+        art, llm.ninfer_spec, int(llm.ninfer_draft_tokens or 0), int(llm.ninfer_ngram_draft_tokens),
+        int(llm.ninfer_lookup_ngram), llm.ninfer_draft_model)
+    if "--adaptive-mtp" in spec_args and not has("--adaptive-mtp"):
+        spec_args = [a for a in spec_args if a != "--adaptive-mtp"]
+    cmd += spec_args
+    if int(llm.ninfer_prefill_chunk or 0) > 0:
+        cmd += ["--prefill-chunk", str(int(llm.ninfer_prefill_chunk))]
+    if llm.ninfer_prefix_cache_file and has("--prefix-cache-file"):
+        pc = Path(llm.ninfer_prefix_cache_file).expanduser()
+        pc.parent.mkdir(parents=True, exist_ok=True)
+        cmd += ["--prefix-cache-file", str(pc)]
+    if ninfer_can_suspend(llm) and has("--model-suspend"):
+        cmd.append("--model-suspend")
+    if int(llm.ninfer_stats_port or 0) > 0:
+        cmd += ["--stats-port", str(int(llm.ninfer_stats_port))]
+    return cmd
+
+
+# LLMConfig fields baked into the ninfer-serve command line (a change restarts the engine).
+NINFER_LAUNCH_KEYS = (
+    "ninfer_serve_bin", "ninfer_model_path", "ninfer_model_id", "ninfer_ngram_table", "ninfer_context_length",
+    "ninfer_kv_dtype", "ninfer_vision", "ninfer_vision_residency", "ninfer_vision_max_merged",
+    "ninfer_kv_headroom_mib", "ninfer_host_cache_mib", "ninfer_spec", "ninfer_draft_tokens",
+    "ninfer_ngram_draft_tokens", "ninfer_lookup_ngram", "ninfer_draft_model", "ninfer_prefill_chunk",
+    "ninfer_suspend", "ninfer_stats_port",
+)
+_NINFER_KV_DTYPES = ("auto", "bf16", "int8", "fp8", "rk8v4", "rk4v4", "rk4v4-e8", "k8v4", "nvfp4")
+
+
+def apply_ninfer_settings(llm: LLMConfig, body: dict[str, Any]) -> None:
+    """Validated ninfer_* settings from an apply request body (unknown keys ignored)."""
+    def _int(key: str, lo: int, hi: int) -> None:
+        if body.get(key) is not None:
+            try:
+                setattr(llm, key, max(lo, min(hi, int(body[key]))))
+            except (TypeError, ValueError):
+                pass
+
+    for key in ("ninfer_model_path", "ninfer_ngram_table", "ninfer_draft_model", "ninfer_model_id"):
+        if body.get(key) is not None:
+            setattr(llm, key, str(body[key]).strip())
+    if body.get("ninfer_model_path") and not body.get("ninfer_model_id"):
+        llm.ninfer_model_id = ""  # derive from the new file
+    if body.get("ninfer_spec") is not None:
+        m = str(body["ninfer_spec"]).strip().lower()
+        llm.ninfer_spec = m if m in NINFER_SPEC_MODES else "auto"
+    if body.get("ninfer_kv_dtype") is not None:
+        k = str(body["ninfer_kv_dtype"]).strip().lower()
+        llm.ninfer_kv_dtype = k if k in _NINFER_KV_DTYPES else "int8"
+    if body.get("ninfer_vision_residency") is not None:
+        r = str(body["ninfer_vision_residency"]).strip().lower()
+        llm.ninfer_vision_residency = r if r in ("resident", "overlay", "cpu") else "overlay"
+    for key in ("ninfer_vision", "ninfer_suspend", "ninfer_native_video"):
+        if body.get(key) is not None:
+            setattr(llm, key, bool(body[key]))
+    _int("ninfer_context_length", 2048, 262144)
+    _int("ninfer_draft_tokens", 0, 15)
+    _int("ninfer_ngram_draft_tokens", -1, 63)
+    _int("ninfer_lookup_ngram", -1, 64)
+    _int("ninfer_prefill_chunk", 0, 16384)
+    _int("ninfer_host_cache_mib", 0, 65536)
+    _int("ninfer_kv_headroom_mib", 256, 8192)
+    _int("ninfer_vision_max_merged", 0, 16384)
+
+
+def ninfer_speculation_report(llm: LLMConfig) -> dict[str, Any]:
+    art = inspect_ninfer(llm.ninfer_model_path)
+    _, report = ninfer_speculation_args(
+        art, llm.ninfer_spec, int(llm.ninfer_draft_tokens or 0), int(llm.ninfer_ngram_draft_tokens),
+        int(llm.ninfer_lookup_ngram), llm.ninfer_draft_model)
+    report.update(components=list(art.components), source=art.source, engine="ninfer",
+                  ngram_table=ninfer_ngram_table(llm), suspend=ninfer_can_suspend(llm))
+    return report
+
+
+def ninfer_needs_mib(llm: LLMConfig, vram_gib: float = 24.0) -> int:
+    """Berth's needs_mib for ninfer: weights + KV/workspace, at most the card less 1 GiB."""
+    try:
+        w = Path(llm.ninfer_model_path).stat().st_size / (1024 ** 2)
+    except OSError:
+        w = 16000
+    return int(min(max(2048, w + 2600), vram_gib * 1024 - 1024))
 
 
 def _fmt_gb_arg(val: float) -> str:
@@ -329,11 +512,29 @@ def build_comfyui_command(config: PipelineConfig) -> list[str]:
     return cmd
 
 
+def resolve_park_limits(total_ram_gb: float | None = None) -> dict[str, float]:
+    """RAM guards for parked engines, scaled to the host.
+
+    * ``floor_gib``: Berth stops a parked engine when free RAM falls below this
+      (the OOM guard; 0 would leave the choice to the kernel's OOM killer).
+    * ``max_gib``: the most RAM one parked engine may hold; a bigger one is stopped
+      instead of parked, so a parked ComfyUI can never crowd out llama.cpp's mmap.
+    * ``pressure``: PSI memory-stall percentage above which parked engines are stopped.
+
+    64 GiB host -> floor 9.4, max 28.2; 32 GiB -> floor 8, max 8; 128 GiB -> floor 19.2, max 57.6.
+    """
+    ram = float(total_ram_gb if total_ram_gb is not None else (read_ram_telemetry().get("total_gb") or 64.0))
+    floor = round(max(8.0, ram * 0.15), 1)
+    max_park = round(max(4.0, min(ram * 0.45, ram - 24.0)), 1)
+    return {"floor_gib": floor, "max_gib": max_park, "pressure": 50.0}
+
+
 def generate_berth_toml(config: PipelineConfig) -> str:
-    """Render keystone's managed Berth configuration covering llama.cpp and ComfyUI."""
+    """Render keystone's managed Berth configuration covering llama.cpp, NInfer and ComfyUI."""
     llm = config.llm
     berth = config.berth
     gw_listen = berth.gateway_url.replace("http://", "").replace("https://", "").rstrip("/")
+    park = resolve_park_limits()
 
     lines: list[str] = [
         "# Auto-generated Berth configuration for keystone (strictly local/offline)",
@@ -348,7 +549,9 @@ def generate_berth_toml(config: PipelineConfig) -> str:
         "discover = false",
         "",
         "[park]",
-        "floor_gib = 8.0",
+        f"floor_gib = {park['floor_gib']}",
+        f"max_gib = {park['max_gib']}",
+        f"pressure = {park['pressure']}",
         "residual_max_gib = 2.0",
         'ttl = "12h"',
         "",
@@ -375,8 +578,13 @@ def generate_berth_toml(config: PipelineConfig) -> str:
             f"serves = [{_toml_str(alias)}]",
             'priority = "foreground"',
             f"needs_mib = {min(22000, w_mib)}",
-            f"prefetch = [{_toml_str(str(Path(llm.model_path).parent))}]",
         ]
+        # Prefetch exactly this model (+ projector), not its whole folder: a shared llm/
+        # directory full of GGUFs would otherwise evict the ComfyUI stack from page cache.
+        prefetch = [str(Path(llm.model_path))]
+        if llm.mmproj_path and Path(llm.mmproj_path).is_file():
+            prefetch.append(str(Path(llm.mmproj_path)))
+        lines.append(f"prefetch = [{', '.join(_toml_str(x) for x in prefetch)}]")
         if llm.slot_save_path:
             lines += [
                 f"kv_snapshots = {_toml_str(llm.slot_save_path)}",
@@ -384,7 +592,38 @@ def generate_berth_toml(config: PipelineConfig) -> str:
             ]
         lines += [f"drain_slots = {_toml_str(llm.direct_url)}", ""]
 
-    # 2. Bundled keystone ComfyUI engine
+    # 2. NInfer engine (when ninfer-serve and a .ninfer artifact are configured)
+    if resolve_ninfer_bin(llm) and llm.ninfer_model_path and Path(llm.ninfer_model_path).is_file():
+        ncmd = build_ninfer_serve_command(llm)
+        nid = llm.effective_ninfer_model_id()
+        lines += [
+            "[[engine]]",
+            f"name = {_toml_str(berth.ninfer_engine_name)}",
+            'type = "ninfer"',
+            f"url = {_toml_str(llm.ninfer_direct_url)}",
+            f"start = {_toml_str_list(ncmd)}",
+            f"serves = [{_toml_str(nid)}]",
+            'priority = "foreground"',
+            f"needs_mib = {ninfer_needs_mib(llm, float(config.hardware.vram_gib or 24.0))}",
+        ]
+        # The n-gram table (10+ GiB) is read a few rows per token (--ngram-residency disk):
+        # the page cache keeps its hot rows. Prefetching all of it would evict ComfyUI.
+        prefetch = [str(Path(llm.ninfer_model_path))]
+        lines.append(f"prefetch = [{', '.join(_toml_str(x) for x in prefetch)}]")
+        # ninfer serves llama.cpp-shaped /slots (is_processing): drain waits for idle slots.
+        lines.append(f"drain_slots = {_toml_str(llm.ninfer_direct_url)}")
+        if "--model-suspend" in ncmd:
+            # Park = ninfer's own suspend: device memory released, Engine + host caches kept;
+            # wakes in ~2 s instead of a cold load.
+            base = llm.ninfer_direct_url.rstrip("/")
+            lines += [
+                'park = "hook"',
+                f"park_url = {_toml_str(f'{base}/v1/models/{nid}/suspend')}",
+                f"resume_url = {_toml_str(f'{base}/v1/models/{nid}/resume')}",
+            ]
+        lines.append("")
+
+    # 3. Bundled keystone ComfyUI engine
     comfy_cmd = build_comfyui_command(config)
     lines += [
         "[[engine]]",
@@ -395,6 +634,9 @@ def generate_berth_toml(config: PipelineConfig) -> str:
         'priority = "foreground"',
         f"drain_comfyui = {_toml_str(config.comfy.direct_url)}",
         "keep_comfyui_up = true",
+        # Park in RAM on a drain (WARM) instead of stopping: the next render resumes in
+        # seconds. [park] floor_gib / max_gib / pressure stop it before RAM runs short.
+        'park = "hook"',
         'park_ttl = "12h"',
         "",
     ]
@@ -456,11 +698,17 @@ class BerthClient:
         self._turn_lock = asyncio.Lock()
         self._active_holder: str = "idle"
         self._managed_llm_proc: asyncio.subprocess.Process | None = None
+        self._llm_stderr_tail: deque[str] = deque(maxlen=60)
         self._managed_llm_backend: str = ""
+        self._managed_llm_suspendable: bool = False
         self._session: aiohttp.ClientSession | None = None
+        self._status_cache: tuple[float, dict[str, Any] | None] | None = None
 
     def active_llm_engine_name(self) -> str:
-        return self.config.llamacpp_engine_name
+        return self.config.ninfer_engine_name if self.llm_config.is_ninfer() else self.config.llamacpp_engine_name
+
+    def llm_engine_names(self) -> list[str]:
+        return [self.config.llamacpp_engine_name, self.config.ninfer_engine_name]
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -533,7 +781,49 @@ class BerthClient:
         return ids
 
 
-    async def query_berth_cli_status(self) -> dict[str, Any] | None:
+    STATUS_CACHE_S = 1.5
+
+    def invalidate_status_cache(self) -> None:
+        self._status_cache = None
+
+    async def wait_model_served(self, model_id: str, timeout_s: float = 10.0) -> bool | None:
+        """Block on the gateway's ``GET /v1/berth/wait?model=`` until the engine answers.
+
+        True once served, False on timeout/refusal, None when the gateway does not offer
+        the endpoint (callers fall back to polling ``/v1/models``).
+        """
+        try:
+            sess = await self._get_session()
+            async with sess.get(
+                f"{self.config.gateway_url}/v1/berth/wait",
+                params={"model": model_id},
+                headers=self.gateway_headers(),
+                timeout=aiohttp.ClientTimeout(total=max(0.5, float(timeout_s))),
+            ) as resp:
+                if resp.status == 200:
+                    return True
+                if resp.status in (400, 404, 405, 501):
+                    return None
+                return False
+        except asyncio.TimeoutError:
+            return False
+        except aiohttp.ClientConnectorError:
+            return None
+        except Exception:
+            return None
+
+    async def query_berth_cli_status(self, *, max_age_s: float | None = None) -> dict[str, Any] | None:
+        """``berth status --format json``, cached briefly: a turn and the telemetry poll
+        both ask within the same second, and each ask spawns a process."""
+        ttl = self.STATUS_CACHE_S if max_age_s is None else float(max_age_s)
+        cached = getattr(self, "_status_cache", None)
+        if cached is not None and ttl > 0 and time.monotonic() - cached[0] < ttl:
+            return cached[1]
+        status = await self._query_berth_cli_status_uncached()
+        self._status_cache = (time.monotonic(), status)
+        return status
+
+    async def _query_berth_cli_status_uncached(self) -> dict[str, Any] | None:
         berth_bin = resolve_binary(self.config.berth_bin, (str(Path.home() / ".local" / "bin" / "berth"), "berth"))
         if not berth_bin:
             return None
@@ -574,7 +864,8 @@ class BerthClient:
                 holder = first.get("engine") or first.get("as") or first.get("name") or holder
 
         active_path = Path(self.llm_config.active_model_path()) if self.llm_config.active_model_path() else Path("")
-        mmproj_path = Path(self.llm_config.mmproj_path) if self.llm_config.mmproj_path else Path("")
+        mmproj_path = (Path(self.llm_config.mmproj_path)
+                       if self.llm_config.mmproj_path and not self.llm_config.is_ninfer() else Path(""))
         w_gib = (active_path.stat().st_size / GIB) if (str(active_path) and active_path.is_file()) else 11.94
         m_gib = (mmproj_path.stat().st_size / GIB) if (str(mmproj_path) and mmproj_path.is_file()) else 0.0
         eff_card_gib = (
@@ -642,6 +933,11 @@ class BerthClient:
     def build_llama_server_command(self) -> list[str]:
         return build_llama_server_command(self.llm_config)
 
+    def build_active_llm_command(self) -> list[str]:
+        if self.llm_config.is_ninfer():
+            return build_ninfer_serve_command(self.llm_config)
+        return build_llama_server_command(self.llm_config)
+
     async def _is_direct_llm_healthy(self, url: str | None = None) -> bool:
         base = (url or self.llm_config.active_direct_url()).rstrip("/")
         try:
@@ -653,7 +949,7 @@ class BerthClient:
 
     async def stop_llm(self, engine_name: str | None = None) -> dict[str, Any]:
         """Stop/drain active LLM engine(s) via Berth gateway or managed fallback process."""
-        targets = [engine_name] if engine_name else [self.config.llamacpp_engine_name]
+        targets = [engine_name] if engine_name else self.llm_engine_names()
         stopped_any = False
         if await self.is_gateway_reachable():
             sess = await self._get_session()
@@ -680,6 +976,7 @@ class BerthClient:
         await self.stop_managed_llm()
         if self._active_holder in targets:
             self._active_holder = "idle"
+        self.invalidate_status_cache()
         if not stopped_any:
             return {"ok": True, "already_idle": True}
         min_free = min(18.0, float(self.pipeline_config.hardware.vram_gib) * 0.72)
@@ -803,10 +1100,49 @@ class BerthClient:
             "model": self.llm_config.active_model_id(),
         }
 
+    @staticmethod
+    async def _drain_stderr(proc: asyncio.subprocess.Process, tail: "deque[str]") -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    return
+                tail.append(line.decode("utf-8", errors="replace"))
+        except Exception:
+            return
+
+    async def suspend_managed_ninfer(self) -> bool:
+        """Fallback-mode park: ask our own ninfer-serve to give back its device memory
+        (--model-suspend). The Engine, host caches and retained conversations stay; the next
+        request resumes it in ~2 s. False when not applicable or refused (then stop it)."""
+        proc = self._managed_llm_proc
+        if (proc is None or proc.returncode is not None or self._managed_llm_backend != "ninfer"
+                or not getattr(self, "_managed_llm_suspendable", False)):
+            return False
+        base = self.llm_config.ninfer_direct_url.rstrip("/")
+        mid = self.llm_config.effective_ninfer_model_id()
+        try:
+            sess = await self._get_session()
+            async with sess.post(f"{base}/v1/models/{mid}/suspend", json={},
+                                 timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                body = await resp.text()
+                if resp.status == 200:
+                    LOGGER.info("ninfer suspended (device memory released)")
+                    return True
+                LOGGER.warning("ninfer suspend -> %s %s; stopping it instead", resp.status, body[:200])
+        except Exception as exc:
+            LOGGER.warning("ninfer suspend failed (%s); stopping it instead", exc)
+        return False
+
     async def stop_managed_llm(self) -> None:
         proc = self._managed_llm_proc
+        backend = self._managed_llm_backend
         self._managed_llm_proc = None
         self._managed_llm_backend = ""
+        self._managed_llm_suspendable = False
         if proc is None or proc.returncode is not None:
             return
         try:
@@ -817,7 +1153,8 @@ class BerthClient:
             except OSError:
                 pass
         try:
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            # ninfer saves its prefix-cache file on SIGTERM: give it time to finish.
+            await asyncio.wait_for(proc.wait(), timeout=15.0 if backend == "ninfer" else 2.0)
         except asyncio.TimeoutError:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -832,7 +1169,7 @@ class BerthClient:
                 pass
 
     async def _engine_holds_active_lease(self, engine_name: str) -> bool:
-        cli_status = await self.query_berth_cli_status()
+        cli_status = await self.query_berth_cli_status(max_age_s=0.5)
         if not isinstance(cli_status, dict):
             return False
         for lease in cli_status.get("leases") or []:
@@ -846,10 +1183,11 @@ class BerthClient:
         """Ensure ComfyUI is parked and llama.cpp is ready."""
         async with self._turn_lock:
             engine_name = self.active_llm_engine_name()
-            backend = "llamacpp"
+            backend = "ninfer" if self.llm_config.is_ninfer() else "llamacpp"
 
             if await self.is_gateway_reachable():
                 if not await self._engine_holds_active_lease(engine_name):
+                    self.invalidate_status_cache()
                     sess = await self._get_session()
                     try:
                         async with sess.post(
@@ -883,14 +1221,18 @@ class BerthClient:
                         f"Selected {backend} model file does not exist: {model_path!r}. "
                         "Open Folders / Model Stores to pick a valid model."
                     )
-                min_free = self.config.min_free_gib_for_llm
+                min_free = (
+                    min(self.config.min_free_gib_for_llm,
+                        ninfer_needs_mib(self.llm_config, float(self.pipeline_config.hardware.vram_gib or 24.0)) / 1024.0)
+                    if backend == "ninfer" else self.config.min_free_gib_for_llm
+                )
                 vram_check = await self.wait_vram_free(min_free)
                 if not vram_check["ok"]:
                     raise RuntimeError(
                         f"Insufficient free VRAM for {backend}: "
                         f"{vram_check['free_gb']:.2f} GiB free < {min_free:.2f} GiB required."
                     )
-                cmd = self.build_llama_server_command()
+                cmd = self.build_active_llm_command()
                 LOGGER.info("Starting fallback %s server: %s", backend, " ".join(cmd))
                 self._managed_llm_proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -899,15 +1241,23 @@ class BerthClient:
                     start_new_session=True,
                 )
                 self._managed_llm_backend = backend
-                deadline = time.monotonic() + 90.0
+                self._managed_llm_suspendable = "--model-suspend" in cmd
+                # llama-server logs heavily (video vision especially). Nothing read the pipe
+                # after startup, so once its 64 KiB buffer filled llama-server blocked on a log
+                # write and the chat froze. Drain it for the process lifetime; keep a tail.
+                tail: deque[str] = deque(maxlen=60)
+                self._llm_stderr_tail = tail
+                drain = asyncio.create_task(self._drain_stderr(self._managed_llm_proc, tail))
+                deadline = time.monotonic() + (240.0 if backend == "ninfer" else 90.0)
                 while time.monotonic() < deadline:
                     if self._managed_llm_proc.returncode is not None:
-                        err = b""
-                        if self._managed_llm_proc.stderr:
-                            err = await self._managed_llm_proc.stderr.read()
+                        try:
+                            await asyncio.wait_for(drain, timeout=2.0)
+                        except (asyncio.TimeoutError, Exception):
+                            pass
                         raise RuntimeError(
                             f"{backend} exited early ({self._managed_llm_proc.returncode}): "
-                            f"{err.decode('utf-8', errors='replace')[-1500:]}"
+                            f"{''.join(tail)[-1500:]}"
                         )
                     if await self._is_direct_llm_healthy(direct_url):
                         break
@@ -929,7 +1279,7 @@ class BerthClient:
         """Ensure LLM releases VRAM before ComfyUI starts MiniMax H3 generation."""
         async with self._turn_lock:
             if await self.is_gateway_reachable():
-                cli_status = await self.query_berth_cli_status()
+                cli_status = await self.query_berth_cli_status(max_age_s=0.5)
                 daemon_up = isinstance(cli_status, dict)
                 if not daemon_up:
                     LOGGER.error(
@@ -944,6 +1294,7 @@ class BerthClient:
                         for lease in (cli_status.get("leases") or [])
                     )
                 if not holds_lease:
+                    self.invalidate_status_cache()
                     sess = await self._get_session()
                     try:
                         async with sess.post(
@@ -962,7 +1313,8 @@ class BerthClient:
                     "berth_daemon_up": daemon_up,
                 }
 
-            await self.stop_managed_llm()
+            if not await self.suspend_managed_ninfer():
+                await self.stop_managed_llm()
             wait_res = await self.wait_vram_free(min_free_gib=18.5, timeout_s=12.0)
             self._active_holder = self.config.comfy_engine_name
             return {

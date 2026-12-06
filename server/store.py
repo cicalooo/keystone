@@ -68,7 +68,7 @@ class StudioStore:
                 preset TEXT NOT NULL DEFAULT 'auto_official',
                 h3_mode TEXT NOT NULL DEFAULT 'REF2VA',
                 unet_name TEXT NOT NULL DEFAULT '',
-                attention_preset TEXT NOT NULL DEFAULT 'curveattn_vsa_chunked',
+                attention_preset TEXT NOT NULL DEFAULT 'h3_auto',
                 cache_preset TEXT NOT NULL DEFAULT 'off',
                 ref_attachments_json TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL,
@@ -230,7 +230,7 @@ class StudioStore:
         preset: str = "auto_official",
         h3_mode: str = "REF2VA",
         unet_name: str = "",
-        attention_preset: str = "curveattn_vsa_chunked",
+        attention_preset: str = "h3_auto",
         cache_preset: str = "off",
         ref_attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:

@@ -167,31 +167,31 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
 GENERATION_PRESETS: dict[str, dict[str, Any]] = {
     "draft": {
         "label": "Draft",
-        "desc": "0.3MP · 4 steps · VSA Chunked",
+        "desc": "0.3MP · 4 steps · Sol Fast",
         "megapixels": 0.3,
         "steps": 4,
-        "attention_preset": "curveattn_vsa_chunked",
+        "attention_preset": "h3_sol_fast",
     },
     "balanced": {
         "label": "Balanced",
-        "desc": "0.4MP · 6 steps · VSA Chunked",
+        "desc": "0.4MP · 6 steps · Auto",
         "megapixels": 0.4,
         "steps": 6,
-        "attention_preset": "curveattn_vsa_chunked",
+        "attention_preset": "h3_auto",
     },
     "quality": {
         "label": "Quality",
-        "desc": "0.8MP · 10 steps · Reblock Pooled",
+        "desc": "0.8MP · 10 steps · Sol Quality",
         "megapixels": 0.8,
         "steps": 10,
-        "attention_preset": "curveattn_reblock_pooled",
+        "attention_preset": "h3_sol_quality",
     },
     "high": {
         "label": "High",
-        "desc": "1.2MP · 14 steps · Dense Kitchen",
+        "desc": "1.2MP · 14 steps · Sol Quality",
         "megapixels": 1.2,
         "steps": 14,
-        "attention_preset": "dense_kitchen",
+        "attention_preset": "h3_sol_quality",
     },
 }
 
@@ -207,31 +207,73 @@ KV_BYTES_PER_ELEM: dict[str, float] = {
     "iq4_nl": 18.0 / 32.0,
 }
 
-# Curated RTX 3090 24 GiB attention patch presets (selectable in WebUI)
+# MiniMax H3 attention presets, measured on an RTX 3090 (sm_86, torch cu130, Comfy Kitchen
+# 0.2.42) with real-width H3 layers at 5-8 s / 0.4 MP (14k-22k tokens). Per-step time relative
+# to dense PyTorch SDPA: Kitchen int8 dense -10%, VSA 10% -18%, Sol tau 1.3 -30..-40%.
+# QKV "auto" keeps QKV resident for moderate clips (skips chunked Sol's first-step stats pass)
+# and streams it in chunks for long/large/multi-ref clips (lowest VRAM). Every sparse preset
+# falls back to Kitchen int8 dense for short sequences, the protected dense step and
+# unsupported GPUs.
+DEFAULT_ATTENTION_PRESET = "h3_auto"
+
 ATTENTION_PRESETS: dict[str, dict[str, Any]] = {
-    "curveattn_reblock_pooled": {
-        "label": "Keystone Reblock (Pooled INT8) — Best Quality/Speed",
-        "short_label": "Keystone Reblock",
+    "h3_auto": {
+        "label": "Auto · RTX 3090 tuned (Sol-Attn, VSA on VSA checkpoints)",
+        "short_label": "Auto",
         "backend": "curveattn",
-        "selection": "reblock",
-        "keep_percent": 20.0,
+        "selection": "auto",
+        "tau": 1.3,
+        "tau_end": -1.0,
+        "keep_percent": 10.0,
         "keep_percent_end": -1.0,
-        "reblock_summary": "pooled",
-        "reblock_updates": 1,
-        "reblock_refresh": 2,
         "min_tokens": 12288,
         "dense_steps": "1",
         "dense_last_steps": 0,
-        "protect_audio": False,
+        "protect_audio": True,
         "protect_prefix": False,
-        "qkv_mode": "native",
+        "qkv_mode": "auto",
         "dense_backend": "comfy_kitchen_int8",
         "supports_cache": True,
-        "vram_note": "Best quality/speed on 5-8s <=0.4MP; auto-steps to VSA chunked on >10s or heavy refs.",
+        "vram_note": "Sol-Attn tau 1.3 on stock checkpoints (~1.4x faster attention steps than dense); "
+                     "VSA 10% when the checkpoint carries the VSA coarse gate.",
     },
-    "curveattn_vsa_chunked": {
-        "label": "Keystone VSA (Chunked 3090) — Fastest & Lowest VRAM",
-        "short_label": "Keystone VSA",
+    "h3_sol_quality": {
+        "label": "Sol-Attn · Quality (tau 1.0)",
+        "short_label": "Sol Quality",
+        "backend": "curveattn",
+        "selection": "sol-attn",
+        "tau": 1.0,
+        "tau_end": -1.0,
+        "min_tokens": 12288,
+        "dense_steps": "1",
+        "dense_last_steps": 0,
+        "protect_audio": True,
+        "protect_prefix": False,
+        "qkv_mode": "auto",
+        "dense_backend": "comfy_kitchen_int8",
+        "supports_cache": True,
+        "vram_note": "Routes more key blocks exactly; closest sparse result to dense, ~8% slower than Auto.",
+    },
+    "h3_sol_fast": {
+        "label": "Sol-Attn · Fast (tau 1.6, no dense step)",
+        "short_label": "Sol Fast",
+        "backend": "curveattn",
+        "selection": "sol-attn",
+        "tau": 1.6,
+        "tau_end": -1.0,
+        "min_tokens": 12288,
+        "dense_steps": "",
+        "dense_last_steps": 0,
+        "protect_audio": True,
+        "protect_prefix": False,
+        "qkv_mode": "auto",
+        "dense_backend": "comfy_kitchen_int8",
+        "supports_cache": True,
+        "vram_note": "Sparsest routing and skips the protected dense step; for drafts and long clips.",
+    },
+    "h3_vsa": {
+        "label": "VSA 10% (for VSA-distilled checkpoints)",
+        "short_label": "VSA",
         "backend": "curveattn",
         "selection": "vsa",
         "keep_percent": 10.0,
@@ -244,66 +286,36 @@ ATTENTION_PRESETS: dict[str, dict[str, Any]] = {
         "qkv_mode": "chunked",
         "dense_backend": "comfy_kitchen_int8",
         "supports_cache": True,
-        "vram_note": "4x4x4 3D cubes + 2048-tok streamed QKV; lowest peak VRAM on 24 GiB 3090.",
+        "vram_note": "4x4x4 video cubes + coarse gate. Matches FastH3-VSA; on stock checkpoints Auto is faster.",
     },
-    "curveattn_sla_chunked": {
-        "label": "Keystone SLA (Chunked) — Balanced Fixed Top-K",
-        "short_label": "Keystone SLA",
-        "backend": "curveattn",
-        "selection": "sla",
-        "keep_percent": 20.0,
-        "keep_percent_end": -1.0,
-        "min_tokens": 12288,
-        "dense_steps": "1",
-        "dense_last_steps": 0,
-        "protect_audio": True,
-        "protect_prefix": False,
-        "qkv_mode": "chunked",
-        "dense_backend": "comfy_kitchen_int8",
-        "supports_cache": True,
-        "vram_note": "80% sparse top-k with audio protection and chunked QKV.",
-    },
-    "curveattn_sol_chunked": {
-        "label": "Keystone Sol-Attn (Adaptive Tau, Chunked)",
-        "short_label": "Keystone Sol",
-        "backend": "curveattn",
-        "selection": "sol-attn",
-        "tau": 1.3,
-        "tau_end": -1.0,
-        "min_tokens": 12288,
-        "dense_steps": "1",
-        "dense_last_steps": 0,
-        "protect_audio": True,
-        "protect_prefix": False,
-        "qkv_mode": "chunked",
-        "dense_backend": "comfy_kitchen_int8",
-        "supports_cache": True,
-        "vram_note": "Adaptive tau sparsity + audio protection + chunked QKV.",
-    },
-    "smallbig_turbo": {
-        "label": "Keystone SmallBig Turbo (Streamed QKV)",
-        "short_label": "SmallBig Turbo",
-        "backend": "smallbig",
-        "profile": "Turbo",
-        "sparsity_ratio": 0.85,
-        "protect": "Off",
-        "stream_qkv": True,
-        "min_seq_len": 12228,
-        "dense_steps": "",
-        "dense_last_steps": 0,
-        "dense_backend": "comfy_kitchen",
-        "supports_cache": False,
-        "vram_note": "Turbo distill parity with streamed QKV.",
-    },
-    "dense_kitchen": {
-        "label": "Dense Comfy Kitchen Attention — Reference",
-        "short_label": "Dense Kitchen",
+    "h3_dense": {
+        "label": "Dense · Kitchen INT8 (reference)",
+        "short_label": "Dense",
         "backend": "dense",
         "attention": "comfy kitchen attention",
         "supports_cache": True,
-        "vram_note": "Zero sparsity reference path (slowest on >5s clips).",
+        "vram_note": "No sparsity. Kitchen int8 attention is ~1.3x faster than PyTorch SDPA on RTX 30xx.",
     },
 }
+
+# Older Keystone configs, saved conversations and stacks still carry these keys.
+LEGACY_ATTENTION_PRESETS: dict[str, str] = {
+    "curveattn_vsa_chunked": "h3_auto",
+    "curveattn_reblock_pooled": "h3_auto",
+    "curveattn_sla_chunked": "h3_auto",
+    "curveattn_sol_chunked": "h3_sol_quality",
+    "smallbig_turbo": "h3_auto",
+    "dense_kitchen": "h3_dense",
+}
+
+
+def normalize_attention_preset(key: Any) -> str:
+    """Map legacy/unknown attention preset keys onto the current preset set."""
+    k = str(key or "").strip()
+    if k in ATTENTION_PRESETS:
+        return k
+    return LEGACY_ATTENTION_PRESETS.get(k, DEFAULT_ATTENTION_PRESET)
+
 
 CACHE_PRESETS: dict[str, str] = {
     "off": "Off",
@@ -462,6 +474,7 @@ class BerthConfig:
     api_key_file: str = str(Path.home() / ".config" / "berth" / "api.key")
     config_file: str = str(BERTH_CONFIG_DEFAULT)
     llamacpp_engine_name: str = "keystone-llamacpp"
+    ninfer_engine_name: str = "keystone-ninfer"
     comfy_engine_name: str = "keystone-comfyui"
     min_free_gib_for_llm: float = 17.5
     vram_wait_timeout_s: float = 15.0
@@ -492,6 +505,51 @@ class LLMConfig:
     temperature: float = 0.6
     top_p: float = 0.9
     max_tokens: int = 8192
+    # Speculative decoding: auto = the model's own MTP/NextN heads when the GGUF has
+    # them (filename '-mtp' fallback), off otherwise. mtp | ngram | off override it.
+    speculation: str = "auto"
+    spec_draft_n_max: int = 0  # 0 = best for the detected heads
+
+    # ---- NInfer (second engine; backend = "ninfer") ----
+    ninfer_serve_bin: str = "ninfer-serve"
+    ninfer_direct_url: str = "http://127.0.0.1:8082"
+    ninfer_model_path: str = ""
+    ninfer_model_id: str = ""
+    # n-gram (engram) table for models that name one (Qwen4 / Flash-Next); "" = auto-pair
+    ninfer_ngram_table: str = ""
+    ninfer_context_length: int = 32768
+    # auto | bf16 | int8 | fp8 | rk8v4 | rk4v4 | rk4v4-e8 | k8v4 | nvfp4 ...
+    ninfer_kv_dtype: str = "int8"
+    ninfer_vision: bool = True
+    ninfer_vision_residency: str = "overlay"  # resident | overlay | cpu
+    ninfer_vision_max_merged: int = 4096
+    ninfer_kv_headroom_mib: int = 1024
+    ninfer_host_cache_mib: int = 4096
+    # Speculation: auto | mtp | adaptive-mtp | dflash | dflash2 | dspark | dspine | off
+    ninfer_spec: str = "auto"
+    ninfer_draft_tokens: int = 0  # 0 = best for the artifact
+    ninfer_ngram_draft_tokens: int = -1  # -1 = engine default (15 with --spec)
+    ninfer_lookup_ngram: int = -1  # -1 = engine default
+    ninfer_draft_model: str = ""  # dspine drafter artifact
+    ninfer_prefill_chunk: int = 0  # 0 = engine default; 4096 suits long prompts and video
+    # Persist the host prefix-cache tier across restarts (system prompt + guide stay warm).
+    ninfer_prefix_cache_file: str = str(Path.home() / ".cache" / "keystone" / "ninfer-prefix.cache")
+    # Suspend to host RAM instead of being stopped when ComfyUI needs the GPU.
+    ninfer_suspend: bool = True
+    ninfer_stats_port: int = 0  # 0 = off; else /v1/load progress on this port
+    # Send reference videos as native video_url (ninfer decodes + samples at video_fps);
+    # off = pre-extracted frames like llama.cpp.
+    ninfer_native_video: bool = True
+
+    def is_ninfer(self) -> bool:
+        return str(self.backend or "").lower() == "ninfer"
+
+    def effective_ninfer_model_id(self) -> str:
+        if self.ninfer_model_id and self.ninfer_model_id.strip():
+            return self.ninfer_model_id.strip()
+        if self.ninfer_model_path:
+            return Path(self.ninfer_model_path).stem.lower().replace(" ", "-")
+        return "keystone-ninfer"
 
     def effective_llamacpp_alias(self) -> str:
         if self.model_alias and self.model_alias.strip():
@@ -501,16 +559,16 @@ class LLMConfig:
         return "keystone-llamacpp"
 
     def active_model_id(self) -> str:
-        return self.effective_llamacpp_alias()
+        return self.effective_ninfer_model_id() if self.is_ninfer() else self.effective_llamacpp_alias()
 
     def active_model_path(self) -> str:
-        return self.model_path
+        return self.ninfer_model_path if self.is_ninfer() else self.model_path
 
     def active_direct_url(self) -> str:
-        return self.direct_url
+        return self.ninfer_direct_url if self.is_ninfer() else self.direct_url
 
     def active_context_length(self) -> int:
-        return int(self.context_length)
+        return int(self.ninfer_context_length if self.is_ninfer() else self.context_length)
 
 
 @dataclass
@@ -535,6 +593,10 @@ class ComfyConfig:
     cache_lru_size: int = 2
     disable_pinned_memory: str = "auto"  # auto | on | off
     vram_headroom_gb: float = 1.0
+    # Page-cache prefetch of the next engine's weights at each Berth handoff. Speeds up
+    # model loads but adds page-cache churn; max_gib caps one handoff's prefetch.
+    prefetch_weights: bool = True
+    prefetch_max_gib: float = 16.0
 
 
 @dataclass
@@ -549,34 +611,25 @@ class Keystone3090Config:
     ref_resize_filter: str = "bilinear"
     encode_cache: bool = True
     load_video_short_side: int = 480
-    guide_mode: str = "keyframes"
-    guide_stride: int = 24
     save_encoder: str = "auto"
     save_crf: float = 18.0
 
 
 @dataclass
 class AttentionConfig:
-    preset: str = "curveattn_vsa_chunked"
+    preset: str = DEFAULT_ATTENTION_PRESET
     auto_vram_guard: bool = True
     keep_percent: float = 10.0
     keep_percent_end: float = -1.0
     tau: float = 1.3
     tau_end: float = -1.0
-    qkv_mode: str = "chunked"
+    qkv_mode: str = "auto"
     dense_steps: str = "1"
     dense_last_steps: int = 0
     min_tokens: int = 12288
-    protect_audio: bool = False
+    protect_audio: bool = True
     protect_prefix: bool = False
     dense_backend: str = "comfy_kitchen_int8"
-    reblock_summary: str = "pooled"
-    reblock_updates: int = 1
-    reblock_refresh: int = 2
-    smallbig_profile: str = "Turbo"
-    smallbig_sparsity_ratio: float = 0.85
-    smallbig_protect: str = "Off"
-    smallbig_stream_qkv: bool = True
     cache_preset: str = "off"
     cache_max_mib: int = 1024
     cache_threshold: float = 0.05
@@ -786,7 +839,7 @@ class Krea2GenerationRequest:
 @dataclass
 class H3GenerationRequest:
     prompt: str
-    mode: str = "T2VA"  # T2VA | I2VA | REF2VA | V2V_GUIDE
+    mode: str = "T2VA"  # T2VA | I2VA (first[/last] frame) | L2VA (last frame) | REF2VA
     duration: float = 5.0
     h3_snap_mode: str | None = None
     aspect_ratio: str = "16:9"
@@ -815,9 +868,6 @@ class H3GenerationRequest:
     ref_videos: list[str] = field(default_factory=list)
     ref_audios: list[str] = field(default_factory=list)
     use_video_audio: bool = True
-    guide_audio: bool = False
-    guide_mode: str | None = None
-    guide_stride: int | None = None
     video_trims: dict[str, list[float]] | None = None
     loras: list[dict[str, Any]] = field(default_factory=list)
     lora_quantized_layers: str | None = None
@@ -1109,6 +1159,8 @@ def discover_local_models(
     # Scan LLM directories recursively for .gguf and mmproj
     llm_gguf_items: list[dict[str, Any]] = []
     mmproj_items: list[dict[str, Any]] = []
+    ninfer_items: list[dict[str, Any]] = []
+    ninfer_tables: list[dict[str, Any]] = []
     seen_abs: set[str] = set()
 
     for root in llm_roots:
@@ -1118,6 +1170,25 @@ def discover_local_models(
             if not p.is_file() or p.name.endswith((".part", ".tmp")):
                 continue
             suf = p.suffix.lower()
+            if suf == ".ninfer":
+                try:
+                    abs_p = str(p.resolve())
+                    if abs_p in seen_abs:
+                        continue
+                    seen_abs.add(abs_p)
+                    from .ninfer_meta import inspect_ninfer
+
+                    art = inspect_ninfer(abs_p)
+                    n_item = {
+                        "path": abs_p, "name": p.name, "rel": str(p.relative_to(root)), "dir": str(root),
+                        "size_gib": round(p.stat().st_size / GIB, 2), "kind": "ninfer",
+                        "components": list(art.components), "family": art.family,
+                        "badges": art.badges(), "source": art.source,
+                    }
+                except Exception:  # discovery is advisory
+                    continue
+                (ninfer_tables if art.is_ngram_table else ninfer_items).append(n_item)
+                continue
             if suf != ".gguf":
                 continue
             try:
@@ -1141,11 +1212,24 @@ def discover_local_models(
                 mmproj_items.append(item)
             else:
                 item["kind"] = "gguf"
+                try:
+                    from .gguf_meta import detect_speculation
+
+                    spec = detect_speculation(abs_p)
+                    item["mtp"] = spec.has_mtp
+                    item["mtp_source"] = spec.source if spec.has_mtp else ""
+                except Exception:  # detection is advisory
+                    item["mtp"] = False
                 llm_gguf_items.append(item)
 
     llama_bin = resolve_binary(
         llm_config.llama_server_bin if llm_config else "llama-server",
         (str(Path.home() / ".local" / "bin" / "llama-server"), "llama-server"),
+    )
+
+    ninfer_bin = resolve_binary(
+        llm_config.ninfer_serve_bin if llm_config else "ninfer-serve",
+        ("ninfer-serve", "/opt/ninfer/ninfer-serve", "/usr/local/bin/ninfer-serve"),
     )
 
     return {
@@ -1171,8 +1255,11 @@ def discover_local_models(
         "llm_gguf_items": llm_gguf_items,
         "mmproj_items": mmproj_items,
         "corrupted_models": corrupted,
+        "ninfer_items": ninfer_items,
+        "ninfer_ngram_tables": ninfer_tables,
         "backends": {
             "llamacpp": {"available": bool(llama_bin), "binary": llama_bin or ""},
+            "ninfer": {"available": bool(ninfer_bin), "binary": ninfer_bin or ""},
         },
     }
 
@@ -1181,9 +1268,12 @@ def _pick_existing(preferred: str, candidates: list[str], keyword: str = "") -> 
     if preferred in candidates:
         return preferred
     if keyword:
-        for c in candidates:
-            if keyword in c.lower():
-                return c
+        # FP4 checkpoints (nvfp4/mxfp4) run emulated, i.e. slowly, on pre-Blackwell GPUs such
+        # as the RTX 3090: prefer any INT8-family match first.
+        matches = [c for c in candidates if keyword in c.lower()]
+        matches.sort(key=lambda c: any(t in c.lower() for t in ("nvfp4", "mxfp4", "fp4")))
+        if matches:
+            return matches[0]
     return candidates[0] if candidates else preferred
 
 
@@ -1304,6 +1394,21 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
             cfg.h3_image.denoise = round(max(0.05, min(1.0, float(cfg.h3_image.denoise if cfg.h3_image.denoise is not None else 0.75))), 2)
         except (TypeError, ValueError):
             cfg.h3_image.denoise = 0.75
+        if cfg.attention.preset not in ATTENTION_PRESETS:
+            legacy = str(cfg.attention.preset or "")
+            cfg.attention.preset = normalize_attention_preset(legacy)
+            if legacy in LEGACY_ATTENTION_PRESETS:
+                # Legacy VSA/Reblock/SmallBig tunes do not carry over to the new presets.
+                fresh = ATTENTION_PRESETS[cfg.attention.preset]
+                for k in ("keep_percent", "keep_percent_end", "tau", "tau_end", "qkv_mode",
+                          "dense_steps", "dense_last_steps", "min_tokens", "protect_audio",
+                          "protect_prefix", "dense_backend"):
+                    if k in fresh:
+                        setattr(cfg.attention, k, fresh[k])
+        if cfg.attention.qkv_mode not in ("auto", "native", "owned_bf16", "chunked"):
+            cfg.attention.qkv_mode = "auto"
+        if cfg.attention.dense_backend not in ("comfy_kitchen_int8", "pytorch"):
+            cfg.attention.dense_backend = "comfy_kitchen_int8"
         if cfg.comfy.ram_profile not in ("auto", "conservative", "balanced", "performance", "custom"):
             cfg.comfy.ram_profile = "auto"
         if cfg.comfy.cache_mode not in ("auto", "ram", "lru", "none"):
@@ -1360,6 +1465,12 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
 
     # Auto-pick LLM GGUF / mmproj if configured path is empty or missing
     cfg.llm.model_path = _pick_existing_path(cfg.llm.model_path, discovered["llm_gguf_items"])
+    if cfg.llm.ninfer_model_path and not Path(cfg.llm.ninfer_model_path).is_file():
+        cfg.llm.ninfer_model_path = ""
+    if not cfg.llm.ninfer_model_path and discovered.get("ninfer_items"):
+        cfg.llm.ninfer_model_path = discovered["ninfer_items"][0]["path"]
+    if cfg.llm.is_ninfer() and not cfg.llm.ninfer_model_path:
+        cfg.llm.backend = "llamacpp"
     if cfg.llm.model_path and not (cfg.llm.mmproj_path and Path(cfg.llm.mmproj_path).is_file()):
         # Prefer mmproj in same directory as selected GGUF
         m_dir = str(Path(cfg.llm.model_path).parent)

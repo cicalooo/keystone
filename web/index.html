@@ -116,7 +116,7 @@
                 </button>
                 <button type="button" class="pipe-toggle-btn" id="btn-flyout-attention" data-flyout="attention" aria-haspopup="dialog" aria-expanded="false" title="Keystone Attention Patch & Residual Cache settings">
                   <span>Attention</span>
-                  <span class="pipe-sub-chip" id="patch-summary">10% · chunked</span>
+                  <span class="pipe-sub-chip" id="patch-summary">Auto</span>
                   <span class="pill-caret">▾</span>
                 </button>
                 <button type="button" class="pipe-toggle-btn" id="btn-flyout-sampling" data-flyout="sampling" aria-haspopup="dialog" aria-expanded="false" title="Quick presets, sampler, steps, CFG, MP, seed & H3 snap">
@@ -133,6 +133,9 @@
                   <span>LLM</span>
                   <span class="pipe-sub-chip" id="summary-llm">llama.cpp</span>
                   <span class="pill-caret">▾</span>
+                </button>
+                <button type="button" class="pipe-refresh-btn" id="btn-refresh-all" aria-label="Refresh models" title="Rescan model folders, hot-reload ComfyUI model lists and refresh stacks, LLMs, outputs &amp; Berth">
+                  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.34 5.66" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </button>
               </div>
 
@@ -151,7 +154,6 @@
               <div class="pipe-drawer-head">
                 <strong>Model Stacks</strong>
                 <span class="pipe-drawer-note" id="comfy-store-summary"></span>
-                <button type="button" class="mini-action" id="btn-refresh-models" title="Rescan configured model store folders">↻</button>
               </div>
 
               <div class="stack-switcher-toolbar">
@@ -177,10 +179,10 @@
                       <label class="tune-field">
                         <span>Mode</span>
                         <select id="pipe-mode">
-                          <option value="REF2VA">REF2VA</option>
-                          <option value="I2VA">I2VA</option>
-                          <option value="T2VA">T2VA</option>
-                          <option value="V2V_GUIDE">V2V_GUIDE</option>
+                          <option value="REF2VA">REF2VA · references</option>
+                          <option value="I2VA">I2VA · first frame (+ last)</option>
+                          <option value="L2VA">L2VA · last frame</option>
+                          <option value="T2VA">T2VA · text only</option>
                         </select>
                       </label>
                       <label class="tune-field tune-field-wide">
@@ -258,6 +260,7 @@
                   <span>Attention Preset</span>
                   <select id="pipe-attn"></select>
                 </label>
+                <p class="tune-hint tune-field-wide" id="pipe-attn-hint"></p>
                 <label class="tune-field tune-field-wide" title="Keystone Residual Cache preset">
                   <span>Residual Cache</span>
                   <select id="pipe-cache"></select>
@@ -267,32 +270,33 @@
               <!-- CurveAttn Controls -->
               <div class="tuning-grid" id="tuning-curveattn">
                 <label class="tune-field" id="wrap-att-keep">
-                  <span>Keep %</span>
+                  <span>VSA Keep %</span>
                   <input type="number" step="0.5" min="0.5" max="95" id="att-keep" />
                 </label>
                 <label class="tune-field" id="wrap-att-keep-end">
-                  <span>Keep % End (-1 off)</span>
+                  <span>Keep % at End <em>(−1 off)</em></span>
                   <input type="number" step="0.5" min="-1" max="95" id="att-keep-end" />
                 </label>
                 <label class="tune-field hidden" id="wrap-att-tau">
-                  <span>Tau</span>
+                  <span>Sol τ</span>
                   <input type="number" step="0.05" min="0" max="4" id="att-tau" />
                 </label>
                 <label class="tune-field hidden" id="wrap-att-tau-end">
-                  <span>Tau End (-1 off)</span>
+                  <span>τ at End <em>(−1 off)</em></span>
                   <input type="number" step="0.05" min="-1" max="4" id="att-tau-end" />
                 </label>
                 <label class="tune-field">
                   <span>QKV Mode</span>
                   <select id="att-qkv">
+                    <option value="auto">auto (native when it fits)</option>
                     <option value="chunked">chunked (lowest VRAM)</option>
-                    <option value="native">native</option>
+                    <option value="native">native (fastest first step)</option>
                     <option value="owned_bf16">owned_bf16</option>
                   </select>
                 </label>
                 <label class="tune-field">
                   <span>Dense Steps</span>
-                  <input type="text" id="att-dense-steps" placeholder="1 or 0-1 or blank" />
+                  <input type="text" id="att-dense-steps" placeholder="1, 0-1 or blank" />
                 </label>
                 <label class="tune-field">
                   <span>Dense Last</span>
@@ -309,22 +313,6 @@
                     <option value="pytorch">pytorch</option>
                   </select>
                 </label>
-                <label class="tune-field hidden" id="wrap-reblock-summary">
-                  <span>Reblock Tail</span>
-                  <select id="att-reblock-summary">
-                    <option value="pooled">pooled (fast)</option>
-                    <option value="reweighted">reweighted (slow bf16)</option>
-                    <option value="off">off</option>
-                  </select>
-                </label>
-                <label class="tune-field hidden" id="wrap-reblock-updates">
-                  <span>Center Updates</span>
-                  <input type="number" step="1" min="0" max="4" id="att-reblock-updates" />
-                </label>
-                <label class="tune-field hidden" id="wrap-reblock-refresh">
-                  <span>Plan Refresh</span>
-                  <input type="number" step="1" min="1" max="8" id="att-reblock-refresh" />
-                </label>
                 <label class="tune-check">
                   <input type="checkbox" id="att-protect-audio" />
                   Protect Audio
@@ -339,40 +327,6 @@
                 </label>
               </div>
 
-              <!-- SmallBig Controls -->
-              <div class="tuning-grid hidden" id="tuning-smallbig">
-                <label class="tune-field">
-                  <span>Profile</span>
-                  <select id="sb-profile">
-                    <option value="Turbo">Turbo</option>
-                    <option value="Protected">Protected</option>
-                  </select>
-                </label>
-                <label class="tune-field">
-                  <span>Sparsity Ratio</span>
-                  <input type="number" step="0.05" min="0" max="0.98" id="sb-sparsity" />
-                </label>
-                <label class="tune-field">
-                  <span>Protect</span>
-                  <select id="sb-protect">
-                    <option value="Off">Off</option>
-                    <option value="Lang + audio">Lang + audio</option>
-                    <option value="Full">Full</option>
-                  </select>
-                </label>
-                <label class="tune-field">
-                  <span>Dense Steps</span>
-                  <input type="text" id="sb-dense-steps" placeholder="blank for turbo" />
-                </label>
-                <label class="tune-field">
-                  <span>Dense Last</span>
-                  <input type="number" step="1" min="0" max="8" id="sb-dense-last" />
-                </label>
-                <label class="tune-check">
-                  <input type="checkbox" id="sb-stream-qkv" />
-                  Stream QKV (sol_attn_chunked)
-                </label>
-              </div>
 
               <!-- Keystone Residual Cache Controls -->
               <div class="tuning-grid tuning-sampler-row hidden" id="tuning-cache">
@@ -580,10 +534,13 @@
                 <button type="button" class="mini-action" id="btn-add-llm-dir">Browse &amp; Add LLM Folder…</button>
               </div>
 
-              <div class="seg-toggle" role="status" aria-label="LLM Backend">
-                <div class="seg-btn active" id="btn-backend-llamacpp">
+              <div class="seg-toggle" role="radiogroup" aria-label="LLM Backend">
+                <button type="button" class="seg-btn active" id="btn-backend-llamacpp" role="radio" aria-checked="true">
                   <span class="dot dot-green" id="dot-bin-llamacpp"></span> llama.cpp (GGUF)
-                </div>
+                </button>
+                <button type="button" class="seg-btn" id="btn-backend-ninfer" role="radio" aria-checked="false">
+                  <span class="dot dot-amber" id="dot-bin-ninfer"></span> NInfer (.ninfer)
+                </button>
               </div>
 
               <!-- llama.cpp Pane -->
@@ -612,6 +569,14 @@
                     <option value="none">none</option>
                   </select>
                 </label>
+                <label class="field-label">Speculative Decoding
+                  <select id="llm-spec-lc" title="auto: use the model's own MTP heads when the GGUF has them (or the filename says -mtp), otherwise off. ngram: prompt-lookup drafting, helps when the LLM rewrites a prompt it already wrote.">
+                    <option value="auto">auto (MTP when the model has it)</option>
+                    <option value="mtp">MTP (force)</option>
+                    <option value="ngram">n-gram lookup</option>
+                    <option value="off">off</option>
+                  </select>
+                </label>
                 <label class="field-label checkbox-row">
                   <input type="checkbox" id="llm-cpu-embed-lc" />
                   CPU Token Embedding Offload
@@ -619,6 +584,72 @@
                 <label class="field-label checkbox-row">
                   <input type="checkbox" id="llm-cpu-mmproj-lc" />
                   CPU Vision Encoder (--no-mmproj-offload)
+                </label>
+              </div>
+
+              <!-- NInfer Pane -->
+              <div class="form-grid hidden" id="llm-pane-ninfer">
+                <label class="field-label field-span-2">NInfer Model
+                  <select id="sel-ninfer-model"></select>
+                </label>
+                <label class="field-label field-span-2">N-gram Table (Qwen4 / Flash-Next)
+                  <select id="sel-ninfer-ngram"></select>
+                </label>
+                <div class="field-span-2 muted" id="ninfer-model-badges"></div>
+                <label class="field-label">Context Length
+                  <input type="number" step="4096" min="4096" max="262144" id="llm-ctx-ni" />
+                </label>
+                <label class="field-label">KV Cache
+                  <select id="llm-kv-ni">
+                    <option value="int8">int8</option>
+                    <option value="auto">auto</option>
+                    <option value="bf16">bf16</option>
+                    <option value="fp8">fp8</option>
+                    <option value="k8v4">k8v4</option>
+                    <option value="rk8v4">rk8v4</option>
+                    <option value="rk4v4">rk4v4</option>
+                  </select>
+                </label>
+                <label class="field-label">Thinking Strength
+                  <select id="llm-think-ni">
+                    <option value="high">high</option>
+                    <option value="medium">medium</option>
+                    <option value="low">low</option>
+                    <option value="none">none</option>
+                  </select>
+                </label>
+                <label class="field-label">Speculative Decoding
+                  <select id="llm-spec-ni" title="auto: Qwen4 gets NInfer's own MTP + context lookup; other MTP models get adaptive MTP; DFlash2-only models get DFlash2. Modes the model lacks fall back to off.">
+                    <option value="auto">auto (best for the model)</option>
+                    <option value="mtp">MTP</option>
+                    <option value="adaptive-mtp">adaptive MTP</option>
+                    <option value="dflash2">DFlash2</option>
+                    <option value="dflash">DFlash</option>
+                    <option value="dspark">DSpark</option>
+                    <option value="dspine">DSpine (drafter model)</option>
+                    <option value="off">off</option>
+                  </select>
+                </label>
+                <label class="field-label">Draft Tokens (0 = auto)
+                  <input type="number" min="0" max="15" step="1" id="llm-draft-ni" />
+                </label>
+                <label class="field-label">N-gram Copy Drafts (-1 = auto)
+                  <input type="number" min="-1" max="63" step="1" id="llm-ngram-draft-ni" />
+                </label>
+                <label class="field-label field-span-2 hidden" id="row-ninfer-drafter">DSpine Drafter (.ninfer)
+                  <select id="sel-ninfer-drafter"></select>
+                </label>
+                <label class="field-label checkbox-row">
+                  <input type="checkbox" id="llm-vision-ni" />
+                  Vision tower (images + video)
+                </label>
+                <label class="field-label checkbox-row">
+                  <input type="checkbox" id="llm-native-video-ni" />
+                  Native video (NInfer decodes + samples)
+                </label>
+                <label class="field-label checkbox-row" title="Qwen3.5-family models only: a render suspends the model to RAM instead of stopping it; the next chat wakes it in ~2 s.">
+                  <input type="checkbox" id="llm-suspend-ni" />
+                  Suspend during renders (when supported)
                 </label>
               </div>
 
@@ -757,7 +788,6 @@
         <section class="tab-panel" id="panel-output">
           <div class="comfy-toolbar">
             <span class="section-title">Rendered Outputs</span>
-            <button class="pill-btn" id="btn-refresh-outputs">↻ Refresh</button>
           </div>
           <div class="output-grid" id="output-grid"></div>
         </section>
@@ -773,7 +803,6 @@
               <div class="toolbar-actions">
                 <button class="pill-btn" id="btn-berth-park">Park ComfyUI (/free)</button>
                 <button class="pill-btn" id="btn-berth-stop-llm">Unload Active LLM</button>
-                <button class="pill-btn" id="btn-berth-refresh">↻ Refresh</button>
               </div>
             </div>
             <div class="berth-cards" id="berth-cards"></div>
@@ -799,7 +828,6 @@
                   <button type="button" class="chat-display-btn" data-hub-tab="hf">Hugging Face</button>
                   <button type="button" class="chat-display-btn" data-hub-tab="transfers">Transfers &amp; Storage</button>
                 </div>
-                <button type="button" class="pill-btn" id="btn-hub-rescan">↻ Rescan</button>
               </div>
             </div>
 
@@ -882,7 +910,6 @@
                   <strong>ComfyUI Model Store Folders</strong>
                   <div class="inline-actions">
                     <button type="button" class="mini-action" id="btn-add-comfy-dir">Browse &amp; Add Folder…</button>
-                    <button type="button" class="mini-action" id="btn-rescan-stores">↻ Rescan &amp; Hot-Reload</button>
                   </div>
                 </div>
                 <div class="dir-list" id="comfy-dirs-list"></div>
@@ -1102,6 +1129,13 @@
                 </label>
                 <label class="field-label">VRAM Headroom (GiB)
                   <input type="number" step="0.5" min="0" max="16" id="set-comfy-vram-headroom" />
+                </label>
+                <label class="field-label checkbox-row" title="Pre-load the next model's files into the page cache at each LLM/ComfyUI handoff. Faster loads, more memory churn.">
+                  <input type="checkbox" id="set-comfy-prefetch" />
+                  Prefetch weights at handoff
+                </label>
+                <label class="field-label" title="Most GiB one handoff may prefetch (also limited by keeping 25% of RAM free)">Prefetch Cap (GiB)
+                  <input type="number" step="1" min="0" max="64" id="set-comfy-prefetch-max" />
                 </label>
               </div>
               <div class="form-grid hidden" id="set-comfy-custom-grid" style="margin-top:10px;">

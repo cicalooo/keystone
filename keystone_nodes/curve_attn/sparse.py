@@ -51,7 +51,7 @@ from .vsa import (build_vsa_plan, gather_qkv, has_gate, make_vsa_gate_attention,
 
 WHO = f"{PREFIX} Sparse"
 _HEAD_DIM = 128
-SELECTIONS = ("sla", "sol-attn", "vsa", "reblock")
+SELECTIONS = ("auto", "sla", "sol-attn", "vsa", "reblock")
 DENSE_BACKENDS = ("comfy_kitchen_int8", "pytorch")
 QKV_MODES = ("native", "owned_bf16", "chunked")
 VSA_PLAN_CACHE = 4
@@ -889,6 +889,12 @@ def apply_sparse(model, *, selection="sla", keep_percent=20.0, keep_percent_end=
                  qkv_mode="native", verbose=False, reblock_summary="pooled",
                  reblock_updates=1, reblock_refresh=2):
     selection = str(selection or "sla")
+    if selection == "auto":
+        # RTX 30xx-tuned default: VSA only on checkpoints distilled for it (they carry the
+        # to_gate_compress coarse branch); everything else gets training-free Sol-Attn,
+        # which measured fastest per step and closest to dense on stock H3 weights.
+        selection = "vsa" if has_gate(require_h3(model, WHO)) else "sol-attn"
+        LOG.info("%s: auto selection -> %s", WHO, selection)
     validate_sparse(selection=selection, keep_percent=keep_percent,
                     keep_percent_end=keep_percent_end, tau=tau, tau_end=tau_end,
                     min_tokens=min_tokens, dense_last_steps=dense_last_steps,

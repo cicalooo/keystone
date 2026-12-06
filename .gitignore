@@ -1,25 +1,81 @@
-# Python & virtual environments
+# Keystone: only repository source is committed. Everything at the top level is ignored
+# unless listed below, so a working install (venv, ComfyUI checkout, models, outputs,
+# personal config, caches) can live in this folder without being pushed.
+
+# ---- Ignore everything at the top level ...
+/*
+
+# ---- ... except the repository's own source and docs
+!/.gitignore
+!/.github/
+!/LICENSE
+!/NOTICE
+!/README.md
+!/requirements.txt
+!/config.example.json
+!/deploy/
+!/keystone_nodes/
+!/pipeline/
+!/prompts/
+!/scripts/
+!/server/
+!/tests/
+!/web/
+
+# ---- Never commit, even inside the source folders
+# Python / tool caches
 __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
 .pytest_cache/
-.venv/
-venv/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+node_modules/
 
-# User local runtime config & vault/state data (never commit personal settings or keys)
+# Personal config, secrets, vault and runtime state
 config.json
-*.log
+.env
+.env.*
+*.key
+*.pem
+.keystone/
 *.db
 *.db-wal
 *.db-shm
-.keystone/
+*.sqlite
+*.sqlite3
+*.pid
+*.log
 
-# Temporary / OS files
+# Model weights, partial downloads and generated media
+*.safetensors
+*.gguf
+*.ninfer
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.part
+*.mp4
+*.webm
+*.mov
+*.wav
+*.flac
+
+# Generated per-install files
+extra_model_paths.yaml
+berth.toml
+
+# Editors, agents and OS files
+.vscode/
+.idea/
+.claude/
+*.swp
+*~
 *.tmp
 *.bak
 .DS_Store
 Thumbs.db
-
-# Un-vendored local ComfyUI checkout (cloned via scripts/setup_venv.sh)
-engine/comfyui/

@@ -1,12 +1,14 @@
 <div align="center">
   <img src="web/assets/keystone-logo-readme.svg" alt="keystone logo" width="88" height="88" />
   <h1>keystone</h1>
-  <p><strong>Local multimodal studio orchestrating <code>llama.cpp</code> Vision-Language Models, <code>berth</code> GPU leasing, and ComfyUI (MiniMax H3 Video &amp; Image, Krea 2 Turbo &amp; Kredit V3, <code>keystone_nodes</code>).</strong></p>
+  <p><strong>Local multimodal studio orchestrating <code>llama.cpp</code> or <code>NInfer</code> Vision-Language Models, <code>berth</code> GPU leasing, and ComfyUI (MiniMax H3 Video &amp; Image, Krea 2 Turbo &amp; Kredit V3, <code>keystone_nodes</code>).</strong></p>
   <p>
+    <a href="#whats-new">What's New</a> ·
     <a href="#features">Features</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#usage">Usage</a> ·
+    <a href="#llm-engines">LLM Engines</a> ·
     <a href="#defaults">Defaults</a> ·
     <a href="#troubleshooting">Troubleshooting</a> ·
     <a href="#license">License</a>
@@ -15,6 +17,15 @@
 
 ---
 
+## What's New
+
+- **Second LLM engine: NInfer.** Pick **llama.cpp (GGUF)** or **NInfer (`.ninfer`)** in **LLM Engine & Vision**. NInfer runs Qwen4-35B-A3B (vision for images *and* native video, MTP, DFlash2, n-gram table) and Qwen3.x artifacts at roughly 90–100 tok/s decode on an RTX 3090, against 10–20 tok/s for 27B dense GGUFs. Prebuilt `sm_86` binaries: [cicalooo/ninfer-linux](https://github.com/cicalooo/ninfer-linux).
+- **Automatic speculative decoding.** llama.cpp uses a model's own MTP/NextN heads when the GGUF has them (from its metadata, or a `-mtp` filename as fallback). NInfer picks the best mode for each artifact (MTP, adaptive MTP, DFlash2, DFlash, DSpark, DSpine or off), with MTP as the default. The UI shows decode / prefill tok/s and draft acceptance per turn.
+- **Faster turns and engine handoffs.** Persistent NInfer prefix cache with a per-conversation cache key; prefill progress while long or video prompts load; chat waits through model loading instead of failing; Qwen3.5-family NInfer models suspend to RAM during renders and wake in about 2 s. RAM-guarded page-cache prefetch warms the next engine's weights, and ComfyUI parks in RAM between renders.
+- **Keep Ref Audio done right.** A reference video's own soundtrack is encoded as a numbered `<Audio N>` reference and prompted per the MiniMax H3 reference guide (`fully_copy` / audio reuse), instead of being muxed.
+- **Sparse attention `h3_auto`.** VSA on checkpoints distilled for it, training-free Sol-Attn otherwise, with QKV kept resident or chunked depending on clip size and VRAM. Old preset names migrate automatically.
+- **Tooling.** `scripts/update_llama_cpp.sh` installs the latest prebuilt llama.cpp CUDA build (with `--rollback`); `scripts/bench_llm.py` measures time to first token, prefill and decode speed, and draft acceptance for either engine.
+
 ## Features
 
 - **MiniMax H3 Video + Audio**: `T2VA`, `I2VA` (first/last-frame), `REF2VA`, and `V2V_GUIDE` with 19 aspect ratios, `0.1`–`2.0 MP` sizing, `17k+5` duration snapping, video-reference trimming, **Keep Ref Audio**, LoRA stacking, and 24fps TAEHV `KeystoneLivePreview`.
@@ -22,6 +33,7 @@
 - **Krea 2 Turbo & Kredit V3 Edit**: Native ComfyUI loaders + `keystone_nodes/krea2_edit/` (`CFG 1.0`) supporting **Identity V2**, **General Edit V2**, **Identity V1.2**, and **Hybrid V2 (`0.6 + 0.6`)** LoRAs with per-profile `ref_boost`, hardened Edit LoRA auto-download/unassignment, and inline Image → Video chaining.
 - **4-Section Models Hub**: Manage **Installed** stacks & weights, **Curated Recipes** (with local weight binding), live **Hugging Face** search/repo inspection, and **Transfers & Storage** (resumable `.part` downloads, SHA-256 verification, external folder scanning).
 - **Studio UX**: Lightbox full-view modal for generations, modality-separated live previews (inline & optional PiP switching cleanly between video player and static image), reference-card aspect-ratio **Sync** (`Synced`), mouse-wheel composer pills, 8 built-in themes + **Custom…** theme modal, sidebar **Open output folder**, Settings **Open Config Path**, and **Remove Data & Reset** (resets settings & chat history without deleting models or outputs).
+- **Two Vision-LLM Engines**: llama.cpp (GGUF + mmproj) or NInfer (`.ninfer`, native image and video input), both brokered with ComfyUI through Berth GPU leases, with automatic speculative decoding and per-turn speed metrics.
 - **Hardware-Agnostic Memory & Encrypted Vault**: Automatic `ram_profile` (`--cache-ram` / `--cache-none` / `--disable-pinned-memory`), CurveAttn / VSA sparse attention presets, and AES-256-GCM SQLite vault (`secret-tool` / KWallet / GNOME Keyring) encrypting chat history, metadata, and optional `HF_TOKEN`.
 
 ## Architecture
@@ -30,17 +42,17 @@
 Web UI (web/) ──► aiohttp Server (server/app.py, :8190)
                        ├── Vault & SQLite Store (server/vault.py, server/store.py)
                        ├── HF Hub & Downloader (pipeline/hf_hub.py, server/downloads.py)
-                       ├── VLM Client (pipeline/vision_llm.py) ──► llama-server
+                       ├── VLM Client (pipeline/vision_llm.py) ──► llama-server (:8081) | ninfer-serve (:8082)
                        ├── Berth Client (pipeline/berth.py) ──► berth (:9799) & proxy (:8189)
                        └── Workflows (h3_workflow.py, h3_image_workflow.py, krea2_workflow.py)
-                               └── ComfyUI (engine/comfyui/, :8188) + keystone_nodes/ (15 nodes)
+                               └── ComfyUI (engine/comfyui/, :8188) + keystone_nodes/ (13 nodes)
 ```
 
 Runtime state (DB, vault metadata, `stacks.json`, generated `berth.toml`, `extra_model_paths.yaml`, PID files, logs) defaults to `~/.local/share/keystone/`.
 
 ## Quick Start
 
-**Prerequisites**: Linux (`x86_64`), NVIDIA CUDA (12+ GiB VRAM; 16–24+ GiB recommended) or ROCm GPU, 32+ GiB RAM, Python `3.11`–`3.13`, `ffmpeg`/`ffprobe`, `libsecret` (GNOME Keyring or KWallet), [`berth`](deploy/berth.toml.template), and [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (`llama-server` on `PATH` or `~/.local/bin/`).
+**Prerequisites**: Linux (`x86_64`), NVIDIA CUDA (12+ GiB VRAM; 16–24+ GiB recommended) or ROCm GPU, 32+ GiB RAM, Python `3.11`–`3.13`, `ffmpeg`/`ffprobe`, `libsecret` (GNOME Keyring or KWallet), [`berth`](deploy/berth.toml.template), and [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (`llama-server` on `PATH` or `~/.local/bin/`). Optional second engine: [NInfer](https://github.com/cicalooo/ninfer-linux) (`ninfer-serve` on `PATH` or `/opt/ninfer/`) for `.ninfer` artifacts (Qwen4 / Qwen3.x with vision, MTP, DFlash2), picked in **LLM Engine & Vision**.
 
 ```bash
 # Arch Linux
@@ -60,7 +72,7 @@ cd keystone
 <details>
 <summary>Optional build overrides &amp; manual <code>config.json</code> setup</summary>
 
-`scripts/setup_venv.sh` defaults to CUDA 12.8 (`https://download.pytorch.org/whl/cu128`) and pinned ComfyUI commit `7c78b5641`. Override `TORCH_INDEX_URL`, `COMFYUI_REF`, `PYTHON_BIN`, or pass `--skip-torch` / `--skip-comfyui`:
+`scripts/setup_venv.sh` picks CUDA 13.0 (`https://download.pytorch.org/whl/cu130`) on NVIDIA driver R580+ (required for Comfy Kitchen sparse/INT8 kernels) and CUDA 12.8 otherwise and pinned ComfyUI commit `7c78b5641`. Override `TORCH_INDEX_URL`, `COMFYUI_REF`, `PYTHON_BIN`, or pass `--skip-torch` / `--skip-comfyui`:
 
 ```bash
 TORCH_INDEX_URL=https://download.pytorch.org/whl/cu130 ./scripts/setup_venv.sh
@@ -81,13 +93,13 @@ engine/comfyui/models/
 ├── vae/                # MiniMax H3 Video/Audio VAEs & Qwen Image VAE (.safetensors)
 ├── vae_approx/         # TAE lightweight live-preview decoders (.safetensors)
 ├── loras/              # MiniMax H3 & Krea 2 Edit LoRAs (Identity V2 / General V2 / Identity V1.2)
-└── llm/                # Vision-Language GGUF model + matching mmproj-*.gguf
+└── llm/                # Vision-Language GGUF + mmproj-*.gguf, or .ninfer artifacts (+ n-gram table)
 ```
 
 ## Usage
 
 ```bash
-./scripts/start_stack.sh            # Starts Berth, ComfyUI, llama-server & UI at http://127.0.0.1:8190
+./scripts/start_stack.sh            # Starts Berth, ComfyUI & UI at http://127.0.0.1:8190 (the LLM starts on first chat)
 ./scripts/start_stack.sh --verbose  # Stream full ComfyUI & server logs
 
 ./scripts/stop_stack.sh             # Stop Studio UI and unload active LLM
@@ -100,6 +112,27 @@ Closing the terminal running `start_stack.sh` tears down the stack cleanly; `ber
 - **Viewers & Previews**: Click any generated image or video in chat to open the **Lightbox** viewer; live previews run inline cleanly by modality (and optional PiP in **Settings → Live Preview**).
 - **Models, Themes & Data**: Manage stacks/recipes in **Models**, customize colors in **Settings → Studio Theme → Customize…**, jump to folders via **Open output folder** / **Open Config Path**, or reset config & chat history safely with **Remove Data & Reset**.
 
+## LLM Engines
+
+Open **LLM Engine & Vision** (sidebar), choose an engine, pick the model, then **Apply & Switch LLM**.
+
+| | llama.cpp | NInfer |
+| --- | --- | --- |
+| Models | `.gguf` + `mmproj-*.gguf` | `.ninfer` v3 artifacts (vision / MTP / DFlash2 components read from the header) |
+| Binary | `llama-server` on `PATH` or `~/.local/bin/` | `ninfer-serve` on `PATH` or `/opt/ninfer/` |
+| Video input | sampled frames (`Video Vision FPS`) | native `video_url`, trimmed and downscaled by ffmpeg, sampled at the same FPS |
+| Speculation | `auto` (model MTP heads), `mtp`, `ngram`, `off` | `auto`, `mtp`, `adaptive-mtp`, `dflash2`, `dflash`, `dspark`, `dspine`, `off` |
+| During renders | stopped by Berth | suspended to RAM (Qwen3.5 family), otherwise stopped; the prefix cache file survives restarts |
+
+Qwen4 / Flash-Next artifacts need their n-gram table (for example `Qwen4-Engram-IQ4_NL.ninfer`). Put it in the same folder as the model and Keystone pairs it automatically, or choose it in the pane.
+
+```bash
+./scripts/update_llama_cpp.sh               # latest prebuilt llama.cpp (CUDA), keeps 3 builds
+./scripts/update_llama_cpp.sh --rollback    # previous build
+curl -fsSL https://github.com/cicalooo/ninfer-linux/releases/latest/download/install.sh | bash   # NInfer sm_86
+.venv/bin/python scripts/bench_llm.py --url http://127.0.0.1:8082 --model <model-id> --engine ninfer
+```
+
 ## Defaults
 
 <details id="defaults">
@@ -111,10 +144,13 @@ Closing the terminal running `start_stack.sh` tears down the stack cleanly; `ber
 | `hardware.profile` / `comfy.ram_profile` | `auto` / `auto` | Auto-detects GPU VRAM & host RAM (`--cache-ram` / `--cache-none` / `--disable-pinned-memory`) |
 | `generation.mode` / `aspect_ratio` / `duration` | `T2VA` / `16:9` / `5.0` | 19 ratios; switches mode automatically when media is attached |
 | `cf3090.megapixels` / `steps` / `sampler_name` | `0.4` / `6` / `er_sde` | H3 Video baseline (`0.1`–`2.0 MP`, `power_shift` scheduler, `seed: 0`, `use_video_audio: true`) |
-| `attention.preset` | `curveattn_vsa_chunked` | Sparse CurveAttn + chunked QKV (falls back cleanly to dense on older GPUs) |
+| `attention.preset` | `h3_auto` | Sparse CurveAttn: VSA on gated checkpoints, Sol-Attn τ1.3 otherwise; QKV resident for moderate clips, chunked for long/large ones. Also `h3_sol_quality`, `h3_sol_fast`, `h3_vsa`, `h3_dense`. Falls back to Kitchen INT8 dense without CUDA 13 kernels. Old preset names migrate automatically. |
 | `live_preview.enabled` / `pip_auto_open` | `true` / `false` | MiniMax H3 24fps TAEHV previews; floating PiP off until enabled |
 | `krea2.preferred_lora_rank` / `steps` / `megapixels` | `full` / `8` / `1.0` | Krea 2 Turbo (`euler` / `simple`, locked `CFG 1.0`, native `--preview-method auto`) |
-| `llm.context_length` | `32768` | Balanced 32K VLM context window |
+| `llm.backend` | `llamacpp` | `ninfer` switches the chat engine (needs a `.ninfer` model) |
+| `llm.context_length` / `ninfer_context_length` | `32768` | Balanced 32K VLM context window |
+| `llm.speculation` / `ninfer_spec` | `auto` / `auto` | Model's own MTP heads when present; NInfer picks the best mode per artifact |
+| `llm.ninfer_kv_dtype` / `ninfer_native_video` / `ninfer_suspend` | `int8` / `true` / `true` | KV cache type, native video input, suspend during renders where supported |
 
 </details>
 
@@ -128,6 +164,8 @@ Closing the terminal running `start_stack.sh` tears down the stack cleanly; `ber
 - **Missing models or partial files**: Confirm `.safetensors` / `.gguf` extensions, add folders under **Models → Transfers & Storage**, and check for corrupted-header notices.
 - **`sol_attn is not available on this GPU`**: Sparse CurveAttn needs CUDA PyTorch + `sm_80+` (RTX 30xx+) or WMMA HIP; otherwise `KeystoneCurveAttnSparse` falls back to dense attention. Verify with `.venv/bin/python -c "import torch,comfy_kitchen as ck; print(torch.__version__, torch.cuda.is_available(), ck.sol_attn_is_available())"`.
 - **No live previews**: Enable **Settings → Live Preview → Enable KeystoneLivePreview** with a decoder in `vae_approx/` for MiniMax H3, or **Krea 2 ComfyUI Native Live Preview** (`--preview-method`) + ComfyUI restart for Krea 2.
+- **LLM is slow or ignores MTP**: The apply status shows the speculation mode in use. For llama.cpp, `--spec-type draft-mtp` needs a recent build (`./scripts/update_llama_cpp.sh`); for NInfer, modes the artifact lacks fall back to off.
+- **NInfer will not start**: Check `ninfer-serve --version`, that the Qwen4 n-gram table is next to the model, and the Keystone log. A cold load of a 20+ GiB artifact takes a minute or more; chat waits for it.
 - **High System RAM on H3 ↔ Krea 2 switches**: Check **Settings → ComfyUI & Memory → RAM Safety Profile** (`conservative` uses `--cache-none`).
 
 </details>

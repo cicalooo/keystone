@@ -182,7 +182,6 @@ class ComfyAPIClient:
             "KeystoneLivePreview",
             "KeystoneCurveAttnSparse",
             "KeystoneCurveAttnCache",
-            "KeystoneSmallBigAttention",
             "KeystoneH3Frameset",
             "KeystoneLoadVideo",
             "KeystoneReferenceEncodes",
@@ -273,6 +272,17 @@ class ComfyAPIClient:
         except Exception:
             pass
         return {"queue_running": [], "queue_pending": []}
+
+    async def get_queue_strict(self, timeout_s: float = 4.0) -> dict[str, Any] | None:
+        """Like get_queue, but None when ComfyUI does not answer (dead or wedged)."""
+        try:
+            sess = await self._get_session()
+            async with sess.get(f"{self.base_url}/queue", timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+                if resp.status == 200:
+                    return await resp.json()
+        except Exception:
+            return None
+        return None
 
     async def get_history(self, prompt_id: str) -> dict[str, Any]:
         sess = await self._get_session()

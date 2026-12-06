@@ -21,6 +21,7 @@ from .config import (
 from .h3_image_workflow import build_h3_image_workflow
 from .h3_workflow import build_h3_workflow, validate_workflow_against_object_info
 from .krea2_workflow import KREA2_EDIT_PROFILES, build_krea2_workflow
+from .prefetch import resolve_component_paths, schedule_prefetch
 from .stacks import (
     evaluate_stack_readiness,
     get_active_stack,
@@ -53,6 +54,8 @@ class KeystonePipeline:
         self.llm = llm
         self.comfy = comfy
         self.stacks: list[dict[str, Any]] = load_stacks(config, config.discovered_models)
+        # While the LLM writes the prompt, pull the render's weights into page cache.
+        self.llm.on_ready = lambda modality: self.prefetch_comfy_weights(modality)
 
     async def start(self) -> None:
         await self.comfy.start_ws_listener()
@@ -63,6 +66,54 @@ class KeystonePipeline:
 
     def subscribe_events(self, handler: EventHandler) -> None:
         self.comfy.add_event_handler(handler)
+
+    # ------------------------------------------------------------ page-cache prefetch
+
+    def prefetch_floor_gib(self) -> float:
+        """RAM that must stay available after a prefetch: 25% of host RAM, at least 12 GiB."""
+        from .berth import read_ram_telemetry
+
+        total = float(read_ram_telemetry().get("total_gb") or 64.0)
+        return max(12.0, round(total * 0.25, 1))
+
+    def comfy_model_roots(self) -> list[str]:
+        roots = list(self.config.model_stores.comfy_model_dirs or [])
+        local = Path(self.config.comfy.comfy_root) / "models"
+        if str(local) not in roots:
+            roots.append(str(local))
+        return roots
+
+    def active_comfy_weight_files(self, modality: str | None = None) -> list[Path]:
+        stack = get_active_stack(self.config, self.stacks, modality=modality or self.config.active_modality)
+        comps = dict((stack or {}).get("components") or {})
+        if (stack or {}).get("adapter") == "minimax_h3":
+            comps.setdefault("unet", self.config.comfy.default_unet)
+            comps.setdefault("clip", self.config.comfy.default_clip)
+            comps.setdefault("video_vae", self.config.comfy.default_video_vae)
+            comps.setdefault("audio_vae", self.config.comfy.default_audio_vae)
+        return resolve_component_paths(comps, self.comfy_model_roots())
+
+    def llm_weight_files(self) -> list[Path]:
+        out: list[Path] = []
+        for raw in (self.config.llm.active_model_path(), self.config.llm.mmproj_path):
+            if raw and Path(raw).is_file():
+                out.append(Path(raw))
+        return out
+
+    def _prefetch(self, paths: list[Path], label: str) -> None:
+        comfy = self.config.comfy
+        if not comfy.prefetch_weights:
+            return
+        schedule_prefetch(paths, floor_gib=self.prefetch_floor_gib(), label=label,
+                          max_gib=float(comfy.prefetch_max_gib))
+
+    def prefetch_comfy_weights(self, modality: str | None = None) -> None:
+        """Warm the next render's weights while the LLM holds the GPU."""
+        self._prefetch(self.active_comfy_weight_files(modality), "ComfyUI stack")
+
+    def prefetch_llm_weights(self) -> None:
+        """Warm the GGUF + mmproj after a render so the next chat turn loads from RAM."""
+        self._prefetch(self.llm_weight_files(), "LLM")
 
     def refresh_models(self) -> dict[str, Any]:
         discovered = discover_local_models(

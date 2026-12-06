@@ -92,6 +92,8 @@ stop_pidfile "watchdog"
 
 if [ -x "$BERTH_BIN" ]; then
     timeout "$LLM_WAIT" "$BERTH_BIN" stop keystone-llamacpp --wait >/dev/null 2>&1 || true
+    # ninfer-serve saves its prefix-cache file on stop: let it finish.
+    timeout "$LLM_WAIT" "$BERTH_BIN" stop keystone-ninfer --wait >/dev/null 2>&1 || true
 fi
 
 if [ "$STOP_ALL" -eq 1 ]; then
@@ -104,6 +106,7 @@ if [ "$STOP_ALL" -eq 1 ]; then
     stop_pidfile "berth-gateway"
     stop_pidfile "berth-daemon"
     ensure_dead "llama-server.*(keystone-llamacpp|--port 8081)" "stale llama-server"
+    ensure_dead "ninfer(-serve|-multicall).*--port 8082" "stale ninfer-serve"
     ensure_dead "berth run.*keystone-comfyui" "stale ComfyUI supervisor"
     ensure_dead "comfyui/main\.py.*keystone" "stale ComfyUI worker"
     ensure_dead "berth gateway" "stale berth gateway"

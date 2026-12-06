@@ -14,7 +14,10 @@ STUDIO_ROOT = Path(__file__).resolve().parent.parent
 if str(STUDIO_ROOT) not in sys.path:
     sys.path.insert(0, str(STUDIO_ROOT))
 
+import pipeline.h3_workflow as _h3wf
 from pipeline.config import load_pipeline_config
+
+_h3wf._sol_sparse_available = lambda: True  # graph shape must not depend on the host torch build
 from pipeline.loader import load_pipeline
 from server.app import STREAM_TOKEN_HEADER, create_app
 from server.store import StudioStore
@@ -134,8 +137,8 @@ def test_server_endpoints_and_path_traversal_blocked(tmp_path):
             r = await client.get("/api/bootstrap", headers=hdrs)
             assert r.status == 200
             boot = await r.json()
-            assert "curveattn_vsa_chunked" in boot["attention_presets"]
-            assert "curveattn_reblock_pooled" in boot["attention_presets"]
+            assert "h3_auto" in boot["attention_presets"]
+            assert "smallbig_turbo" not in boot["attention_presets"]
             assert boot["vault"]["unlocked"] is True
 
             # Live model rescan endpoint
@@ -157,7 +160,7 @@ def test_server_endpoints_and_path_traversal_blocked(tmp_path):
                         "default_video_vae": "minimax_h3_sol_vae.safetensors",
                         "default_audio_vae": "minimax_h3_audio_vae.safetensors",
                     },
-                    "attention": {"preset": "curveattn_sla_chunked", "keep_percent": 25.0, "cache_preset": "off"},
+                    "attention": {"preset": "h3_sol_quality", "tau": 1.1, "cache_preset": "off"},
                     "generation": {
                         "steps": 12,
                         "duration": 6.5,
@@ -172,8 +175,8 @@ def test_server_endpoints_and_path_traversal_blocked(tmp_path):
             reloaded = load_pipeline_config(cfg_file)
             assert reloaded.comfy.compute_dtype == "bf16"
             assert reloaded.comfy.enable_fp16_accumulation is True
-            assert reloaded.attention.preset == "curveattn_sla_chunked"
-            assert reloaded.attention.keep_percent == 25.0
+            assert reloaded.attention.preset == "h3_sol_quality"
+            assert reloaded.attention.tau == 1.1
             assert reloaded.generation.steps == 12
             assert reloaded.generation.duration == 6.5
             assert reloaded.generation.loras[0]["lora"] == "minimax_h3_character_v1.safetensors"
@@ -197,13 +200,13 @@ def test_server_endpoints_and_path_traversal_blocked(tmp_path):
                     "mode": "T2VA",
                     "duration": 8,
                     "aspect_ratio": "9:16",
-                    "attention_preset": "curveattn_vsa_chunked",
+                    "attention_preset": "h3_auto",
                     "cache_preset": "turbo_safe",
                 },
             )
             assert r2.status == 200
             wf = await r2.json()
-            assert wf["meta"]["attention_preset"] == "curveattn_vsa_chunked"
+            assert wf["meta"]["attention_preset"] == "h3_auto"
             assert any(n["class_type"] == "KeystoneCurveAttnSparse" for n in wf["workflow"].values())
             assert any(n["class_type"] == "KeystoneLoras" for n in wf["workflow"].values())
 

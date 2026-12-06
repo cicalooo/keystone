@@ -58,7 +58,8 @@ def test_multi_folder_discovery_and_extra_model_paths_yaml(tmp_path):
     assert "h3_style.safetensors" in disc["loras"]
     assert len(disc["llm_gguf_items"]) == 1
     assert len(disc["mmproj_items"]) == 1
-    assert list(disc["backends"].keys()) == ["llamacpp"]
+    assert list(disc["backends"].keys()) == ["llamacpp", "ninfer"]
+    assert disc["ninfer_items"] == []
 
     yaml_out = write_comfy_extra_model_paths([str(store1)], tmp_path / "extra_model_paths.yaml")
     parsed = yaml.safe_load(yaml_out.read_text(encoding="utf-8"))
@@ -100,7 +101,7 @@ def test_llama_server_command_berth_toml_and_vision_payload(tmp_path):
     assert "reasoning_effort" not in p_lc
 
 
-def test_legacy_config_with_ninfer_keys_loads_cleanly_as_llamacpp(tmp_path):
+def test_config_with_missing_ninfer_model_falls_back_to_llamacpp(tmp_path):
     cfg_file = tmp_path / "config.json"
     cfg_file.write_text(
         json.dumps(
@@ -132,6 +133,7 @@ def test_folder_browser_model_stores_and_llm_apply_endpoints(tmp_path):
         pipe.comfy.is_reachable = AsyncMock(return_value=True)
         pipe.comfy.reload_model_paths = AsyncMock(return_value={"ok": True, "counts": {"diffusion_models": 1}})
         pipe.berth.reload_llm_engine = AsyncMock(return_value={"ok": True, "daemon_reloaded": True, "gateway_reloaded": True})
+        pipe.berth.is_gateway_reachable = AsyncMock(return_value=True)  # gateway mode: model switch reloads Berth
         pipe.berth.served_model_ids = AsyncMock(return_value={"my_vision"})
 
         custom_comfy = tmp_path / "my_comfy_models"
@@ -177,13 +179,15 @@ def test_folder_browser_model_stores_and_llm_apply_endpoints(tmp_path):
             assert any(i["path"] == str(gguf_file.resolve()) for i in ms_data["discovered_models"]["llm_gguf_items"])
             pipe.comfy.reload_model_paths.assert_awaited_once()
 
-            # Unsupported backend is rejected cleanly
+            # NInfer without a .ninfer model, and unknown backends, are rejected cleanly
             r_bad = await client.post(
                 "/api/llm/apply",
                 headers=hdrs,
                 json={"backend": "ninfer"},
             )
             assert r_bad.status == 400
+            r_bad2 = await client.post("/api/llm/apply", headers=hdrs, json={"backend": "vllm"})
+            assert r_bad2.status == 400
 
             # Apply llama.cpp config via /api/llm/apply
             rl = await client.post(

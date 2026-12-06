@@ -70,7 +70,7 @@ def test_local_comfy_model_discovery_and_gguf_present(tmp_path):
     assert default_cfg.generation.steps == 6
     assert default_cfg.generation.seed == 0
     assert default_cfg.generation.sampler_name == "er_sde"
-    assert default_cfg.attention.preset == "curveattn_vsa_chunked"
+    assert default_cfg.attention.preset == "h3_auto"
     assert default_cfg.attention.cache_preset == "off"
     assert default_cfg.llm.context_length == 32768
     assert default_cfg.llm.max_tokens == 8192
@@ -121,15 +121,8 @@ def test_local_comfy_model_discovery_and_gguf_present(tmp_path):
 
 
 def test_attention_and_cache_presets_complete():
-    expected = {
-        "curveattn_reblock_pooled",
-        "curveattn_vsa_chunked",
-        "curveattn_sla_chunked",
-        "curveattn_sol_chunked",
-        "smallbig_turbo",
-        "dense_kitchen",
-    }
-    assert expected.issubset(ATTENTION_PRESETS.keys())
+    expected = {"h3_auto", "h3_sol_quality", "h3_sol_fast", "h3_vsa", "h3_dense"}
+    assert set(ATTENTION_PRESETS.keys()) == expected
     assert "turbo_safe" in CACHE_PRESETS
     assert "off" in CACHE_PRESETS
     assert "manual" in CACHE_PRESETS
