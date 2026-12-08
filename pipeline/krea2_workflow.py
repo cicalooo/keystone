@@ -7,13 +7,20 @@ from typing import Any
 
 from .config import (
     H3_ASPECT_RATIOS,
+    KREA2_LOCKED_SAMPLER,
+    KREA2_LOCKED_SCHEDULER,
+    KREA2_LOCKED_STEPS,
     Krea2GenerationRequest,
     PipelineConfig,
+    normalize_compile_dit,
     parse_aspect_ratio_wh,
 )
 from .h3_workflow import _GraphBuilder, _clamp, _normalize_lora_rows
 
 KREA2_CFG_LOCKED = 1.0
+KREA2_SAMPLER_LOCKED = KREA2_LOCKED_SAMPLER
+KREA2_SCHEDULER_LOCKED = KREA2_LOCKED_SCHEDULER
+KREA2_STEPS_LOCKED = KREA2_LOCKED_STEPS
 
 KREA2_EDIT_PROFILES: dict[str, dict[str, Any]] = {
     "identity_v2_restage": {
@@ -260,11 +267,19 @@ def build_krea2_workflow(
     megapixels = _clamp(float(req.megapixels or config.krea2.megapixels or 1.0), 0.1, 2.0)
     aspect_ratio, _, _ = parse_aspect_ratio_wh(req.aspect_ratio, "16:9")
     width, height = solve_krea2_dimensions(aspect_ratio, megapixels)
-    steps = max(1, min(50, int(req.steps or config.krea2.steps or 8)))
+    if (
+        (req.steps and int(req.steps) != KREA2_STEPS_LOCKED)
+        or (req.sampler_name and str(req.sampler_name) != KREA2_SAMPLER_LOCKED)
+        or (req.scheduler and str(req.scheduler) != KREA2_SCHEDULER_LOCKED)
+    ):
+        notes.append(
+            f"Krea 2 Turbo is locked to {KREA2_SAMPLER_LOCKED} / {KREA2_SCHEDULER_LOCKED} / {KREA2_STEPS_LOCKED} steps."
+        )
+    steps = KREA2_STEPS_LOCKED
     batch_size = max(1, min(4, int(req.batch_size or 1)))
     seed = secrets.randbelow(2**31 - 1) if int(req.seed) < 0 else int(req.seed)
-    sampler_name = str(req.sampler_name or config.krea2.sampler_name or "euler")
-    scheduler = str(req.scheduler or config.krea2.scheduler or "simple")
+    sampler_name = KREA2_SAMPLER_LOCKED
+    scheduler = KREA2_SCHEDULER_LOCKED
 
     ref_images = [p for p in (req.ref_images or [])[:2] if p]
     if len(req.ref_images or []) > 2:
@@ -319,6 +334,16 @@ def build_krea2_workflow(
             lora_inputs[f"lora_{idx}"] = row
         lora_id = g.add("KeystoneLoras", lora_inputs, title="Keystone LoRAs (Krea 2)")
         model_ref = [lora_id, 0]
+
+    # 2b. Opt-in torch.compile / CUDA Graph wrapper for fixed-shape image inference
+    compile_dit = normalize_compile_dit(req.compile_dit if req.compile_dit is not None else getattr(config.krea2, "compile_dit", "off"))
+    if compile_dit in ("inductor", "cudagraphs"):
+        tc_id = g.add(
+            "TorchCompileModel",
+            {"model": model_ref, "backend": compile_dit},
+            title=f"TorchCompileModel ({compile_dit})",
+        )
+        model_ref = [tc_id, 0]
 
     # 3. Load Qwen3-VL 4B CLIP (type="krea2") & Qwen Image VAE
     clip_id = g.add(
@@ -445,6 +470,7 @@ def build_krea2_workflow(
         "modality": "image",
         "adapter": "krea2_turbo_kredit",
         "mode": effective_mode,
+        "prompt": req.prompt,
         "seed": seed,
         "cfg": KREA2_CFG_LOCKED,
         "steps": steps,
@@ -473,6 +499,7 @@ def build_krea2_workflow(
         "user_loras": user_loras,
         "loras": combined_loras,
         "lora_quantized_layers": lora_quantized_layers,
+        "compile_dit": compile_dit,
         "kredit_node_id": kredit_id,
         "save_node_id": save_id,
         "notes": notes,

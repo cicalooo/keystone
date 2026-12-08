@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import PipelineConfig, _pick_existing
+from .config import PipelineConfig, _pick_existing, normalize_sampler_name, normalize_scheduler_name
 
 DEFAULT_H3_STACK_ID = "minimax_h3_default"
 DEFAULT_KREA2_STACK_ID = "krea2_turbo_studio"
@@ -143,8 +143,8 @@ def _synthesize_h3_image_stack(cfg: PipelineConfig, disc: dict[str, Any]) -> dic
             "megapixels": float(getattr(h3_img_cfg, "megapixels", 4.0) or 4.0),
             "aspect_ratio": str(getattr(h3_img_cfg, "aspect_ratio", "16:9") or "16:9"),
             "batch_size": int(getattr(h3_img_cfg, "batch_size", 1) or 1),
-            "sampler_name": str(getattr(h3_img_cfg, "sampler_name", "euler") or "euler"),
-            "scheduler": str(getattr(h3_img_cfg, "scheduler", "simple") or "simple"),
+            "sampler_name": normalize_sampler_name(getattr(h3_img_cfg, "sampler_name", "euler"), "minimax_h3_image"),
+            "scheduler": normalize_scheduler_name(getattr(h3_img_cfg, "scheduler", "simple"), "minimax_h3_image"),
             "denoise": float(getattr(h3_img_cfg, "denoise", 0.75) or 0.75),
             "anchor_ref_latents": bool(getattr(h3_img_cfg, "anchor_ref_latents", True)),
             "match_source_size": bool(getattr(h3_img_cfg, "match_source_size", False)),
@@ -185,8 +185,8 @@ def synthesize_default_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | 
             "megapixels": float(cfg.cf3090.megapixels),
             "steps": int(cfg.generation.steps),
             "cfg": float(cfg.generation.cfg),
-            "sampler_name": cfg.generation.sampler_name,
-            "scheduler": cfg.generation.scheduler,
+            "sampler_name": normalize_sampler_name(cfg.generation.sampler_name, "minimax_h3"),
+            "scheduler": normalize_scheduler_name(cfg.generation.scheduler, "minimax_h3"),
         },
     }
 
@@ -236,13 +236,13 @@ def synthesize_default_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | 
             "bypass_edit": False,
         },
         "defaults": {
-            "steps": int(getattr(cfg.krea2, "steps", 8) or 8),
+            "steps": 8,
             "cfg": 1.0,
             "megapixels": float(getattr(cfg.krea2, "megapixels", 1.0) or 1.0),
             "aspect_ratio": str(getattr(cfg.krea2, "aspect_ratio", "16:9") or "16:9"),
             "batch_size": int(getattr(cfg.krea2, "batch_size", 1) or 1),
-            "sampler_name": str(getattr(cfg.krea2, "sampler_name", "euler") or "euler"),
-            "scheduler": str(getattr(cfg.krea2, "scheduler", "simple") or "simple"),
+            "sampler_name": "euler",
+            "scheduler": "simple",
         },
     }
     h3_image_stack = _synthesize_h3_image_stack(cfg, disc)
@@ -668,18 +668,6 @@ def build_stack_override_schema(
     )
 
     if adapter == "krea2_turbo_kredit":
-        ref_positions = _combo_options_from_object_info(
-            object_info,
-            "KeystoneKrea2EditOptions",
-            "ref_position",
-            ["auto (recipe)", "aligned (trained)", "beside (right of target)", "bag of features"],
-        )
-        fit_modes = _combo_options_from_object_info(
-            object_info,
-            "KeystoneKrea2EditOptions",
-            "fit_mode",
-            ["fit", "crop (legacy)"],
-        )
         unets = list(discovered.get("krea2_unets") or discovered.get("all_unets") or [])
         clips = list(discovered.get("krea2_clips") or discovered.get("text_encoders") or [])
         vaes = list(discovered.get("krea2_vaes") or discovered.get("vaes") or [])
@@ -697,33 +685,9 @@ def build_stack_override_schema(
                 {"key": "loader.compute_dtype", "label": "Compute Dtype", "type": "select", "options": compute_dtypes},
                 {"key": "loader.clip_device", "label": "CLIP Device", "type": "select", "options": ["default", "cpu"]},
                 {"key": "loader.enable_fp16_accumulation", "label": "FP16 Accumulation", "type": "checkbox"},
-                {
-                    "key": "edit_defaults.active_profile",
-                    "label": "Edit LoRA Profile",
-                    "type": "select",
-                    "options": [
-                        "identity_v2_restage",
-                        "identity_v2_facelock",
-                        "general_v2",
-                        "identity_v1_2",
-                        "hybrid_v2",
-                    ],
-                },
                 {"key": "components.edit_loras.identity_v2", "label": "Identity V2 LoRA", "type": "select", "options": [""] + loras},
                 {"key": "components.edit_loras.general_v2", "label": "General Edit V2 LoRA", "type": "select", "options": [""] + loras},
                 {"key": "components.edit_loras.identity_v1_2", "label": "Identity V1.2 LoRA", "type": "select", "options": [""] + loras},
-                {"key": "edit_defaults.grounding_px", "label": "Grounding px", "type": "number", "min": 0, "max": 2048, "step": 64},
-                {"key": "edit_defaults.ref_boost", "label": "Ref Boost Override (blank = profile default)", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1, "placeholder": "auto (profile)"},
-                {"key": "edit_defaults.ref_boost_first", "label": "Ref Boost First", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
-                {"key": "edit_defaults.profile_boosts.identity_v2_restage", "label": "Boost · Identity V2 Restage", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
-                {"key": "edit_defaults.profile_boosts.identity_v2_facelock", "label": "Boost · Identity V2 Face-Lock", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
-                {"key": "edit_defaults.profile_boosts.general_v2", "label": "Boost · General Edit V2", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
-                {"key": "edit_defaults.profile_boosts.identity_v1_2", "label": "Boost · Identity V1.2", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
-                {"key": "edit_defaults.profile_boosts.hybrid_v2", "label": "Boost · Hybrid V2", "type": "number", "min": 0.0, "max": 10.0, "step": 0.1},
-                {"key": "edit_defaults.fit_mode", "label": "Fit Mode", "type": "select", "options": fit_modes},
-                {"key": "edit_defaults.ref_position", "label": "Ref Position (Last)", "type": "select", "options": ref_positions},
-                {"key": "edit_defaults.ref_position_first", "label": "Ref Position (First)", "type": "select", "options": ref_positions},
-                {"key": "edit_defaults.hybrid_strength", "label": "Hybrid LoRA Strength", "type": "number", "min": 0.1, "max": 0.75, "step": 0.05},
             ],
         }
 
@@ -745,7 +709,6 @@ def build_stack_override_schema(
             "modality": "image",
             "cfg_locked": 1.0,
             "fields": [
-                {"key": "defaults.mode", "label": "Image Mode", "type": "select", "options": ["H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"]},
                 {"key": "components.unet", "label": "UNET (MiniMax H3 Image / Video)", "type": "select", "options": unets},
                 {"key": "components.clip", "label": "CLIP (MiniMax Qwen3-VL)", "type": "select", "options": clips},
                 {"key": "components.vae", "label": "VAE (MiniMax H3 Image / Video)", "type": "select", "options": vaes},
@@ -753,9 +716,6 @@ def build_stack_override_schema(
                 {"key": "loader.compute_dtype", "label": "Compute Dtype", "type": "select", "options": compute_dtypes},
                 {"key": "loader.clip_device", "label": "CLIP Device", "type": "select", "options": ["default", "cpu"]},
                 {"key": "loader.enable_fp16_accumulation", "label": "FP16 Accumulation", "type": "checkbox"},
-                {"key": "defaults.denoise", "label": "I2I Denoise Strength", "type": "number", "min": 0.05, "max": 1.0, "step": 0.05},
-                {"key": "defaults.anchor_ref_latents", "label": "Anchor Ref Latents (VAE in Conditioning)", "type": "checkbox"},
-                {"key": "defaults.match_source_size", "label": "Match <Picture 1> Size (Ref Mode)", "type": "checkbox"},
             ],
         }
 
@@ -765,7 +725,6 @@ def build_stack_override_schema(
         "adapter": adapter,
         "modality": "video",
         "fields": [
-            {"key": "defaults.mode", "label": "Mode", "type": "select", "options": ["REF2VA", "I2VA", "T2VA", "V2V_GUIDE"]},
             {"key": "components.unet", "label": "UNET", "type": "select", "options": list(discovered.get("h3_unets") or discovered.get("all_unets") or [])},
             {"key": "components.clip", "label": "CLIP", "type": "select", "options": list(discovered.get("text_encoders") or [])},
             {"key": "components.video_vae", "label": "Video VAE", "type": "select", "options": list(discovered.get("video_vaes") or [])},

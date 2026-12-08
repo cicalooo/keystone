@@ -10,11 +10,14 @@ from .config import (
     CACHE_PRESETS,
     LEGACY_ATTENTION_PRESETS,
     normalize_attention_preset,
+    normalize_sampler_name,
+    normalize_scheduler_name,
     H3_ASPECT_RATIOS,
     H3GenerationRequest,
     PipelineConfig,
     nearest_h3_aspect_ratio,
     parse_aspect_ratio_wh,
+    resolve_live_preview_cadence,
     snap_h3_duration,
 )
 
@@ -320,8 +323,14 @@ def build_h3_workflow(
 
     # 2. Keystone Live Preview (24 fps TAEHV, vae_preview strictly off)
     live_preview_node_id: str | None = None
-    if config.live_preview.enabled:
-        lp = config.live_preview
+    lp = config.live_preview
+    lp_every = resolve_live_preview_cadence(
+        int(getattr(lp, "every_n_steps", 0) or 0),
+        steps,
+        megapixels,
+        actual_duration_s,
+    )
+    if lp.enabled:
         live_preview_node_id = g.add(
             "KeystoneLivePreview",
             {
@@ -329,7 +338,7 @@ def build_h3_workflow(
                 "preview_frames": int(lp.preview_frames),
                 "preview_fps": int(lp.preview_fps),
                 "max_resolution": int(lp.max_resolution),
-                "every_n_steps": int(lp.every_n_steps),
+                "every_n_steps": lp_every,
                 "tae_decoder": str(lp.tae_decoder or config.comfy.default_tae_decoder),
                 "suppress_default_preview": True,
                 "throttle_secs": 0.0,
@@ -594,53 +603,54 @@ def build_h3_workflow(
     latent_ref: list[Any] = [ref_gen_id, 1]
 
     # 10. Guider + SamplerCustomAdvanced
-    neg_id = g.add("ConditioningZeroOut", {"conditioning": pos_ref}, title="Negative (ZeroOut)")
-    guider_id = g.add(
-        "CFGGuider",
-        {"model": model_ref, "positive": pos_ref, "negative": [neg_id, 0], "cfg": float(req.cfg)},
-        title="CFG Guider",
-    )
+    cfg_val = max(1.0, float(req.cfg))
+    if cfg_val <= 1.0:
+        guider_id = g.add(
+            "BasicGuider",
+            {"model": model_ref, "conditioning": pos_ref},
+            title="BasicGuider (CFG 1.0 Turbo)",
+        )
+        guider_type = "BasicGuider"
+    else:
+        neg_id = g.add("ConditioningZeroOut", {"conditioning": pos_ref}, title="Negative (ZeroOut)")
+        guider_id = g.add(
+            "CFGGuider",
+            {"model": model_ref, "positive": pos_ref, "negative": [neg_id, 0], "cfg": cfg_val},
+            title="CFG Guider",
+        )
+        guider_type = "CFGGuider"
     noise_id = g.add("RandomNoise", {"noise_seed": int(seed)}, title="RandomNoise")
 
-    if req.sampler_name in ("res4com_turbo", "keystone_turbo"):
-        preset_id = g.add(
-            "KeystoneTurboPreset",
-            {
-                "model": model_ref,
-                "steps": steps,
-                "power": 1.25,
-                "midpoint_shift": 0.9,
-                "denoise": 1.0,
-            },
-            title="Keystone H3 Turbo Preset",
+    raw_sampler = str(req.sampler_name or "").strip().lower()
+    sampler_name = normalize_sampler_name(req.sampler_name, "minimax_h3")
+    scheduler = normalize_scheduler_name(req.scheduler, "minimax_h3")
+    if raw_sampler in ("res4com_turbo", "keystone_turbo"):
+        notes.append(f"Legacy sampler '{raw_sampler}' is removed; using '{sampler_name}' + '{scheduler}'.")
+
+    if sampler_name == "er_sde":
+        samp_id = g.add(
+            "SamplerER_SDE",
+            {"solver_type": "ODE", "max_stage": 3, "eta": 0.0, "s_noise": 1.0},
+            title="Sampler ER-SDE (ODE)",
         )
-        sampler_ref = [preset_id, 0]
-        sigmas_ref = [preset_id, 1]
     else:
-        if req.sampler_name == "er_sde":
-            samp_id = g.add(
-                "SamplerER_SDE",
-                {"solver_type": "ODE", "max_stage": 3, "eta": 0.0, "s_noise": 1.0},
-                title="Sampler ER-SDE (ODE)",
-            )
-        else:
-            samp_id = g.add(
-                "KSamplerSelect",
-                {"sampler_name": req.sampler_name or "euler"},
-                title=f"KSamplerSelect ({req.sampler_name})",
-            )
-        sched_id = g.add(
-            "BasicScheduler",
-            {
-                "model": model_ref,
-                "scheduler": req.scheduler or "power_shift",
-                "steps": steps,
-                "denoise": 1.0,
-            },
-            title="BasicScheduler",
+        samp_id = g.add(
+            "KSamplerSelect",
+            {"sampler_name": sampler_name},
+            title=f"KSamplerSelect ({sampler_name})",
         )
-        sampler_ref = [samp_id, 0]
-        sigmas_ref = [sched_id, 0]
+    sched_id = g.add(
+        "BasicScheduler",
+        {
+            "model": model_ref,
+            "scheduler": scheduler,
+            "steps": steps,
+            "denoise": 1.0,
+        },
+        title=f"BasicScheduler ({scheduler})",
+    )
+    sampler_ref = [samp_id, 0]
+    sigmas_ref = [sched_id, 0]
 
     sampler_adv_id = g.add(
         "SamplerCustomAdvanced",
@@ -681,7 +691,17 @@ def build_h3_workflow(
     )
 
     meta = {
+        "modality": "video",
+        "adapter": "minimax_h3",
+        "mode": req.mode,
+        "prompt": req.prompt,
         "seed": seed,
+        "steps": steps,
+        "cfg": cfg_val,
+        "guider": guider_type,
+        "sampler_name": sampler_name,
+        "scheduler": scheduler,
+        "live_preview_every_n_steps": lp_every,
         "unet": unet_name,
         "weight_dtype": unet_weight_dtype,
         "compute_dtype": compute_dtype,

@@ -361,3 +361,84 @@ def test_video_defaults_and_stack_autoheal_exclude_image_weights(tmp_path):
     assert h3_healed["components"]["unet"] == "minimax_h3_fl2va_pruned_w6a8.safetensors"
     assert h3_healed["components"]["video_vae"] == "minimax_h3_sol_vae.safetensors"
     assert h3_healed["components"]["audio_vae"] == "minimax_h3_audio_vae.safetensors"
+
+
+def test_stack_override_schema_only_exposes_weights_and_loader(tmp_path):
+    """Stack override schemas for all adapters must only expose weights/edit_loras and
+    loader precision settings, never sampling settings. Image request builders must
+    honor config sampling settings & user LoRAs over stack defaults."""
+    import asyncio
+    from unittest.mock import AsyncMock
+    from pipeline.loader import load_pipeline
+    from server.app import StudioServer
+    from server.store import StudioStore
+    from server.vault import MemoryKeyring, VaultManager
+
+    store_dir = tmp_path / "models"
+    _touch(store_dir / "diffusion_models" / "minimax_h3_ref2va.safetensors")
+    _touch(store_dir / "diffusion_models" / "minimax_h3_image_pruned.safetensors")
+    _touch(store_dir / "diffusion_models" / "krea2_turbo_int8.safetensors")
+    _touch(store_dir / "text_encoders" / "minimax_clip.safetensors")
+    _touch(store_dir / "text_encoders" / "qwen3vl_4b.safetensors")
+    _touch(store_dir / "vae" / "minimax_h3_sol_vae.safetensors")
+    _touch(store_dir / "vae" / "minimax_h3_audio_vae.safetensors")
+    _touch(store_dir / "vae" / "minimax_h3_image_vae.safetensors")
+    _touch(store_dir / "vae" / "qwen_image_vae.safetensors")
+    _touch(store_dir / "loras" / "user_style_lora.safetensors")
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({
+        "state_dir": str(tmp_path / "state"),
+        "model_stores": {"comfy_model_dirs": [str(store_dir)], "llm_model_dirs": []},
+        "comfy": {"comfy_root": str(tmp_path / "no_comfy")},
+    }), encoding="utf-8")
+
+    cfg = load_pipeline_config(cfg_path)
+    stacks = load_stacks(cfg, cfg.discovered_models)
+    for st in stacks:
+        schema = build_stack_override_schema(st, cfg.discovered_models)
+        keys = [f["key"] for f in schema["fields"]]
+        assert keys, f"Expected schema fields for {st['id']}"
+        for k in keys:
+            assert k.startswith(("components.", "loader.")), f"Unexpected non-stack key {k} in {st['id']}"
+
+    async def _check():
+        pipe = load_pipeline(cfg_path)
+        pipe.comfy.start_ws_listener = AsyncMock()
+        vault = VaultManager(tmp_path / "v.json", keyring=MemoryKeyring())
+        store = StudioStore(tmp_path / "studio.db", vault=vault)
+        try:
+            srv = StudioServer(pipe, store)
+            pipe.config.generation.loras = [{"on": True, "lora": "user_style_lora.safetensors", "strength": 0.65}]
+            pipe.config.h3_image.steps = 12
+            pipe.config.h3_image.megapixels = 6.5
+            pipe.config.h3_image.aspect_ratio = "3:4"
+            pipe.config.krea2.steps = 14
+            pipe.config.krea2.megapixels = 1.6
+            pipe.config.krea2.edit_profile = "general_v2"
+            pipe.config.krea2.ref_boost = 3.2
+
+            # Give stacks different defaults to prove config sampling & user LoRAs win
+            for st in pipe.stacks:
+                st["defaults"] = {"steps": 4, "megapixels": 1.0, "aspect_ratio": "1:1"}
+                st["edit_defaults"] = {"active_profile": "identity_v1_2", "ref_boost": 1.1}
+
+            h3i_req, _, _ = srv._h3_image_request_from_body({"prompt": "test"})
+            assert h3i_req.steps == 12
+            assert h3i_req.megapixels == 6.5
+            assert h3i_req.aspect_ratio == "3:4"
+            assert h3i_req.loras == [{"on": True, "lora": "user_style_lora.safetensors", "strength": 0.65}]
+
+            k2_req, _, _ = srv._krea2_request_from_body({"prompt": "test"})
+            assert k2_req.steps == 8
+            assert k2_req.sampler_name == "euler"
+            assert k2_req.scheduler == "simple"
+            assert k2_req.megapixels == 1.6
+            assert k2_req.edit_profile == "general_v2"
+            assert k2_req.ref_boost == 3.2
+            assert k2_req.loras == [{"on": True, "lora": "user_style_lora.safetensors", "strength": 0.65}]
+        finally:
+            store.close()
+            await pipe.close()
+
+    asyncio.run(_check())

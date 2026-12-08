@@ -61,7 +61,10 @@ def read_gpu_telemetry(device_index: int = 0, default_vram_gib: float = 24.0) ->
                             comm = Path(f"/proc/{p.pid}/comm").read_text().strip()
                         except OSError:
                             pass
-                        used_mb = round((p.usedGpuMemory or 0) / (1024 ** 2), 1)
+                        raw_mem = getattr(p, "usedGpuMemory", None)
+                        if not isinstance(raw_mem, (int, float)) or raw_mem < 0 or raw_mem > mem.total:
+                            raw_mem = 0
+                        used_mb = round(raw_mem / (1024 ** 2), 1)
                         procs.append({"pid": int(p.pid), "name": comm, "vram_mb": used_mb})
                 except Exception:
                     pass
@@ -92,6 +95,50 @@ def read_gpu_telemetry(device_index: int = 0, default_vram_gib: float = 24.0) ->
             "processes": [],
             "error": str(exc),
         }
+
+
+_KEYSTONE_GPU_MARKERS = ("llama-server", "ninfer", "comfyui/main.py", "keystone", "berth")
+_LLM_GPU_MARKERS = ("llama-server", "ninfer")
+LLM_RESIDUAL_MIB = 512
+
+
+def gpu_other_apps_mib(device_index: int = 0) -> tuple[int, list[str]]:
+    """VRAM held right now by processes that are not part of the Keystone stack (browser,
+    chat apps, compositor), measured with NVML, and their names. (0, []) when unknown."""
+    gpu = read_gpu_telemetry(device_index)
+    total = 0.0
+    names: list[str] = []
+    for p in gpu.get("processes") or []:
+        try:
+            cmd = Path(f"/proc/{p['pid']}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            cmd = str(p.get("name") or "")
+        if any(m in cmd for m in _KEYSTONE_GPU_MARKERS):
+            continue
+        mb = float(p.get("vram_mb") or 0)
+        if mb > 0:
+            total += mb
+            names.append(f"{p.get('name') or p['pid']} {mb:.0f} MiB")
+    return int(total), names
+
+
+def gpu_llm_vram_mib(device_index: int = 0) -> tuple[int, list[str]]:
+    """VRAM held right now by Keystone's LLM engine processes (llama-server / ninfer)."""
+    gpu = read_gpu_telemetry(device_index)
+    total = 0.0
+    names: list[str] = []
+    for p in gpu.get("processes") or []:
+        try:
+            cmd = Path(f"/proc/{p['pid']}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            cmd = str(p.get("name") or "")
+        if not any(m in cmd for m in _LLM_GPU_MARKERS):
+            continue
+        mb = float(p.get("vram_mb") or 0)
+        if mb > 0:
+            total += mb
+            names.append(f"{p.get('name') or p['pid']} {mb:.0f} MiB")
+    return int(total), names
 
 
 def read_ram_telemetry() -> dict[str, Any]:
@@ -354,9 +401,12 @@ def ninfer_speculation_report(llm: LLMConfig) -> dict[str, Any]:
     return report
 
 
-# VRAM left to the desktop (compositor, browser, chat apps) when sizing a ninfer lease:
-# Berth refuses a lease larger than the card minus what those processes hold.
-NINFER_DESKTOP_RESERVE_MIB = 2560
+# Margin on top of the VRAM other apps are measured to hold (they grow a little: a new
+# browser tab, a video call) plus the CUDA context a parked ComfyUI keeps.
+NINFER_FIT_MARGIN_MIB = 1024
+# With host/disk experts the GPU holds the dense weights, KV and an expert cache that
+# ninfer sizes to the VRAM actually free, so the lease only needs to cover the floor.
+NINFER_HOST_EXPERTS_LEASE_MIB = 10240
 # Runtime + workspace + vision overlay + KV beyond the weights (32K int8 context).
 NINFER_RUNTIME_OVERHEAD_MIB = 2600
 
@@ -368,8 +418,11 @@ def _ninfer_weights_mib(llm: LLMConfig) -> float:
         return 16000.0
 
 
-def ninfer_usable_mib(vram_gib: float = 24.0) -> int:
-    return int(vram_gib * 1024 - NINFER_DESKTOP_RESERVE_MIB)
+def ninfer_usable_mib(vram_gib: float = 24.0, other_apps_mib: int | None = None) -> int:
+    """VRAM ninfer can really have: the card less what other apps hold now (measured)."""
+    if other_apps_mib is None:
+        other_apps_mib, _ = gpu_other_apps_mib()
+    return int(vram_gib * 1024 - max(0, other_apps_mib) - NINFER_FIT_MARGIN_MIB)
 
 
 def ninfer_expert_residency(llm: LLMConfig, vram_gib: float = 24.0) -> str:
@@ -384,15 +437,43 @@ def ninfer_expert_residency(llm: LLMConfig, vram_gib: float = 24.0) -> str:
     return "device" if fits else "host"
 
 
+def fit_lease_mib(want_mib: int, vram_gib: float = 24.0, other_apps_mib: int | None = None) -> int:
+    """Clamp an LLM lease to what Berth can actually free: the card less the VRAM other apps
+    (browser, chat apps, compositor) hold right now, measured with NVML, less a small margin.
+    Berth never grants a lease larger than that; it waits forever and the turn never starts."""
+    return int(max(2048, min(int(want_mib), ninfer_usable_mib(vram_gib, other_apps_mib))))
+
+
 def ninfer_needs_mib(llm: LLMConfig, vram_gib: float = 24.0) -> int:
-    """Berth's needs_mib for ninfer: weights + KV/workspace, never more than the card less
-    the desktop reserve. With host experts the GPU holds a cache sized to what is free,
-    so the lease asks for the usable card."""
-    usable = ninfer_usable_mib(vram_gib)
-    want = _ninfer_weights_mib(llm) + NINFER_RUNTIME_OVERHEAD_MIB
+    """Berth's needs_mib for ninfer: what the engine really needs, no arbitrary cap.
+    Device experts: weights + KV/workspace (auto only picks device when that fits beside the
+    apps measured on the card). Host/disk experts: a floor; ninfer sizes its GPU expert
+    cache to the VRAM that is actually free."""
     if ninfer_expert_residency(llm, vram_gib) in ("host", "disk"):
-        want = usable
-    return int(min(max(2048, want), usable))
+        return NINFER_HOST_EXPERTS_LEASE_MIB
+    return int(max(2048, _ninfer_weights_mib(llm) + NINFER_RUNTIME_OVERHEAD_MIB))
+
+
+def llamacpp_needs_mib(llm: LLMConfig, vram_gib: float = 24.0) -> int:
+    """Estimate llama.cpp VRAM lease in MiB using the glimmer budget model."""
+    try:
+        w_gib = (Path(llm.model_path).stat().st_size / GIB) if (llm.model_path and Path(llm.model_path).is_file()) else 12.0
+    except OSError:
+        w_gib = 12.0
+    try:
+        m_gib = (Path(llm.mmproj_path).stat().st_size / GIB) if (llm.mmproj_path and Path(llm.mmproj_path).is_file()) else 0.0
+    except OSError:
+        m_gib = 0.0
+    budget = estimate_glimmer_vram_gib(
+        weights_gib=w_gib,
+        mmproj_gib=m_gib,
+        context_len=int(llm.context_length or 32768),
+        kv_type=str(llm.kv_cache_type or "q8_0"),
+        cpu_embed=bool(llm.cpu_embed),
+        cpu_mmproj=bool(llm.cpu_mmproj),
+        card_gib=float(vram_gib or 24.0),
+    )
+    return int(max(2048, round(budget.peak_llm_gib * 1024)))
 
 
 def _fmt_gb_arg(val: float) -> str:
@@ -595,7 +676,7 @@ def generate_berth_toml(config: PipelineConfig) -> str:
         'ttl = "12h"',
         "",
         "[squatters]",
-        'allow = ["waterfox", "firefox", "chromium", "chrome", "Xorg", "kwin", "Hyprland", "sway", "waybar", "plasmashell", "agy", "coolercontrol", "serein"]',
+        'allow = ["waterfox", "firefox", "chromium", "chrome", "brave", "vivaldi", "zen", "librewolf", "Discord", "discord", "vesktop", "slack", "spotify", "obsidian", "steamwebhelper", "Xorg", "kwin", "Hyprland", "sway", "waybar", "plasmashell", "gnome-shell", "mutter", "niri", "river", "ghostty", "kitty", "alacritty", "wezterm", "foot", "electron", "code", "cursor", "zed", "agy", "coolercontrol", "serein"]',
         "",
         "[priority]",
         'juggle_window = "5s"',
@@ -607,7 +688,8 @@ def generate_berth_toml(config: PipelineConfig) -> str:
     if llama_bin and llm.model_path and Path(llm.model_path).is_file():
         cmd = build_llama_server_command(llm)
         alias = llm.effective_llamacpp_alias()
-        w_mib = max(2048, int((Path(llm.model_path).stat().st_size / (1024 ** 2)) + 3200))
+        card_gib = float(config.hardware.vram_gib or 24.0)
+        w_mib = llamacpp_needs_mib(llm, card_gib)
         lines += [
             "[[engine]]",
             f"name = {_toml_str(berth.llamacpp_engine_name)}",
@@ -616,7 +698,7 @@ def generate_berth_toml(config: PipelineConfig) -> str:
             f"start = {_toml_str_list(cmd)}",
             f"serves = [{_toml_str(alias)}]",
             'priority = "foreground"',
-            f"needs_mib = {min(22000, w_mib)}",
+            f"needs_mib = {fit_lease_mib(w_mib, card_gib)}",
         ]
         # Prefetch exactly this model (+ projector), not its whole folder: a shared llm/
         # directory full of GGUFs would otherwise evict the ComfyUI stack from page cache.
@@ -643,7 +725,7 @@ def generate_berth_toml(config: PipelineConfig) -> str:
             f"start = {_toml_str_list(ncmd)}",
             f"serves = [{_toml_str(nid)}]",
             'priority = "foreground"',
-            f"needs_mib = {ninfer_needs_mib(llm, float(config.hardware.vram_gib or 24.0))}",
+            f"needs_mib = {fit_lease_mib(ninfer_needs_mib(llm, float(config.hardware.vram_gib or 24.0)), float(config.hardware.vram_gib or 24.0))}",
         ]
         # The n-gram table (10+ GiB) is read a few rows per token (--ngram-residency disk):
         # the page cache keeps its hot rows. Prefetching all of it would evict ComfyUI.
@@ -738,6 +820,7 @@ class BerthClient:
         self._active_holder: str = "idle"
         self._managed_llm_proc: asyncio.subprocess.Process | None = None
         self._llm_stderr_tail: deque[str] = deque(maxlen=60)
+        self._llm_stderr_task: asyncio.Task[None] | None = None
         self._managed_llm_backend: str = ""
         self._managed_llm_suspendable: bool = False
         self._session: aiohttp.ClientSession | None = None
@@ -757,7 +840,7 @@ class BerthClient:
 
     async def close(self) -> None:
         await self.stop_managed_llm()
-        if self._session and not self._session.closed:
+        if self._session and not getattr(self._session, "closed", False):
             await self._session.close()
 
     def read_api_key(self) -> str | None:
@@ -824,6 +907,46 @@ class BerthClient:
 
     def invalidate_status_cache(self) -> None:
         self._status_cache = None
+
+    def engine_lease_wait_reason(self, engine_name: str, since: float) -> str:
+        """Berth's latest 'waiting: ...' reason for an engine whose lease is not granted yet,
+        from ~/.local/state/berth/engines/<engine>.log (written by `berth run`). '' when the
+        engine is not waiting (or the log predates ``since``, a time.time() stamp)."""
+        log = Path.home() / ".local" / "state" / "berth" / "engines" / f"{engine_name}.log"
+        try:
+            if log.stat().st_mtime < since:
+                return ""
+            with open(log, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 16384))
+                tail = f.read().decode("utf-8", "replace").splitlines()
+        except OSError:
+            return ""
+        for line in reversed(tail):
+            if line.startswith("berth:"):
+                msg = line[len("berth:"):].strip()
+                return msg[len("waiting:"):].strip() if msg.startswith("waiting:") else ""
+        return ""
+
+    async def unpark_all(self) -> bool:
+        """Drop parked engines (a parked ComfyUI keeps a CUDA context on the card)."""
+        berth_bin = resolve_binary(self.config.berth_bin, (str(Path.home() / ".local" / "bin" / "berth"), "berth"))
+        if not berth_bin:
+            return False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                berth_bin, "unpark", "--all",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+            if proc.returncode != 0:
+                LOGGER.warning("berth unpark --all -> %s: %s", proc.returncode, err.decode(errors="replace")[:200])
+            else:
+                LOGGER.info("berth unpark --all: parked engines dropped to free the card for the LLM")
+            self.invalidate_status_cache()
+            return proc.returncode == 0
+        except Exception as exc:
+            LOGGER.warning("berth unpark --all failed: %s", exc)
+            return False
 
     async def wait_model_served(self, model_id: str, timeout_s: float = 10.0) -> bool | None:
         """Block on the gateway's ``GET /v1/berth/wait?model=`` until the engine answers.
@@ -899,8 +1022,15 @@ class BerthClient:
             waiters = cli_status.get("waiters") or []
             squatters = cli_status.get("squatters") or cli_status.get("stowaways") or []
             if leases:
-                first = leases[0]
-                holder = first.get("engine") or first.get("as") or first.get("name") or holder
+                active_lease = next((l for l in leases if (l.get("state") or "") == "active"), None)
+                busy_lease = next(
+                    (l for l in leases if (l.get("state") or "") in ("draining", "parking", "releasing")),
+                    None,
+                )
+                chosen = active_lease or busy_lease or leases[0]
+                eng = chosen.get("engine") or chosen.get("as") or chosen.get("name") or holder
+                st = chosen.get("state") or ""
+                holder = f"{eng} (parked)" if st == "parked" else eng
 
         active_path = Path(self.llm_config.active_model_path()) if self.llm_config.active_model_path() else Path("")
         mmproj_path = (Path(self.llm_config.mmproj_path)
@@ -912,6 +1042,8 @@ class BerthClient:
             if hw.profile == "auto" and gpu.get("available") and float(gpu.get("total_gb") or 0) > 0
             else float(hw.vram_gib)
         )
+        other_apps_mib, other_apps = gpu_other_apps_mib()
+        usable_lease_mib = ninfer_usable_mib(eff_card_gib, other_apps_mib)
         budget = estimate_glimmer_vram_gib(
             weights_gib=w_gib,
             mmproj_gib=m_gib,
@@ -933,6 +1065,9 @@ class BerthClient:
             "leases": leases,
             "waiters": waiters,
             "squatters": squatters,
+            "other_apps_mib": other_apps_mib,
+            "other_apps": other_apps,
+            "usable_lease_mib": usable_lease_mib,
             "gpu": gpu,
             "ram": ram,
             "glimmer_budget": budget.__dict__,
@@ -968,6 +1103,45 @@ class BerthClient:
             "used_gb": last["used_gb"],
             "required_free_gb": min_free_gib,
         }
+
+    async def wait_llm_vram_released(
+        self,
+        timeout_s: float = 20.0,
+        max_residual_mib: int = LLM_RESIDUAL_MIB,
+    ) -> dict[str, Any]:
+        """Wait until llama-server / ninfer processes release GPU VRAM (<= residual)."""
+        deadline = time.monotonic() + max(0.5, float(timeout_s))
+        llm_mib = 0
+        procs: list[str] = []
+        gpu = read_gpu_telemetry()
+        while True:
+            gpu = read_gpu_telemetry()
+            if not gpu["available"]:
+                return {
+                    "ok": True,
+                    "llm_vram_mib": 0,
+                    "llm_processes": [],
+                    "free_gb": gpu["free_gb"],
+                    "used_gb": gpu["used_gb"],
+                }
+            llm_mib, procs = gpu_llm_vram_mib()
+            if llm_mib <= max_residual_mib:
+                return {
+                    "ok": True,
+                    "llm_vram_mib": llm_mib,
+                    "llm_processes": procs,
+                    "free_gb": gpu["free_gb"],
+                    "used_gb": gpu["used_gb"],
+                }
+            if time.monotonic() >= deadline:
+                return {
+                    "ok": False,
+                    "llm_vram_mib": llm_mib,
+                    "llm_processes": procs,
+                    "free_gb": gpu["free_gb"],
+                    "used_gb": gpu["used_gb"],
+                }
+            await asyncio.sleep(0.25)
 
     def build_llama_server_command(self) -> list[str]:
         return build_llama_server_command(self.llm_config)
@@ -1018,8 +1192,7 @@ class BerthClient:
         self.invalidate_status_cache()
         if not stopped_any:
             return {"ok": True, "already_idle": True}
-        min_free = min(18.0, float(self.pipeline_config.hardware.vram_gib) * 0.72)
-        return await self.wait_vram_free(min_free_gib=min_free, timeout_s=10.0)
+        return await self.wait_llm_vram_released(timeout_s=20.0)
 
     def _berth_proc_pid(self, name: str) -> int | None:
         """pidfile pid, validated to still be our berth proc (guards against pid reuse)."""
@@ -1114,8 +1287,9 @@ class BerthClient:
                 )
                 is not None
             ):
+                self.invalidate_status_cache()
                 for _ in range(10):
-                    if await self.query_berth_cli_status() is not None:
+                    if await self.query_berth_cli_status(max_age_s=0.0) is not None:
                         daemon_reloaded = True
                         break
                     await asyncio.sleep(0.5)
@@ -1125,6 +1299,7 @@ class BerthClient:
                 "berth-gateway",
                 ["gateway", "-config", str(toml_path), "--listen", gw_listen,
                  "--comfyui-listen", comfy_listen],
+                allow_start=gateway_managed,
             ) is not None:
                 await asyncio.sleep(0.6)
                 gw_reloaded = await self.is_gateway_reachable()
@@ -1179,32 +1354,39 @@ class BerthClient:
     async def stop_managed_llm(self) -> None:
         proc = self._managed_llm_proc
         backend = self._managed_llm_backend
+        stderr_task = getattr(self, "_llm_stderr_task", None)
         self._managed_llm_proc = None
         self._managed_llm_backend = ""
         self._managed_llm_suspendable = False
-        if proc is None or proc.returncode is not None:
-            return
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
+        self._llm_stderr_task = None
+        if proc is not None and proc.returncode is None:
             try:
-                proc.terminate()
-            except OSError:
-                pass
-        try:
-            # ninfer saves its prefix-cache file on SIGTERM: give it time to finish.
-            await asyncio.wait_for(proc.wait(), timeout=15.0 if backend == "ninfer" else 2.0)
-        except asyncio.TimeoutError:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGTERM)
             except OSError:
                 try:
-                    proc.kill()
+                    proc.terminate()
                 except OSError:
                     pass
             try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                # ninfer saves its prefix-cache file on SIGTERM: give it time to finish.
+                await asyncio.wait_for(proc.wait(), timeout=15.0 if backend == "ninfer" else 2.0)
             except asyncio.TimeoutError:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except (asyncio.CancelledError, Exception):
                 pass
 
     async def _engine_holds_active_lease(self, engine_name: str) -> bool:
@@ -1287,6 +1469,7 @@ class BerthClient:
                 tail: deque[str] = deque(maxlen=60)
                 self._llm_stderr_tail = tail
                 drain = asyncio.create_task(self._drain_stderr(self._managed_llm_proc, tail))
+                self._llm_stderr_task = drain
                 deadline = time.monotonic() + (240.0 if backend == "ninfer" else 90.0)
                 while time.monotonic() < deadline:
                     if self._managed_llm_proc.returncode is not None:
@@ -1314,47 +1497,133 @@ class BerthClient:
                 "headers": {},
             }
 
+    def _lease_states(self, cli_status: dict[str, Any] | None) -> tuple[bool, bool, list[str]]:
+        """Return (comfy_active, llm_busy, active_llm_names) from berth status JSON."""
+        if not isinstance(cli_status, dict):
+            return False, False, []
+        comfy_active = False
+        llm_busy = False
+        active_llms: list[str] = []
+        llm_names = set(self.llm_engine_names())
+        for lease in cli_status.get("leases") or []:
+            eng = lease.get("engine") or lease.get("as") or lease.get("name") or ""
+            st = lease.get("state") or ""
+            if eng == self.config.comfy_engine_name and st == "active":
+                comfy_active = True
+            if eng in llm_names and st in ("active", "draining", "releasing", "parking"):
+                llm_busy = True
+                active_llms.append(eng)
+        return comfy_active, llm_busy, active_llms
+
+    async def _is_comfy_direct_ready(self) -> bool:
+        try:
+            sess = await self._get_session()
+            async with sess.get(f"{self.comfy_direct_url}/system_stats", timeout=aiohttp.ClientTimeout(total=2)) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
     async def acquire_comfy_turn(self) -> dict[str, Any]:
-        """Ensure LLM releases VRAM before ComfyUI starts MiniMax H3 generation."""
+        """Ensure LLM releases VRAM and ComfyUI holds an active lease before workflow submission."""
         async with self._turn_lock:
             if await self.is_gateway_reachable():
-                cli_status = await self.query_berth_cli_status(max_age_s=0.5)
+                cli_status = await self.query_berth_cli_status(max_age_s=0.0)
                 daemon_up = isinstance(cli_status, dict)
                 if not daemon_up:
                     LOGGER.error(
                         "Berth gateway is reachable but berthd is unreachable — GPU leases are UNPROTECTED "
                         "and llama-server may still hold VRAM! Restart stack cleanly with stop_stack.sh --all && start_stack.sh."
                     )
-                    holds_lease = False
-                else:
-                    holds_lease = any(
-                        (lease.get("engine") or lease.get("as") or lease.get("name") or "") == self.config.comfy_engine_name
-                        and (lease.get("state") or "") == "active"
-                        for lease in (cli_status.get("leases") or [])
-                    )
-                if not holds_lease:
-                    self.invalidate_status_cache()
-                    sess = await self._get_session()
-                    try:
-                        async with sess.post(
-                            f"{self.config.gateway_url}/v1/berth/switch",
-                            headers=self.gateway_headers(),
-                            json={"engine": self.config.comfy_engine_name},
-                            timeout=aiohttp.ClientTimeout(total=15),
-                        ) as resp:
-                            LOGGER.info("Berth switch -> %s (%s)", self.config.comfy_engine_name, resp.status)
-                    except Exception as exc:
-                        LOGGER.warning("Berth switch to comfyui failed: %s", exc)
+                    await self.stop_llm()
+                    await self.wait_llm_vram_released(timeout_s=20.0)
+                    self._active_holder = self.config.comfy_engine_name
+                    return {
+                        "mode": "berth_gateway",
+                        "comfy_url": self.config.comfyui_proxy_url,
+                        "berth_daemon_up": False,
+                    }
+
+                comfy_active, llm_busy, _ = self._lease_states(cli_status)
+                llm_mib, _ = gpu_llm_vram_mib()
+                if comfy_active and not llm_busy and llm_mib <= LLM_RESIDUAL_MIB:
+                    self._active_holder = self.config.comfy_engine_name
+                    return {
+                        "mode": "berth_gateway",
+                        "comfy_url": self.config.comfyui_proxy_url,
+                        "berth_daemon_up": True,
+                    }
+
+                switch_started = time.time()
+                self.invalidate_status_cache()
+                sess = await self._get_session()
+                switch_ok = False
+                try:
+                    async with sess.post(
+                        f"{self.config.gateway_url}/v1/berth/switch",
+                        headers=self.gateway_headers(),
+                        json={"engine": self.config.comfy_engine_name},
+                        timeout=aiohttp.ClientTimeout(total=30),
+                    ) as resp:
+                        LOGGER.info("Berth switch -> %s (%s)", self.config.comfy_engine_name, resp.status)
+                        switch_ok = resp.status < 400
+                except Exception as exc:
+                    LOGGER.warning("Berth switch to comfyui failed: %s", exc)
+                if not switch_ok:
+                    await self.stop_llm()
+
+                timeout_s = max(45.0, float(self.config.vram_wait_timeout_s or 15.0) * 3.0)
+                deadline = time.monotonic() + timeout_s
+                blocked_since: float | None = None
+                last_reason = ""
+                while True:
+                    cli_status = await self.query_berth_cli_status(max_age_s=0.0)
+                    comfy_active, llm_busy, active_llms = self._lease_states(cli_status)
+                    llm_mib, llm_procs = gpu_llm_vram_mib()
+                    reason = self.engine_lease_wait_reason(self.config.comfy_engine_name, switch_started)
+                    if reason:
+                        last_reason = reason
+                        low_reason = reason.lower()
+                        if any(tok in low_reason for tok in ("pinned", "training", "hold", "refused")):
+                            blocked_since = blocked_since or time.monotonic()
+                            if time.monotonic() - blocked_since >= 15.0:
+                                raise RuntimeError(f"Berth cannot grant ComfyUI lease: {reason}")
+                        else:
+                            blocked_since = None
+                    else:
+                        blocked_since = None
+
+                    if comfy_active and not llm_busy and llm_mib <= LLM_RESIDUAL_MIB:
+                        if await self._is_comfy_direct_ready():
+                            break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"Timed out waiting for ComfyUI GPU lease after LLM turn "
+                            f"(comfy_active={comfy_active}, llm_busy={llm_busy} {active_llms}, "
+                            f"llm_vram_mib={llm_mib} {llm_procs}"
+                            + (f", berth={last_reason}" if last_reason else "")
+                            + ")."
+                        )
+                    await asyncio.sleep(0.3)
+
                 self._active_holder = self.config.comfy_engine_name
                 return {
                     "mode": "berth_gateway",
                     "comfy_url": self.config.comfyui_proxy_url,
-                    "berth_daemon_up": daemon_up,
+                    "berth_daemon_up": True,
                 }
 
             if not await self.suspend_managed_ninfer():
                 await self.stop_managed_llm()
-            wait_res = await self.wait_vram_free(min_free_gib=18.5, timeout_s=12.0)
+            rel = await self.wait_llm_vram_released(timeout_s=20.0)
+            if not rel["ok"]:
+                raise RuntimeError(
+                    f"LLM engine did not release VRAM before ComfyUI render "
+                    f"({rel['llm_vram_mib']} MiB still held by {rel['llm_processes']})."
+                )
+            other_mib, _ = gpu_other_apps_mib()
+            card_gib = float(self.pipeline_config.hardware.vram_gib or 24.0)
+            min_free = max(4.0, min(16.0, card_gib * 0.65 - other_mib / 1024.0))
+            wait_res = await self.wait_vram_free(min_free_gib=min_free, timeout_s=12.0)
             self._active_holder = self.config.comfy_engine_name
             return {
                 "mode": "local_fallback",

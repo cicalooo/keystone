@@ -934,6 +934,8 @@ def parse_h3_response(
 MODEL_SERVED_TIMEOUT_S = 180.0
 MODEL_SERVED_POLL_S = 0.5
 MODEL_SERVED_STATUS_EVERY_S = 10
+LEASE_UNPARK_AFTER_S = 0.0  # memory-bound lease wait: drop parked engines at once
+LEASE_GIVE_UP_AFTER_S = 30.0  # further wait after that before failing the turn
 
 
 class _ModelLoading(Exception):
@@ -1266,6 +1268,7 @@ class VisionLLMClient:
             return
         backend_label = "ninfer-serve" if self.config.is_ninfer() else "llama.cpp"
         yield {"type": "status", "message": f"Acquiring Berth GPU lease for {backend_label} ({self.config.active_model_id()})..."}
+        acquired_at = time.time()
         turn = await self.berth.acquire_llm_turn()
         model_id = self.config.active_model_id()
         if turn.get("mode") == "berth_gateway" and model_id not in await self.berth.served_model_ids():
@@ -1273,6 +1276,10 @@ class VisionLLMClient:
             started = time.monotonic()
             next_status = MODEL_SERVED_STATUS_EVERY_S
             wait_supported = True
+            engine_name = str(turn.get("engine") or "")
+            mem_wait_since: float | None = None
+            unparked = False
+            last_reason = ""
             while True:
                 if cancel_event and cancel_event.is_set():
                     yield {"type": "cancelled"}
@@ -1292,6 +1299,33 @@ class VisionLLMClient:
                 if served:
                     break
                 waited = time.monotonic() - started
+                # Berth holds the engine until its lease fits the card. A lease that cannot
+                # fit (desktop apps + a parked ComfyUI's context) would wait forever: say why,
+                # drop parked engines once, then fail clearly instead of spinning.
+                reason = self.berth.engine_lease_wait_reason(engine_name, acquired_at) if engine_name else ""
+                if reason:
+                    if reason != last_reason:
+                        last_reason = reason
+                        yield {"type": "status", "message": f"Berth is holding {engine_name}: {reason}"}
+                    memory_bound = "can be freed" in reason or "MiB" in reason
+                    if memory_bound:
+                        mem_wait_since = mem_wait_since or time.monotonic()
+                        stuck = time.monotonic() - mem_wait_since
+                        if not unparked and stuck >= LEASE_UNPARK_AFTER_S:
+                            unparked = True
+                            yield {"type": "status", "message": "Freeing the card: dropping parked engines (ComfyUI reloads on the next render)..."}
+                            await self.berth.unpark_all()
+                        elif unparked and stuck >= LEASE_UNPARK_AFTER_S + LEASE_GIVE_UP_AFTER_S:
+                            from .berth import gpu_other_apps_mib
+
+                            other_mib, other = gpu_other_apps_mib()
+                            raise RuntimeError(
+                                f"Berth cannot fit {engine_name} on the GPU: {reason}. Other apps hold "
+                                f"{other_mib} MiB ({', '.join(other[:6]) or 'unknown'}). Lower the model's VRAM "
+                                "use (NInfer: MoE Experts = host; llama.cpp: a smaller quant or context)."
+                            )
+                else:
+                    mem_wait_since = None
                 if waited >= MODEL_SERVED_TIMEOUT_S:
                     raise RuntimeError(
                         f"LLM engine is not serving {model_id!r} after {int(MODEL_SERVED_TIMEOUT_S)}s. "

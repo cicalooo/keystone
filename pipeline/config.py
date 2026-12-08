@@ -166,34 +166,177 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
 
 GENERATION_PRESETS: dict[str, dict[str, Any]] = {
     "draft": {
-        "label": "Draft",
-        "desc": "0.3MP · 4 steps · Sol Fast",
+        "label": "Turbo Draft",
+        "desc": "0.3MP · 4 steps · Euler / Flow Turbo · Sol Fast",
         "megapixels": 0.3,
         "steps": 4,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "flow_turbo",
         "attention_preset": "h3_sol_fast",
     },
     "balanced": {
-        "label": "Balanced",
-        "desc": "0.4MP · 6 steps · Auto",
+        "label": "Turbo Balanced",
+        "desc": "0.4MP · 6 steps · RES-M / Flow Turbo · Auto",
         "megapixels": 0.4,
         "steps": 6,
+        "cfg": 1.0,
+        "sampler_name": "res_multistep",
+        "scheduler": "flow_turbo",
         "attention_preset": "h3_auto",
     },
     "quality": {
-        "label": "Quality",
-        "desc": "0.8MP · 10 steps · Sol Quality",
+        "label": "Turbo Quality",
+        "desc": "0.8MP · 8 steps · RES-M / Power Shift · Sol Quality",
         "megapixels": 0.8,
-        "steps": 10,
+        "steps": 8,
+        "cfg": 1.0,
+        "sampler_name": "res_multistep",
+        "scheduler": "power_shift",
         "attention_preset": "h3_sol_quality",
     },
     "high": {
-        "label": "High",
-        "desc": "1.2MP · 14 steps · Sol Quality",
-        "megapixels": 1.2,
-        "steps": 14,
+        "label": "High Detail",
+        "desc": "1.0MP · 12 steps · ER-SDE ODE / Power Shift · Sol Quality",
+        "megapixels": 1.0,
+        "steps": 12,
+        "cfg": 1.0,
+        "sampler_name": "er_sde",
+        "scheduler": "power_shift",
         "attention_preset": "h3_sol_quality",
     },
 }
+
+KREA2_LOCKED_SAMPLER = "euler"
+KREA2_LOCKED_SCHEDULER = "simple"
+KREA2_LOCKED_STEPS = 8
+
+H3_VIDEO_SAMPLERS: list[dict[str, str]] = [
+    {"id": "res_multistep", "label": "RES Multistep (2nd-order · Recommended)", "short_label": "RES-M", "note": "1 NFE/step 2nd-order exponential integrator; crisp 4–8 step H3 Turbo."},
+    {"id": "er_sde", "label": "ER-SDE (ODE · 3rd-order)", "short_label": "ER-SDE", "note": "3rd-order deterministic ODE integrator; great for 6–12 step detail."},
+    {"id": "euler", "label": "Euler (1st-order RF)", "short_label": "Euler", "note": "Fast canonical rectified-flow sampler; rock-solid at 4–8 steps."},
+    {"id": "dpmpp_2m", "label": "DPM++ 2M (2nd-order ODE)", "short_label": "2M", "note": "Classic 2nd-order multistep ODE solver (1 NFE/step)."},
+    {"id": "deis", "label": "DEIS (Exp. Integrator)", "short_label": "DEIS", "note": "High-order exponential multistep integrator for flow matching."},
+    {"id": "uni_pc", "label": "UniPC (Predictor-Corrector)", "short_label": "UniPC", "note": "Unified predictor-corrector for fast low-step convergence."},
+    {"id": "lcm", "label": "LCM (Distilled Turbo)", "short_label": "LCM", "note": "Consistency-style fast turbo sampling at 4–6 steps."},
+    {"id": "euler_ancestral", "label": "Euler Ancestral (Stochastic)", "short_label": "Euler-A", "note": "Adds slight step-wise stochasticity for textured motion."},
+    {"id": "res_multistep_ancestral", "label": "RES Multistep Ancestral", "short_label": "RES-MA", "note": "Stochastic RES variant with 2nd-order drift."},
+]
+
+H3_VIDEO_SCHEDULERS: list[dict[str, str]] = [
+    {"id": "flow_turbo", "label": "Flow Turbo (Low-Step H3 · Recommended)", "short_label": "FlowTurbo", "note": "Keystone low-step curve tailored for 4–8 step shifted MiniMax H3 video."},
+    {"id": "beta", "label": "Beta (Balanced Structure + Detail)", "short_label": "Beta", "note": "Smooth high-composition & fine-detail density without tail cliff."},
+    {"id": "power_shift", "label": "Power Shift (H3 Video)", "short_label": "PowerShift", "note": "Keystone power-warped shifted schedule for 6–14 step H3 video."},
+    {"id": "simple", "label": "Simple (Uniform Shift Grid)", "short_label": "Simple", "note": "Native uniform index spacing over MiniMaxH3SigmaShift."},
+    {"id": "sgm_uniform", "label": "SGM Uniform", "short_label": "SGM", "note": "Uniform timestep grid for flow matching."},
+    {"id": "linear_quadratic", "label": "Linear Quadratic", "short_label": "LinQuad", "note": "Linear high-sigma steps transitioning to dense detail tail."},
+    {"id": "normal", "label": "Normal", "short_label": "Normal", "note": "Standard linear sigma schedule."},
+]
+
+H3_IMAGE_SAMPLERS: list[dict[str, str]] = [
+    {"id": "euler", "label": "Euler (PDD Native · Recommended)", "short_label": "Euler", "note": "Matches MiniMax H3 Image 6-step PDD distillation directly."},
+    {"id": "res_multistep", "label": "RES Multistep (2nd-order)", "short_label": "RES-M", "note": "Smooth 2nd-order flow-matching integration."},
+    {"id": "er_sde", "label": "ER-SDE (ODE · 3rd-order)", "short_label": "ER-SDE", "note": "3rd-order deterministic ODE integrator."},
+    {"id": "dpmpp_2m", "label": "DPM++ 2M (2nd-order ODE)", "short_label": "2M", "note": "2nd-order multistep ODE solver."},
+    {"id": "deis", "label": "DEIS (Exp. Integrator)", "short_label": "DEIS", "note": "Exponential integrator multistep solver."},
+    {"id": "lcm", "label": "LCM (Distilled Turbo)", "short_label": "LCM", "note": "Consistency-style fast solver."},
+    {"id": "euler_ancestral", "label": "Euler Ancestral (Stochastic)", "short_label": "Euler-A", "note": "Stochastic Euler for subtle texture variation."},
+]
+
+H3_IMAGE_SCHEDULERS: list[dict[str, str]] = [
+    {"id": "simple", "label": "Simple (PDD Native · Recommended)", "short_label": "Simple", "note": "Hits the native 6-step MiniMax H3 Image PDD grid."},
+    {"id": "sgm_uniform", "label": "SGM Uniform", "short_label": "SGM", "note": "Uniform index grid across the PDD schedule."},
+    {"id": "beta", "label": "Beta", "short_label": "Beta", "note": "Concentrates steps in mid-composition and detail phases."},
+    {"id": "power_shift", "label": "Power Shift", "short_label": "PowerShift", "note": "Power-warped PDD grid spacing."},
+    {"id": "flow_turbo", "label": "Flow Turbo", "short_label": "FlowTurbo", "note": "Softened detail-tail turbo schedule."},
+    {"id": "linear_quadratic", "label": "Linear Quadratic", "short_label": "LinQuad", "note": "Linear-to-quadratic step density."},
+]
+
+SAMPLER_SCHEDULER_CATALOG: dict[str, dict[str, Any]] = {
+    "minimax_h3": {
+        "samplers": H3_VIDEO_SAMPLERS,
+        "schedulers": H3_VIDEO_SCHEDULERS,
+        "default_sampler": "res_multistep",
+        "default_scheduler": "flow_turbo",
+        "default_steps": 6,
+        "locked": False,
+    },
+    "minimax_h3_image": {
+        "samplers": H3_IMAGE_SAMPLERS,
+        "schedulers": H3_IMAGE_SCHEDULERS,
+        "default_sampler": "euler",
+        "default_scheduler": "simple",
+        "default_steps": 6,
+        "locked": False,
+    },
+    "krea2_turbo_kredit": {
+        "samplers": [
+            {"id": KREA2_LOCKED_SAMPLER, "label": "Euler (Krea 2 Locked)", "short_label": "Euler", "note": "Krea 2 Turbo requires Euler + Simple + 8 steps."}
+        ],
+        "schedulers": [
+            {"id": KREA2_LOCKED_SCHEDULER, "label": "Simple (Krea 2 Locked)", "short_label": "Simple", "note": "Krea 2 Turbo requires Euler + Simple + 8 steps."}
+        ],
+        "default_sampler": KREA2_LOCKED_SAMPLER,
+        "default_scheduler": KREA2_LOCKED_SCHEDULER,
+        "default_steps": KREA2_LOCKED_STEPS,
+        "locked": True,
+    },
+}
+
+LEGACY_SAMPLER_ALIASES: dict[str, str] = {
+    "res4com_turbo": "res_multistep",
+    "keystone_turbo": "res_multistep",
+}
+
+
+def normalize_sampler_name(name: str | None, adapter: str = "minimax_h3") -> str:
+    """Normalize/migrate sampler names against the adapter's allowed list."""
+    if adapter == "krea2_turbo_kredit":
+        return KREA2_LOCKED_SAMPLER
+    entry = SAMPLER_SCHEDULER_CATALOG.get(adapter) or SAMPLER_SCHEDULER_CATALOG["minimax_h3"]
+    allowed = {s["id"] for s in entry["samplers"]}
+    key = str(name or "").strip().lower()
+    key = LEGACY_SAMPLER_ALIASES.get(key, key)
+    return key if key in allowed else entry["default_sampler"]
+
+
+def normalize_scheduler_name(name: str | None, adapter: str = "minimax_h3") -> str:
+    """Normalize scheduler names against the adapter's allowed list."""
+    if adapter == "krea2_turbo_kredit":
+        return KREA2_LOCKED_SCHEDULER
+    entry = SAMPLER_SCHEDULER_CATALOG.get(adapter) or SAMPLER_SCHEDULER_CATALOG["minimax_h3"]
+    allowed = {s["id"] for s in entry["schedulers"]}
+    key = str(name or "").strip().lower()
+    return key if key in allowed else entry["default_scheduler"]
+
+
+COMPILE_DIT_MODES: tuple[str, ...] = ("off", "inductor", "cudagraphs")
+
+
+def normalize_compile_dit(mode: str | None) -> str:
+    """Validate optional torch.compile backend for fixed-shape image DiTs."""
+    val = str(mode or "off").strip().lower()
+    return val if val in COMPILE_DIT_MODES else "off"
+
+
+def resolve_live_preview_cadence(
+    every_n_steps: int,
+    total_steps: int,
+    megapixels: float = 0.4,
+    duration: float = 5.0,
+) -> int:
+    """Compute live preview step interval (`0 = adaptive auto`, `>=1` explicit)."""
+    raw = int(every_n_steps or 0)
+    if raw >= 1:
+        return min(100, raw)
+    steps = max(1, int(total_steps or 6))
+    mp = float(megapixels or 0.4)
+    dur = float(duration or 5.0)
+    if steps <= 6 and mp <= 0.6 and dur <= 8.0:
+        return 1
+    if steps <= 12:
+        return 2
+    return 3
 
 KV_BYTES_PER_ELEM: dict[str, float] = {
     "f32": 4.0,
@@ -687,8 +830,8 @@ class GenerationConfig:
     steps: int = 6
     cfg: float = 1.0
     seed: int = 0
-    sampler_name: str = "er_sde"
-    scheduler: str = "power_shift"
+    sampler_name: str = "res_multistep"
+    scheduler: str = "flow_turbo"
     shift_video: float = 12.0
     shift_audio: float = 3.0
     use_video_audio: bool = True
@@ -704,7 +847,7 @@ class LivePreviewConfig:
     preview_frames: int = 0
     preview_fps: int = 24
     max_resolution: int = 512
-    every_n_steps: int = 1
+    every_n_steps: int = 0
     tae_mode: str = "auto"
     encode_quality: str = "auto"
     vae_preview: str = "off"
@@ -734,6 +877,26 @@ class Krea2Config:
     batch_size: int = 1
     sampler_name: str = "euler"
     scheduler: str = "simple"
+    prompt_preset: str = "krea2_auto"
+    edit_profile: str = "identity_v2_restage"
+    profile_boosts: dict[str, float] = field(
+        default_factory=lambda: {
+            "identity_v2_restage": 2.0,
+            "identity_v2_facelock": 1.5,
+            "general_v2": 4.0,
+            "identity_v1_2": 4.0,
+            "hybrid_v2": 2.5,
+        }
+    )
+    ref_boost: float | None = None
+    ref_boost_first: float = 1.0
+    fit_mode: str = "fit"
+    ref_position: str = "auto (recipe)"
+    ref_position_first: str = "auto (recipe)"
+    grounding_px: int = 768
+    hybrid_strength: float = 0.6
+    bypass_edit: bool = False
+    compile_dit: str = "off"
     loras: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -746,9 +909,11 @@ class H3ImageConfig:
     batch_size: int = 1
     sampler_name: str = "euler"
     scheduler: str = "simple"
+    prompt_preset: str = "h3_img_auto"
     denoise: float = 0.75
     anchor_ref_latents: bool = True
     match_source_size: bool = False
+    compile_dit: str = "off"
     loras: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -802,6 +967,7 @@ class H3ImageGenerationRequest:
     ref_images: list[str] = field(default_factory=list)
     loras: list[dict[str, Any]] = field(default_factory=list)
     lora_quantized_layers: str | None = None
+    compile_dit: str | None = None
     filename_prefix: str = "image/keystone_h3img"
 
 
@@ -836,6 +1002,7 @@ class Krea2GenerationRequest:
     ref_images: list[str] = field(default_factory=list)
     loras: list[dict[str, Any]] = field(default_factory=list)
     lora_quantized_layers: str | None = None
+    compile_dit: str | None = None
     filename_prefix: str = "image/keystone"
 
 
@@ -857,8 +1024,8 @@ class H3GenerationRequest:
     steps: int = 6
     cfg: float = 1.0
     seed: int = 0
-    sampler_name: str = "er_sde"  # er_sde | res4com_turbo | keystone_turbo | euler
-    scheduler: str = "power_shift"
+    sampler_name: str = "res_multistep"
+    scheduler: str = "flow_turbo"
     shift_video: float = 12.0
     shift_audio: float = 3.0
     attention_preset: str | None = None
@@ -1338,10 +1505,12 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
     """Load PipelineConfig from JSON (or create portable defaults) and auto-discover weights."""
     cfg_path = Path(path) if path else (KEYSTONE_ROOT_DEFAULT / "config.json")
     cfg = PipelineConfig(config_path=str(cfg_path))
+    raw: dict[str, Any] = {}
 
     if cfg_path.is_file():
         try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            loaded_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw = loaded_raw if isinstance(loaded_raw, dict) else {}
         except (json.JSONDecodeError, OSError):
             bak = cfg_path.with_suffix(cfg_path.suffix + ".bak")
             try:
@@ -1383,6 +1552,34 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
             cfg.krea2.native_preview_size = max(128, min(1024, int(cfg.krea2.native_preview_size or 512)))
         except (TypeError, ValueError):
             cfg.krea2.native_preview_size = 512
+        if not isinstance(cfg.krea2.profile_boosts, dict):
+            cfg.krea2.profile_boosts = {
+                "identity_v2_restage": 2.0,
+                "identity_v2_facelock": 1.5,
+                "general_v2": 4.0,
+                "identity_v1_2": 4.0,
+                "hybrid_v2": 2.5,
+            }
+        try:
+            cfg.krea2.ref_boost = None if cfg.krea2.ref_boost is None else round(max(0.0, min(10.0, float(cfg.krea2.ref_boost))), 2)
+        except (TypeError, ValueError):
+            cfg.krea2.ref_boost = None
+        try:
+            cfg.krea2.ref_boost_first = round(max(0.0, min(10.0, float(cfg.krea2.ref_boost_first if cfg.krea2.ref_boost_first is not None else 1.0))), 2)
+        except (TypeError, ValueError):
+            cfg.krea2.ref_boost_first = 1.0
+        try:
+            cfg.krea2.grounding_px = max(0, min(2048, int(cfg.krea2.grounding_px if cfg.krea2.grounding_px is not None else 768)))
+        except (TypeError, ValueError):
+            cfg.krea2.grounding_px = 768
+        try:
+            cfg.krea2.hybrid_strength = round(max(0.05, min(1.0, float(cfg.krea2.hybrid_strength if cfg.krea2.hybrid_strength is not None else 0.6))), 2)
+        except (TypeError, ValueError):
+            cfg.krea2.hybrid_strength = 0.6
+        if not isinstance(cfg.krea2.prompt_preset, str) or not cfg.krea2.prompt_preset:
+            cfg.krea2.prompt_preset = "krea2_auto"
+        if not isinstance(cfg.h3_image.prompt_preset, str) or not cfg.h3_image.prompt_preset:
+            cfg.h3_image.prompt_preset = "h3_img_auto"
         if cfg.h3_image.mode not in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"):
             cfg.h3_image.mode = "H3_IMG_T2I"
         try:
@@ -1425,6 +1622,20 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
         if not isinstance(cfg.ui.custom_theme, dict):
             cfg.ui.custom_theme = {}
 
+    cfg.generation.sampler_name = normalize_sampler_name(cfg.generation.sampler_name, "minimax_h3")
+    cfg.generation.scheduler = normalize_scheduler_name(cfg.generation.scheduler, "minimax_h3")
+    cfg.h3_image.sampler_name = normalize_sampler_name(cfg.h3_image.sampler_name, "minimax_h3_image")
+    cfg.h3_image.scheduler = normalize_scheduler_name(cfg.h3_image.scheduler, "minimax_h3_image")
+    cfg.krea2.sampler_name = KREA2_LOCKED_SAMPLER
+    cfg.krea2.scheduler = KREA2_LOCKED_SCHEDULER
+    cfg.krea2.steps = KREA2_LOCKED_STEPS
+    cfg.krea2.compile_dit = normalize_compile_dit(getattr(cfg.krea2, "compile_dit", "off"))
+    cfg.h3_image.compile_dit = normalize_compile_dit(getattr(cfg.h3_image, "compile_dit", "off"))
+    try:
+        cfg.live_preview.every_n_steps = max(0, min(100, int(cfg.live_preview.every_n_steps or 0)))
+    except (TypeError, ValueError):
+        cfg.live_preview.every_n_steps = 0
+
     cfg.model_stores.comfy_model_dirs = _normalize_dir_list(cfg.model_stores.comfy_model_dirs)
     cfg.model_stores.llm_model_dirs = _normalize_dir_list(cfg.model_stores.llm_model_dirs)
 
@@ -1460,11 +1671,23 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
     ):
         cfg.comfy.default_audio_vae = ""
     cfg.comfy.default_audio_vae = _pick_existing(cfg.comfy.default_audio_vae, discovered["audio_vaes"], "audio_vae")
-    if cfg.comfy.default_tae_decoder != "auto":
-        cfg.comfy.default_tae_decoder = _pick_existing(
-            cfg.comfy.default_tae_decoder, discovered["tae_decoders"], "taehv"
-        )
-    cfg.live_preview.tae_decoder = cfg.comfy.default_tae_decoder
+    lp_raw = raw.get("live_preview") if isinstance(raw.get("live_preview"), dict) else {}
+    lp_tae_explicit = isinstance(lp_raw.get("tae_decoder"), str) and bool(lp_raw.get("tae_decoder").strip())
+    if lp_tae_explicit and (
+        cfg.live_preview.tae_decoder != cfg.comfy.default_tae_decoder
+        or cfg.comfy.default_tae_decoder == "auto"
+    ):
+        if cfg.live_preview.tae_decoder != "auto":
+            cfg.live_preview.tae_decoder = _pick_existing(
+                cfg.live_preview.tae_decoder, discovered["tae_decoders"], "taehv"
+            )
+        cfg.comfy.default_tae_decoder = cfg.live_preview.tae_decoder
+    else:
+        if cfg.comfy.default_tae_decoder != "auto":
+            cfg.comfy.default_tae_decoder = _pick_existing(
+                cfg.comfy.default_tae_decoder, discovered["tae_decoders"], "taehv"
+            )
+        cfg.live_preview.tae_decoder = cfg.comfy.default_tae_decoder
 
     # Auto-pick LLM GGUF / mmproj if configured path is empty or missing
     cfg.llm.model_path = _pick_existing_path(cfg.llm.model_path, discovered["llm_gguf_items"])
@@ -1480,7 +1703,8 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
         same_dir = [it for it in discovered["mmproj_items"] if str(Path(it["path"]).parent) == m_dir]
         cfg.llm.mmproj_path = _pick_existing_path(cfg.llm.mmproj_path, same_dir or discovered["mmproj_items"])
 
-    cfg.llm.backend = "llamacpp"
+    if cfg.llm.backend not in ("llamacpp", "ninfer"):
+        cfg.llm.backend = "llamacpp"
 
     mmproj = Path(cfg.llm.mmproj_path) if cfg.llm.mmproj_path else Path("")
     if cfg.llm.mmproj_path and mmproj.is_file() and mmproj.stat().st_size > 2.5 * GIB:

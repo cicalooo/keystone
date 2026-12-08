@@ -232,7 +232,7 @@
                           <option value="cpu">cpu</option>
                         </select>
                       </label>
-                      <label class="tune-check" title="KeystoneDiffusionModelLoader enable_fp16_accumulation (also syncs CurveAttn/SmallBig disable_fp16_accum)">
+                      <label class="tune-check" title="KeystoneDiffusionModelLoader enable_fp16_accumulation (also syncs CurveAttn disable_fp16_accum)">
                         <input type="checkbox" id="pipe-fp16-accum" />
                         FP16 Accumulation
                       </label>
@@ -384,15 +384,26 @@
               <div class="pipe-drawer-head">
                 <strong>Sampling &amp; Generation</strong>
                 <span class="pipe-drawer-note">Synced live with composer controls</span>
+                <span class="vram-tier-badge tier-ok" id="sampling-vram-pill"></span>
+                <button type="button" class="mini-action hidden" id="btn-preflight-chunked" title="Switch QKV streaming to chunked to cut peak VRAM">Use Chunked QKV</button>
               </div>
               <div class="preset-chips-row" id="gen-preset-chips"></div>
               <div class="tuning-grid">
                 <label class="tune-field">
                   <span>Sampler</span>
                   <select id="pipe-sampler">
-                    <option value="er_sde">SamplerER_SDE (ODE)</option>
-                    <option value="res4com_turbo">RES4COM H3 Turbo</option>
-                    <option value="euler">Euler</option>
+                    <option value="res_multistep">RES Multistep (2nd-order)</option>
+                    <option value="er_sde">ER-SDE (ODE · 3rd-order)</option>
+                    <option value="euler">Euler (1st-order RF)</option>
+                  </select>
+                </label>
+                <label class="tune-field" id="wrap-pipe-scheduler">
+                  <span>Scheduler</span>
+                  <select id="pipe-scheduler">
+                    <option value="flow_turbo">Flow Turbo</option>
+                    <option value="beta">Beta</option>
+                    <option value="power_shift">Power Shift</option>
+                    <option value="simple">Simple</option>
                   </select>
                 </label>
                 <label class="tune-field">
@@ -1084,6 +1095,15 @@
                 <label class="field-label">Max Preview Resolution (px)
                   <input type="number" step="64" min="256" max="768" id="set-lp-res" />
                 </label>
+                <label class="field-label" title="Adaptive auto runs every step on short/turbo clips and throttles long clips to reduce GPU contention">Live Preview Cadence
+                  <select id="set-lp-cadence">
+                    <option value="0">Auto (Adaptive step cadence)</option>
+                    <option value="1">Every step (1)</option>
+                    <option value="2">Every 2 steps (2)</option>
+                    <option value="3">Every 3 steps (3)</option>
+                    <option value="4">Every 4 steps (4)</option>
+                  </select>
+                </label>
               </div>
             </div>
 
@@ -1144,6 +1164,13 @@
                 </label>
                 <label class="field-label" title="Most GiB one handoff may prefetch (also limited by keeping 25% of RAM free)">Prefetch Cap (GiB)
                   <input type="number" step="1" min="0" max="64" id="set-comfy-prefetch-max" />
+                </label>
+                <label class="field-label" title="Optional torch.compile wrapper for fixed-shape Image DiTs (Krea 2 and H3 Image)">Image DiT Compile (Opt-In)
+                  <select id="set-img-compile-dit">
+                    <option value="off">Off (Default, instant startup)</option>
+                    <option value="cudagraphs">CUDA Graphs (Fast fixed-shape)</option>
+                    <option value="inductor">Inductor (Max throughput, warm-up cost)</option>
+                  </select>
                 </label>
               </div>
               <div class="form-grid hidden" id="set-comfy-custom-grid" style="margin-top:10px;">
@@ -1387,7 +1414,7 @@
           </div>
 
           <div class="settings-section">
-            <h4>Loader Precision &amp; Defaults</h4>
+            <h4>Loader Precision</h4>
             <div class="form-grid">
               <label class="field-label">UNET Weight Dtype
                 <select id="se-unet-dtype">
@@ -1408,40 +1435,15 @@
                   <option value="fp32">fp32</option>
                 </select>
               </label>
-              <label class="field-label">Default Steps
-                <input type="number" step="1" min="1" max="50" id="se-steps" />
-              </label>
-              <label class="field-label">Default Megapixels
-                <input type="number" step="0.1" min="0.1" max="2.0" id="se-mp" />
-              </label>
-              <label class="field-label" id="wrap-se-edit-profile">Default Krea 2 Edit Profile
-                <select id="se-edit-profile">
-                  <option value="identity_v2_restage">Identity V2 · Restage</option>
-                  <option value="identity_v2_facelock">Identity V2 · Face-Lock</option>
-                  <option value="general_v2">General Edit V2</option>
-                  <option value="identity_v1_2">Identity V1.2 (Legacy)</option>
-                  <option value="hybrid_v2">Hybrid V2 (0.6 + 0.6)</option>
+              <label class="field-label">CLIP Device
+                <select id="se-clip-device">
+                  <option value="default">default</option>
+                  <option value="cpu">cpu</option>
                 </select>
               </label>
-              <label class="field-label" id="wrap-se-grounding">Grounding Max Side (px)
-                <input type="number" step="64" min="256" max="1536" id="se-grounding-px" />
-              </label>
-              <label class="field-label" id="wrap-se-ref-boost">Profile Default Ref Boost Override
-                <input type="number" step="0.1" min="0" max="10" id="se-ref-boost" placeholder="auto (per profile)" />
-              </label>
-              <label class="field-label hidden" id="wrap-se-h3img-mode">Default H3 Image Mode
-                <select id="se-h3img-mode">
-                  <option value="H3_IMG_T2I">T2I (Text-to-Image)</option>
-                  <option value="H3_IMG_I2I">I2I (Image-to-Image)</option>
-                  <option value="H3_IMG_REF">Ref-to-Image (&lt;Picture i&gt;)</option>
-                </select>
-              </label>
-              <label class="field-label hidden" id="wrap-se-h3img-denoise">Default I2I Denoise
-                <input type="number" step="0.05" min="0.05" max="1.0" id="se-h3img-denoise" />
-              </label>
-              <label class="field-label checkbox-row hidden" id="wrap-se-h3img-anchor">
-                <input type="checkbox" id="se-h3img-anchor-latents" />
-                Anchor Ref Latents (VAE in Conditioning)
+              <label class="field-label checkbox-row">
+                <input type="checkbox" id="se-fp16-accum" />
+                FP16 Accumulation
               </label>
             </div>
           </div>
@@ -1564,6 +1566,7 @@
           <span class="muted" id="lb-counter" style="font-size:11.5px;font-family:var(--mono);"></span>
         </div>
         <div class="lightbox-actions">
+          <button type="button" class="mini-action hidden" id="lb-btn-remix" title="Restore prompt, seed, sampler, and LoRAs into composer">↺ Remix</button>
           <button type="button" class="mini-action hidden" id="lb-btn-edit" title="Edit this image in active Image stack">Edit</button>
           <button type="button" class="mini-action hidden" id="lb-btn-ref" title="Append as &lt;Picture i&gt; / Ref into composer">+ Ref</button>
           <button type="button" class="mini-action hidden" id="lb-btn-frame" title="Extract last video frame as &lt;Picture i&gt; ref">+ Frame</button>

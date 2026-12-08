@@ -7,6 +7,7 @@ COMFY_DIR="$KEYSTONE_DIR/engine/comfyui"
 BERTH_BIN="${BERTH_BIN:-$(command -v berth 2>/dev/null || echo "$HOME/.local/bin/berth")}"
 STATE_DIR="$HOME/.local/share/keystone"
 BERTH_CFG="$STATE_DIR/berth.toml"
+export BERTH_CONFIG="$BERTH_CFG"
 EXTRA_YAML="$STATE_DIR/extra_model_paths.yaml"
 KV_DIR="$HOME/.cache/berth/kv/keystone-llamacpp"
 LOG_DIR="$STATE_DIR/logs"
@@ -78,16 +79,8 @@ cleanup() {
   echo 2>/dev/null || true
   echo "[keystone] Terminal closed / shutting down full stack..." 2>/dev/null || true
 
-  # Disarm detached watchdog first so normal cleanup handles teardown directly
-  if [ -f "$PID_DIR/watchdog.pid" ]; then
-    local wd_pid
-    wd_pid="$(cat "$PID_DIR/watchdog.pid" 2>/dev/null || true)"
-    rm -f "$PID_DIR/watchdog.pid"
-    if [ -n "$wd_pid" ] && kill -0 "$wd_pid" 2>/dev/null; then
-      kill -TERM "$wd_pid" 2>/dev/null || true
-    fi
-  fi
-  exec 9>&- 2>/dev/null || true
+  # The watchdog stays armed until this teardown has finished: if this shell is killed
+  # part-way (terminal closed while stopping), the watchdog completes the job.
 
   # Order matters: stop the Studio server first (no new LLM/ComfyUI work), then let
   # stop_stack.sh ask Berth to stop the LLM engines and ComfyUI while berthd and the
@@ -104,13 +97,27 @@ cleanup() {
     done
   done
 
-  "$KEYSTONE_DIR/scripts/stop_stack.sh" --all --fast --from-start-stack >/dev/null 2>&1 || true
+  # Own session: a second Ctrl+C or the terminal's hang-up must not kill the teardown
+  # half-way (that left Berth and ComfyUI running with no Studio).
+  setsid --wait "$KEYSTONE_DIR/scripts/stop_stack.sh" --all --fast --from-start-stack \
+    </dev/null >>"$LOG_DIR/watchdog.log" 2>&1 || true
 
   local i
   for (( i=${#STARTED_PIDS[@]}-1; i>=0; i-- )); do
     stop_one_pid "${STARTED_PIDS[$i]}"
     rm -f "$PID_DIR/${STARTED_NAMES[$i]}.pid"
   done
+
+  # Teardown done: disarm the watchdog.
+  if [ -f "$PID_DIR/watchdog.pid" ]; then
+    local wd_pid
+    wd_pid="$(cat "$PID_DIR/watchdog.pid" 2>/dev/null || true)"
+    rm -f "$PID_DIR/watchdog.pid"
+    if [ -n "$wd_pid" ] && kill -0 "$wd_pid" 2>/dev/null; then
+      kill -TERM "$wd_pid" 2>/dev/null || true
+    fi
+  fi
+  exec 9>&- 2>/dev/null || true
   echo "[keystone] Stopped." 2>/dev/null || true
 }
 
@@ -235,7 +242,7 @@ else
     exec 9>&-
     cd "$COMFY_DIR"
     if [ -x "$BERTH_BIN" ]; then
-      exec "$BERTH_BIN" run --as keystone-comfyui --priority foreground --drain-comfyui http://127.0.0.1:8188 --keep-comfyui-up -- \
+      exec "$BERTH_BIN" run --as keystone-comfyui --priority foreground --drain-comfyui http://127.0.0.1:8188 --keep-comfyui-up --park hook -- \
         "$VENV_PY" "$COMFY_DIR/main.py" \
         --base-directory "$COMFY_DIR" \
         --extra-model-paths-config "$EXTRA_YAML" \
@@ -281,7 +288,7 @@ log_path = sys.argv[1]
 verbose = sys.argv[2] == "1"
 
 KEEP_RE = re.compile(
-    r"(got prompt|Prompt executed in|Keystone|CurveAttn|SmallBig|"
+    r"(got prompt|Prompt executed in|Keystone|CurveAttn|"
     r"compute dtype|allow_fp16_accumulation|Requested to load|"
     r"prepared for dynamic VRAM|berth:|ERROR|Error:|Exception|"
     r"Traceback|CUDA|OutOfMemory|OOM|WARNING)",

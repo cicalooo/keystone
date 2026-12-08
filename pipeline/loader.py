@@ -276,6 +276,8 @@ class KeystonePipeline:
     ) -> dict[str, Any]:
         """Acquire Berth ComfyUI turn, build Krea 2 Turbo graph, and submit."""
         turn = await self.berth.acquire_comfy_turn()
+        if not self.comfy._ws_connected:
+            await self.comfy.ensure_ws_connected(timeout_s=3.0)
         graph, meta = self.build_krea2_workflow(req, stack_id=stack_id, stage_paths=stage_paths)
         submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
         prompt_id = await self.comfy.submit_workflow(graph, submit_url=submit_url)
@@ -313,6 +315,8 @@ class KeystonePipeline:
     ) -> dict[str, Any]:
         """Acquire Berth ComfyUI turn, build MiniMax H3 Image graph, and submit."""
         turn = await self.berth.acquire_comfy_turn()
+        if not self.comfy._ws_connected:
+            await self.comfy.ensure_ws_connected(timeout_s=3.0)
         graph, meta = self.build_h3_image_workflow(req, stack_id=stack_id, stage_paths=stage_paths)
         submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
         prompt_id = await self.comfy.submit_workflow(graph, submit_url=submit_url)
@@ -347,6 +351,8 @@ class KeystonePipeline:
     ) -> dict[str, Any]:
         """Acquire Berth ComfyUI turn, build Keystone+Core MiniMax H3 graph, and submit."""
         turn = await self.berth.acquire_comfy_turn()
+        if not self.comfy._ws_connected:
+            await self.comfy.ensure_ws_connected(timeout_s=3.0)
         graph, meta = self.build_workflow(req, stage_paths=stage_paths)
         submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
         prompt_id = await self.comfy.submit_workflow(graph, submit_url=submit_url)
@@ -381,6 +387,9 @@ class KeystonePipeline:
                 "leases": berth_status["leases"],
                 "waiters": berth_status["waiters"],
                 "squatters": berth_status["squatters"],
+                "other_apps_mib": berth_status.get("other_apps_mib", 0),
+                "other_apps": berth_status.get("other_apps", []),
+                "usable_lease_mib": berth_status.get("usable_lease_mib", 0),
                 "glimmer_budget": berth_status["glimmer_budget"],
             },
             "comfy": {

@@ -19,6 +19,9 @@ for arg in "$@"; do
   esac
 done
 
+# A teardown must run to the end: ignore Ctrl+C / hang-up once started (re-run to retry).
+trap '' INT HUP
+
 LLM_WAIT=15
 COMFY_WAIT=30
 # ninfer-serve writes its prefix-cache file on SIGTERM; never cut that short.
@@ -139,6 +142,8 @@ if [ "$STOP_ALL" -eq 1 ]; then
     ensure_dead "berth gateway" "stale berth gateway"
     ensure_dead "berth daemon" "stale berth daemon"
     ensure_dead "server\.app" "stale Studio server"
+    # The Studio re-launches Berth on settings changes; never leave its pids behind.
+    rm -f "$PID_DIR/berth-daemon.pid" "$PID_DIR/berth-gateway.pid" "$PID_DIR/comfyui.pid"
     if ss -tln 2>/dev/null | grep -q ":8190 "; then
         echo "[keystone] Port 8190 still busy; stopping listeners..." >&2
         pids8190="$(ss -tlnp 2>/dev/null | grep ":8190 " | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true)"

@@ -69,7 +69,8 @@ def test_local_comfy_model_discovery_and_gguf_present(tmp_path):
     assert default_cfg.cf3090.megapixels == 0.4
     assert default_cfg.generation.steps == 6
     assert default_cfg.generation.seed == 0
-    assert default_cfg.generation.sampler_name == "er_sde"
+    assert default_cfg.generation.sampler_name == "res_multistep"
+    assert default_cfg.generation.scheduler == "flow_turbo"
     assert default_cfg.attention.preset == "h3_auto"
     assert default_cfg.attention.cache_preset == "off"
     assert default_cfg.llm.context_length == 32768
@@ -80,6 +81,8 @@ def test_local_comfy_model_discovery_and_gguf_present(tmp_path):
     assert default_cfg.generation.loras == []
 
     # Build a synthetic ComfyUI + LLM store in tmp_path
+    from pipeline.config import PipelineConfig
+
     models_dir = tmp_path / "models"
     llm_dir = tmp_path / "llm"
     _write_dummy_safetensors(models_dir / "diffusion_models" / "minimax_h3_base.safetensors")
@@ -129,6 +132,8 @@ def test_attention_and_cache_presets_complete():
 
 
 def test_corrupted_clip_excluded_and_config_roundtrip(tmp_path):
+    from pipeline.config import PipelineConfig
+
     models_dir = tmp_path / "models"
     (models_dir / "text_encoders").mkdir(parents=True)
     # Corrupted safetensors header must be excluded and recorded in corrupted_models
@@ -204,3 +209,83 @@ def test_h3_17k_plus_5_duration_snapping_math():
         for mode in ("down", "nearest", "up"):
             n, _ = snap_h3_duration(s, mode)
             assert n >= 5 and n % 17 == 5
+
+
+def test_settings_persist_across_restart_ninfer_tae_and_image_configs(tmp_path):
+    """Restarting (load_pipeline_config) must preserve ninfer backend, live_preview.tae_decoder,
+    krea2 edit/sampling fields, h3_image.prompt_preset, and use_video_audio=False."""
+    from pipeline.config import PipelineConfig
+
+    models_dir = tmp_path / "models"
+    (models_dir / "vae_approx").mkdir(parents=True)
+    (models_dir / "llm").mkdir(parents=True)
+    _write_dummy_safetensors(models_dir / "vae_approx" / "custom_tae.safetensors")
+    ninfer_path = models_dir / "llm" / "qwen4-test.ninfer"
+    ninfer_path.write_bytes(b"NINF" + b"\0" * 16)
+
+    cfg_file = tmp_path / "config.json"
+    cfg = PipelineConfig(config_path=str(cfg_file), state_dir=str(tmp_path / "state"))
+    cfg.comfy.comfy_root = str(tmp_path / "no_comfy")
+    cfg.model_stores.comfy_model_dirs = [str(models_dir)]
+    cfg.model_stores.llm_model_dirs = [str(models_dir / "llm")]
+    cfg.llm.backend = "ninfer"
+    cfg.llm.ninfer_model_path = str(ninfer_path)
+    cfg.llm.max_tokens = 12288
+    cfg.llm.video_fps = 3.0
+    cfg.live_preview.tae_decoder = "custom_tae.safetensors"
+    cfg.comfy.default_tae_decoder = "custom_tae.safetensors"
+    cfg.generation.use_video_audio = False
+    cfg.krea2.prompt_preset = "krea2_photoreal"
+    cfg.krea2.edit_profile = "general_v2"
+    cfg.krea2.ref_boost = 3.5
+    cfg.krea2.ref_boost_first = 1.4
+    cfg.krea2.grounding_px = 1024
+    cfg.krea2.fit_mode = "crop (legacy)"
+    cfg.krea2.ref_position = "beside (right of target)"
+    cfg.krea2.bypass_edit = True
+    cfg.h3_image.prompt_preset = "h3_img_editorial"
+    save_pipeline_config(cfg)
+
+    reloaded = load_pipeline_config(cfg_file)
+    assert reloaded.llm.backend == "ninfer"
+    assert reloaded.llm.ninfer_model_path == str(ninfer_path)
+    assert reloaded.llm.max_tokens == 12288
+    assert reloaded.llm.video_fps == 3.0
+    assert reloaded.live_preview.tae_decoder == "custom_tae.safetensors"
+    assert reloaded.comfy.default_tae_decoder == "custom_tae.safetensors"
+    assert reloaded.generation.use_video_audio is False
+    assert reloaded.krea2.prompt_preset == "krea2_photoreal"
+    assert reloaded.krea2.edit_profile == "general_v2"
+    assert reloaded.krea2.ref_boost == 3.5
+    assert reloaded.krea2.ref_boost_first == 1.4
+    assert reloaded.krea2.grounding_px == 1024
+    assert reloaded.krea2.fit_mode == "crop (legacy)"
+    assert reloaded.krea2.ref_position == "beside (right of target)"
+    assert reloaded.krea2.bypass_edit is True
+    assert reloaded.h3_image.prompt_preset == "h3_img_editorial"
+
+
+def test_legacy_res4com_migration_and_krea2_sampler_lock(tmp_path):
+    cfg_file = tmp_path / "legacy_config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "generation": {
+                    "sampler_name": "res4com_turbo",
+                    "scheduler": "ddim_uniform",
+                },
+                "krea2": {
+                    "sampler_name": "er_sde",
+                    "scheduler": "power_shift",
+                    "steps": 16,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_pipeline_config(cfg_file)
+    assert cfg.generation.sampler_name == "res_multistep"
+    assert cfg.generation.scheduler == "flow_turbo"
+    assert cfg.krea2.sampler_name == "euler"
+    assert cfg.krea2.scheduler == "simple"
+    assert cfg.krea2.steps == 8

@@ -377,6 +377,7 @@ def test_llm_switch_restarts_daemon_not_just_gateway(tmp_path):
     import os
     import shutil
     import subprocess
+    import time
 
     from pipeline.berth import BerthClient
 
@@ -402,6 +403,10 @@ def test_llm_switch_restarts_daemon_not_just_gateway(tmp_path):
         cfg.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
         client = BerthClient(cfg)
 
+        for _ in range(25):
+            if client._berth_proc_pid("berth-daemon") == old.pid:
+                break
+            time.sleep(0.01)
         assert client._berth_proc_pid("berth-daemon") == old.pid
         assert client._berth_proc_pid("berth-gateway") is None
 
@@ -479,6 +484,7 @@ def test_reload_llm_engine_revives_missing_daemon_when_gateway_managed(tmp_path)
     import os
     import shutil
     import subprocess
+    import time
 
     from pipeline.berth import BerthClient
 
@@ -654,3 +660,142 @@ def test_midchat_modality_and_stack_switching_routes_cleanly(tmp_path):
             st.close()
 
     asyncio.run(_run())
+
+
+def test_acquire_comfy_turn_waits_for_llm_release_and_active_comfy_lease(tmp_path):
+    """Post-LLM acquire_comfy_turn must wait for LLM VRAM release and an active ComfyUI
+    lease before returning, preventing instant 'VRAM grow failed' on ComfyUI."""
+    import pipeline.berth as berth_mod
+    from pipeline.berth import BerthClient
+
+    cfg = load_pipeline_config(tmp_path / "nonexistent.json")
+    cfg.berth.vram_wait_timeout_s = 5.0
+    client = BerthClient(cfg)
+
+    class _FakePostResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeSess:
+        def __init__(self):
+            self.posts = []
+
+        def post(self, url, **kwargs):
+            self.posts.append((url, kwargs.get("json")))
+            return _FakePostResp()
+
+    fake_sess = _FakeSess()
+    statuses = [
+        {"leases": [{"engine": "keystone-ninfer", "state": "active"}, {"engine": "keystone-comfyui", "state": "parked"}]},
+        {"leases": [{"engine": "keystone-ninfer", "state": "draining"}, {"engine": "keystone-comfyui", "state": "waiting"}]},
+        {"leases": [{"engine": "keystone-comfyui", "state": "active"}]},
+    ]
+    vram_seq = [
+        (21000, ["ninfer-serve 21000 MiB"]),
+        (19500, ["ninfer-serve 19500 MiB"]),
+        (0, []),
+    ]
+    idx = {"s": 0, "v": 0}
+
+    async def _cli_status(*, max_age_s=None):
+        i = min(idx["s"], len(statuses) - 1)
+        idx["s"] += 1
+        return statuses[i]
+
+    def _fake_llm_vram(device_index=0):
+        i = min(idx["v"], len(vram_seq) - 1)
+        idx["v"] += 1
+        return vram_seq[i]
+
+    orig_llm_vram = berth_mod.gpu_llm_vram_mib
+    berth_mod.gpu_llm_vram_mib = _fake_llm_vram
+    try:
+        client.is_gateway_reachable = AsyncMock(return_value=True)
+        client.query_berth_cli_status = _cli_status
+        client._get_session = AsyncMock(return_value=fake_sess)
+        client._is_comfy_direct_ready = AsyncMock(return_value=True)
+        client.engine_lease_wait_reason = lambda eng, since: ""
+
+        res = asyncio.run(client.acquire_comfy_turn())
+        assert res["mode"] == "berth_gateway"
+        assert res["berth_daemon_up"] is True
+        assert idx["s"] >= 3
+        assert idx["v"] >= 3
+        assert any("/v1/berth/switch" in u for u, _ in fake_sess.posts)
+    finally:
+        berth_mod.gpu_llm_vram_mib = orig_llm_vram
+        asyncio.run(client.close())
+
+
+def test_acquire_comfy_turn_raises_clear_error_when_llm_fails_to_release(tmp_path):
+    """If the LLM never releases VRAM before timeout, acquire_comfy_turn must fail
+    clearly instead of submitting onto a full GPU."""
+    import pipeline.berth as berth_mod
+    from pipeline.berth import BerthClient
+
+    cfg = load_pipeline_config(tmp_path / "nonexistent.json")
+    client = BerthClient(cfg)
+
+    orig_llm_vram = berth_mod.gpu_llm_vram_mib
+    berth_mod.gpu_llm_vram_mib = lambda device_index=0: (20500, ["ninfer-serve 20500 MiB"])
+    try:
+        client.is_gateway_reachable = AsyncMock(return_value=False)
+        client.suspend_managed_ninfer = AsyncMock(return_value=False)
+        client.stop_managed_llm = AsyncMock()
+        client.wait_llm_vram_released = AsyncMock(
+            return_value={"ok": False, "llm_vram_mib": 20500, "llm_processes": ["ninfer-serve 20500 MiB"], "free_gb": 2.0, "used_gb": 22.0}
+        )
+        try:
+            asyncio.run(client.acquire_comfy_turn())
+            raise AssertionError("Expected RuntimeError when LLM holds VRAM")
+        except RuntimeError as exc:
+            assert "did not release VRAM" in str(exc)
+            assert "20500" in str(exc)
+    finally:
+        berth_mod.gpu_llm_vram_mib = orig_llm_vram
+        asyncio.run(client.close())
+
+
+def test_berth_status_prefers_active_lease_over_parked_and_includes_desktop_apps(tmp_path):
+    """get_status() must report the active engine as holder even when ComfyUI is parked
+    first in leases, and generate_berth_toml() must allow desktop apps and size llama.cpp."""
+    import pipeline.berth as berth_mod
+    from pipeline.berth import BerthClient, generate_berth_toml, llamacpp_needs_mib
+
+    gguf = tmp_path / "qwen35.gguf"
+    gguf.write_bytes(b"\0" * 1024)
+    cfg = load_pipeline_config(tmp_path / "nonexistent.json")
+    cfg.llm.model_path = str(gguf)
+    cfg.hardware.vram_gib = 24.0
+
+    client = BerthClient(cfg)
+    orig_other = berth_mod.gpu_other_apps_mib
+    berth_mod.gpu_other_apps_mib = lambda device_index=0: (900, ["Discord 900 MiB"])
+    try:
+        client.is_gateway_reachable = AsyncMock(return_value=True)
+        client.query_berth_cli_status = AsyncMock(
+            return_value={
+                "leases": [
+                    {"engine": "keystone-comfyui", "state": "parked"},
+                    {"engine": "keystone-ninfer", "state": "active"},
+                ],
+                "waiters": [],
+                "squatters": [],
+            }
+        )
+        st = asyncio.run(client.get_status())
+        assert st["holder"] == "keystone-ninfer"
+        assert st["other_apps_mib"] == 900
+        assert st["usable_lease_mib"] == 24 * 1024 - 900 - berth_mod.NINFER_FIT_MARGIN_MIB
+
+        toml = generate_berth_toml(cfg)
+        assert '"Discord"' in toml
+        assert llamacpp_needs_mib(cfg.llm, 24.0) >= 2048
+    finally:
+        berth_mod.gpu_other_apps_mib = orig_other
+        asyncio.run(client.close())

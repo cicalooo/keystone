@@ -326,3 +326,23 @@ def test_krea2_custom_synced_aspect_ratio_and_unassigned_lora():
     except MissingEditLoraError as exc2:
         assert exc2.missing_slots == ["identity_v2"]
         assert exc2.expected_filenames["identity_v2"] == "krea2_identity_edit_v2_missing.safetensors"
+
+
+def test_krea2_enforces_euler_simple_8_steps_always():
+    cfg = _cfg_with_krea2_models(with_edit_loras=True)
+    req = Krea2GenerationRequest(
+        prompt="Editorial portrait",
+        mode="KREA2_T2I",
+        steps=20,
+        sampler_name="er_sde",
+        scheduler="power_shift",
+    )
+    graph, meta = build_krea2_workflow(req, cfg)
+    assert meta["sampler_name"] == "euler"
+    assert meta["scheduler"] == "simple"
+    assert meta["steps"] == 8
+    ks = next(n for n in graph.values() if n["class_type"] == "KSamplerSelect")
+    sched = next(n for n in graph.values() if n["class_type"] == "BasicScheduler")
+    assert ks["inputs"]["sampler_name"] == "euler"
+    assert sched["inputs"]["scheduler"] == "simple"
+    assert sched["inputs"]["steps"] == 8

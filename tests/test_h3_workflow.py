@@ -544,3 +544,38 @@ def test_keep_reference_audio_and_audio_refs_wire_into_graph():
     enc_aud = next(n for n in graph_aud.values() if n["class_type"] == "KeystoneReferenceEncodes")
     assert enc_aud["inputs"]["ref_video_use_own_audio"] is False
     assert "ref_audios.ref_audio_1" in enc_aud["inputs"]
+
+
+def test_h3_guider_and_sampler_rework():
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+
+    # Default cfg=1.0 -> BasicGuider (no ConditioningZeroOut / CFGGuider), res_multistep + flow_turbo
+    g_turbo, m_turbo = build_h3_workflow(H3GenerationRequest(prompt="Turbo check.", mode="T2VA"), cfg)
+    assert _validate_subset(g_turbo) == []
+    ctypes_t = {n["class_type"] for n in g_turbo.values()}
+    assert "BasicGuider" in ctypes_t
+    assert "CFGGuider" not in ctypes_t and "ConditioningZeroOut" not in ctypes_t
+    assert "KeystoneTurboPreset" not in ctypes_t
+    assert m_turbo["sampler_name"] == "res_multistep"
+    assert m_turbo["scheduler"] == "flow_turbo"
+    ks = next(n for n in g_turbo.values() if n["class_type"] == "KSamplerSelect")
+    assert ks["inputs"]["sampler_name"] == "res_multistep"
+
+    # Legacy res4com_turbo migrates cleanly to res_multistep; cfg > 1.0 uses CFGGuider
+    g_cfg, m_cfg = build_h3_workflow(
+        H3GenerationRequest(prompt="Legacy + CFG.", mode="T2VA", cfg=2.5, sampler_name="res4com_turbo"),
+        cfg,
+    )
+    assert _validate_subset(g_cfg) == []
+    ctypes_c = {n["class_type"] for n in g_cfg.values()}
+    assert "CFGGuider" in ctypes_c and "ConditioningZeroOut" in ctypes_c
+    assert "KeystoneTurboPreset" not in ctypes_c
+    assert m_cfg["sampler_name"] == "res_multistep"
+
+    # ER-SDE emits SamplerER_SDE in ODE mode
+    g_er, _ = build_h3_workflow(
+        H3GenerationRequest(prompt="ER-SDE check.", mode="T2VA", sampler_name="er_sde", scheduler="power_shift"),
+        cfg,
+    )
+    er = next(n for n in g_er.values() if n["class_type"] == "SamplerER_SDE")
+    assert er["inputs"] == {"solver_type": "ODE", "max_stage": 3, "eta": 0.0, "s_noise": 1.0}

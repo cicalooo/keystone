@@ -26,13 +26,21 @@ from pipeline.config import (
     GENERATION_PRESETS,
     H3_ASPECT_RATIOS,
     HARDWARE_PROFILES,
+    KREA2_LOCKED_SAMPLER,
+    KREA2_LOCKED_SCHEDULER,
+    KREA2_LOCKED_STEPS,
+    SAMPLER_SCHEDULER_CATALOG,
     _pick_existing,
     discover_local_models,
     normalize_attention_preset,
+    normalize_compile_dit,
+    normalize_sampler_name,
+    normalize_scheduler_name,
     is_valid_aspect_ratio,
     parse_aspect_ratio_wh,
     save_pipeline_config,
 )
+from pipeline.schemas import apply_config_patch
 from pipeline.berth import (
     NINFER_LAUNCH_KEYS,
     apply_ninfer_settings,
@@ -255,6 +263,7 @@ class StudioServer:
         self._sessions: dict[str, dict[str, Any]] = {}
         self._active_chat_cancel: asyncio.Event | None = None
         self._telemetry_task: asyncio.Task[None] | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._last_prompt_id: str | None = None
         self._job_timing: dict[str, dict[str, Any]] = {}
         self._watchdog_task: asyncio.Task[None] | None = None
@@ -893,6 +902,7 @@ class StudioServer:
         data = await self.pipeline.bootstrap()
         data["hardware_profiles"] = HARDWARE_PROFILES
         data["generation_presets"] = GENERATION_PRESETS
+        data["sampler_scheduler_catalog"] = SAMPLER_SCHEDULER_CATALOG
         data["vault"] = self.vault.status()
         data["hf_token"] = self._hf_token_status()
         data["downloads"] = self.downloads.list_jobs()
@@ -1442,8 +1452,8 @@ class StudioServer:
             steps=steps_val,
             cfg=float(body.get("cfg") if body.get("cfg") is not None else cfg.generation.cfg),
             seed=int(body["seed"]) if body.get("seed") is not None else int(cfg.generation.seed),
-            sampler_name=str(body.get("sampler_name") or cfg.generation.sampler_name or "er_sde"),
-            scheduler=str(body.get("scheduler") or cfg.generation.scheduler or "power_shift"),
+            sampler_name=normalize_sampler_name(body.get("sampler_name") or cfg.generation.sampler_name, "minimax_h3"),
+            scheduler=normalize_scheduler_name(body.get("scheduler") or cfg.generation.scheduler, "minimax_h3"),
             shift_video=float(body.get("shift_video") or cfg.generation.shift_video or 12.0),
             shift_audio=float(body.get("shift_audio") or cfg.generation.shift_audio or 3.0),
             attention_preset=body.get("attention_preset") or None,
@@ -1523,24 +1533,24 @@ class StudioServer:
             )
         defs = (stack or {}).get("defaults") or {}
         raw_ar, _, _ = parse_aspect_ratio_wh(
-            str(body.get("aspect_ratio") or defs.get("aspect_ratio") or cfg.h3_image.aspect_ratio or "16:9"),
+            str(body.get("aspect_ratio") or cfg.h3_image.aspect_ratio or defs.get("aspect_ratio") or "16:9"),
             "16:9",
         )
-        mp_raw = body.get("megapixels") if body.get("megapixels") is not None else defs.get("megapixels", cfg.h3_image.megapixels)
+        mp_raw = body.get("megapixels") if body.get("megapixels") is not None else cfg.h3_image.megapixels
         mp_val = round(max(0.5, min(16.0, float(mp_raw or 4.0))), 2)
-        steps_raw = body.get("steps") if body.get("steps") is not None else defs.get("steps", cfg.h3_image.steps)
+        steps_raw = body.get("steps") if body.get("steps") is not None else cfg.h3_image.steps
         steps_val = max(1, min(50, int(steps_raw or 6)))
-        denoise_raw = body.get("denoise") if body.get("denoise") is not None else defs.get("denoise", cfg.h3_image.denoise)
+        denoise_raw = body.get("denoise") if body.get("denoise") is not None else cfg.h3_image.denoise
         denoise_val = round(max(0.05, min(1.0, float(denoise_raw if denoise_raw is not None else 0.75))), 2)
         anchor_ref = bool(
             body["anchor_ref_latents"]
             if "anchor_ref_latents" in body and body["anchor_ref_latents"] is not None
-            else defs.get("anchor_ref_latents", cfg.h3_image.anchor_ref_latents)
+            else cfg.h3_image.anchor_ref_latents
         )
         match_src = bool(
             body["match_source_size"]
             if "match_source_size" in body and body["match_source_size"] is not None
-            else defs.get("match_source_size", cfg.h3_image.match_source_size)
+            else cfg.h3_image.match_source_size
         )
         if not ref_images:
             eff_mode = "H3_IMG_T2I"
@@ -1549,7 +1559,11 @@ class StudioServer:
         else:
             eff_mode = "H3_IMG_REF"
 
-        loras_in = body["loras"] if "loras" in body and body["loras"] is not None else cfg.h3_image.loras
+        loras_in = (
+            body["loras"]
+            if "loras" in body and body["loras"] is not None
+            else (cfg.generation.loras or cfg.h3_image.loras)
+        )
         req = H3ImageGenerationRequest(
             prompt=str(body.get("prompt") or "").strip(),
             mode=eff_mode,
@@ -1560,8 +1574,14 @@ class StudioServer:
             denoise=denoise_val,
             anchor_ref_latents=anchor_ref,
             match_source_size=match_src,
-            sampler_name=str(body.get("sampler_name") or defs.get("sampler_name") or cfg.h3_image.sampler_name or "euler"),
-            scheduler=str(body.get("scheduler") or defs.get("scheduler") or cfg.h3_image.scheduler or "simple"),
+            sampler_name=normalize_sampler_name(
+                body.get("sampler_name") or cfg.h3_image.sampler_name or defs.get("sampler_name"),
+                "minimax_h3_image",
+            ),
+            scheduler=normalize_scheduler_name(
+                body.get("scheduler") or cfg.h3_image.scheduler or defs.get("scheduler"),
+                "minimax_h3_image",
+            ),
             unet_name=body.get("unet_name") or None,
             unet_weight_dtype=body.get("unet_weight_dtype") or None,
             compute_dtype=body.get("compute_dtype") or None,
@@ -1576,6 +1596,9 @@ class StudioServer:
             ref_images=ref_images,
             loras=list(loras_in or []),
             lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
+            compile_dit=normalize_compile_dit(
+                body.get("compile_dit") if "compile_dit" in body else cfg.h3_image.compile_dit
+            ),
         )
         return req, attachments, (stack.get("id") if stack else None)
 
@@ -1612,22 +1635,33 @@ class StudioServer:
         mp_val = round(max(0.1, min(2.0, float(body.get("megapixels") if body.get("megapixels") is not None else cfg.krea2.megapixels))), 2)
         steps_val = max(1, min(50, int(body.get("steps") if body.get("steps") is not None else cfg.krea2.steps)))
         batch_val = max(1, min(4, int(body.get("batch_size") or body.get("batch_count") or cfg.krea2.batch_size or 1)))
-        edit_profile = str(body.get("edit_profile") or ed.get("active_profile") or "identity_v2_restage")
+        edit_profile = str(body.get("edit_profile") or cfg.krea2.edit_profile or ed.get("active_profile") or "identity_v2_restage")
         if edit_profile not in KREA2_EDIT_PROFILES:
             edit_profile = "identity_v2_restage"
-        bypass_edit = bool(body.get("bypass_edit", ed.get("bypass_edit", False)))
+        bypass_edit = bool(
+            body["bypass_edit"]
+            if "bypass_edit" in body and body["bypass_edit"] is not None
+            else cfg.krea2.bypass_edit
+        )
         eff_mode = "KREA2_EDIT" if (ref_images and not bypass_edit and requested_mode != "KREA2_T2I") else "KREA2_T2I"
-        loras_in = body["loras"] if "loras" in body and body["loras"] is not None else cfg.krea2.loras
+        loras_in = (
+            body["loras"]
+            if "loras" in body and body["loras"] is not None
+            else (cfg.generation.loras or cfg.krea2.loras)
+        )
+        ref_boost_val = body.get("ref_boost")
+        if ref_boost_val is None and cfg.krea2.ref_boost is not None:
+            ref_boost_val = cfg.krea2.ref_boost
         req = Krea2GenerationRequest(
             prompt=str(body.get("prompt") or "").strip(),
             mode=eff_mode,
             aspect_ratio=raw_ar,
             megapixels=mp_val,
-            steps=steps_val,
+            steps=KREA2_LOCKED_STEPS,
             seed=int(body["seed"]) if body.get("seed") is not None else int(cfg.generation.seed),
             batch_size=batch_val,
-            sampler_name=str(body.get("sampler_name") or cfg.krea2.sampler_name or "euler"),
-            scheduler=str(body.get("scheduler") or cfg.krea2.scheduler or "simple"),
+            sampler_name=KREA2_LOCKED_SAMPLER,
+            scheduler=KREA2_LOCKED_SCHEDULER,
             unet_name=body.get("unet_name") or None,
             unet_weight_dtype=body.get("unet_weight_dtype") or None,
             compute_dtype=body.get("compute_dtype") or None,
@@ -1641,17 +1675,32 @@ class StudioServer:
             vae_name=body.get("vae_name") or None,
             edit_profile=edit_profile,
             edit_loras=dict(body.get("edit_loras") or {}),
-            hybrid_strength=float(body.get("hybrid_strength") if body.get("hybrid_strength") is not None else ed.get("hybrid_strength", 0.6)),
-            ref_boost=float(body["ref_boost"]) if body.get("ref_boost") is not None else None,
-            ref_boost_first=float(body.get("ref_boost_first") if body.get("ref_boost_first") is not None else ed.get("ref_boost_first", 1.0)),
-            grounding_px=int(body.get("grounding_px") if body.get("grounding_px") is not None else ed.get("grounding_px", 768)),
-            fit_mode=str(body.get("fit_mode") or ed.get("fit_mode") or "fit"),
-            ref_position=str(body.get("ref_position") or ed.get("ref_position") or "auto (recipe)"),
-            ref_position_first=str(body.get("ref_position_first") or ed.get("ref_position_first") or "auto (recipe)"),
+            hybrid_strength=float(
+                body.get("hybrid_strength")
+                if body.get("hybrid_strength") is not None
+                else cfg.krea2.hybrid_strength
+            ),
+            ref_boost=float(ref_boost_val) if ref_boost_val is not None else None,
+            ref_boost_first=float(
+                body.get("ref_boost_first")
+                if body.get("ref_boost_first") is not None
+                else cfg.krea2.ref_boost_first
+            ),
+            grounding_px=int(
+                body.get("grounding_px")
+                if body.get("grounding_px") is not None
+                else cfg.krea2.grounding_px
+            ),
+            fit_mode=str(body.get("fit_mode") or cfg.krea2.fit_mode or ed.get("fit_mode") or "fit"),
+            ref_position=str(body.get("ref_position") or cfg.krea2.ref_position or ed.get("ref_position") or "auto (recipe)"),
+            ref_position_first=str(body.get("ref_position_first") or cfg.krea2.ref_position_first or ed.get("ref_position_first") or "auto (recipe)"),
             bypass_edit=bypass_edit,
             ref_images=ref_images,
             loras=list(loras_in or []),
             lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
+            compile_dit=normalize_compile_dit(
+                body.get("compile_dit") if "compile_dit" in body else cfg.krea2.compile_dit
+            ),
         )
         return req, attachments, (stack.get("id") if stack else None)
 
@@ -2045,6 +2094,8 @@ class StudioServer:
                 )
 
     async def handle_cancel(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
         # scope: "chat" stops only the streaming LLM turn, "render" only ComfyUI jobs, "all" both.
         # Stopping a render must never kill a chat turn that is already running (and vice versa).
         try:
@@ -2089,7 +2140,9 @@ class StudioServer:
             elif st == "running" and pid:
                 running_pids.append(pid)
         if running_pids:
-            asyncio.create_task(self._reconcile_cancelled_jobs(running_pids))
+            t = asyncio.create_task(self._reconcile_cancelled_jobs(running_pids))
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
         return web.json_response(
             {
                 "chat_cancelled": chat_cancelled,
@@ -2099,7 +2152,55 @@ class StudioServer:
             }
         )
 
+    @staticmethod
+    def _compact_remix_meta(job: dict[str, Any]) -> dict[str, Any]:
+        m = dict(job.get("meta") or {})
+        out: dict[str, Any] = {
+            "job_id": job.get("id") or "",
+            "prompt": m.get("prompt") or "",
+            "modality": m.get("modality") or ("image" if str(job.get("mode") or "").startswith(("KREA2", "H3_IMG")) else "video"),
+            "adapter": m.get("adapter") or "",
+            "mode": m.get("mode") or job.get("mode") or "",
+            "seed": m.get("seed"),
+            "sampler_name": m.get("sampler_name") or "",
+            "scheduler": m.get("scheduler") or "",
+            "steps": m.get("steps") or job.get("total_steps"),
+            "cfg": m.get("cfg"),
+            "megapixels": m.get("megapixels"),
+            "aspect_ratio": m.get("aspect_ratio") or job.get("aspect_ratio") or "",
+            "duration": m.get("requested_duration_s") or job.get("duration"),
+            "attention_preset": m.get("attention_preset") or job.get("attention_preset") or "",
+            "cache_preset": m.get("cache_preset") or job.get("cache_preset") or "off",
+            "loras": list(m.get("user_loras") if "user_loras" in m else (m.get("loras") or [])),
+            "unet": m.get("unet") or "",
+        }
+        for opt_k in ("edit_profile", "ref_boost", "denoise", "anchor_ref_latents", "match_source_size"):
+            if opt_k in m:
+                out[opt_k] = m[opt_k]
+        return out
+
     async def handle_list_outputs(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        by_rel: dict[str, dict[str, Any]] = {}
+        by_name: dict[str, dict[str, Any]] = {}
+        if self.vault.is_unlocked:
+            try:
+                for job in self.store.list_jobs(limit=200):
+                    compact = self._compact_remix_meta(job)
+                    if not compact.get("prompt"):
+                        continue
+                    for out in job.get("outputs") or []:
+                        if not isinstance(out, dict):
+                            continue
+                        rel = str(out.get("rel_path") or "").lstrip("/")
+                        fname = str(out.get("filename") or "")
+                        if rel and rel not in by_rel:
+                            by_rel[rel] = compact
+                        if fname and fname not in by_name:
+                            by_name[fname] = compact
+            except Exception:
+                pass
         items: list[dict[str, Any]] = []
         if self.output_root.is_dir():
             for p in self.output_root.rglob("*"):
@@ -2107,8 +2208,9 @@ class StudioServer:
                     continue
                 if p.suffix.lower() not in (".mp4", ".webm", ".mkv", ".png", ".jpg", ".webp"):
                     continue
-                rel = str(p.relative_to(self.output_root))
+                rel = str(p.relative_to(self.output_root)).replace("\\", "/")
                 st = p.stat()
+                matched_meta = by_rel.get(rel) or by_name.get(p.name)
                 items.append(
                     {
                         "filename": p.name,
@@ -2117,12 +2219,15 @@ class StudioServer:
                         "kind": "video" if p.suffix.lower() in (".mp4", ".webm", ".mkv") else "image",
                         "size_mb": round(st.st_size / (1024 ** 2), 2),
                         "mtime": st.st_mtime,
+                        "job_meta": matched_meta,
                     }
                 )
         items.sort(key=lambda x: x["mtime"], reverse=True)
         return web.json_response({"outputs": items[:200]})
 
     async def handle_serve_output(self, request: web.Request) -> web.StreamResponse:
+        if deny := self._check_stream_access(request, require_token_header=False, require_unlocked=False):
+            return deny
         sub = request.match_info["subpath"].lstrip("/")
         target = (self.output_root / sub).resolve()
         if not target.is_relative_to(self.output_root) or not target.is_file():
@@ -2130,12 +2235,18 @@ class StudioServer:
         return web.FileResponse(target)
 
     async def handle_berth_status(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
         return web.json_response(await self.pipeline.telemetry())
 
     async def handle_berth_park_comfy(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
         return web.json_response(await self.pipeline.berth.park_comfyui())
 
     async def handle_berth_stop_llm(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
         return web.json_response(await self.pipeline.berth.stop_llm())
 
     async def handle_refresh_models(self, request: web.Request) -> web.Response:
@@ -2172,245 +2283,17 @@ class StudioServer:
         })
 
     async def handle_update_settings(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
         body = await request.json()
         cfg = self.pipeline.config
-        if "active_modality" in body and str(body["active_modality"]).lower() in ("video", "image"):
-            cfg.active_modality = str(body["active_modality"]).lower()
-        if "active_video_stack_id" in body and body["active_video_stack_id"]:
-            cfg.active_video_stack_id = str(body["active_video_stack_id"])
-        if "active_image_stack_id" in body and body["active_image_stack_id"]:
-            cfg.active_image_stack_id = str(body["active_image_stack_id"])
-        for sec_name, target in (
-            ("hardware", cfg.hardware),
-            ("attention", cfg.attention),
-            ("cf3090", cfg.cf3090),
-            ("generation", cfg.generation),
-            ("krea2", cfg.krea2),
-            ("h3_image", cfg.h3_image),
-            ("live_preview", cfg.live_preview),
-            ("ui", cfg.ui),
-            ("llm", cfg.llm),
-            ("comfy", cfg.comfy),
-            ("model_stores", cfg.model_stores),
-        ):
-            sub = body.get(sec_name)
-            if isinstance(sub, dict):
-                for k, v in sub.items():
-                    if not hasattr(target, k):
-                        continue
-                    if sec_name == "hardware":
-                        if k == "profile":
-                            p_str = str(v or "rtx_3090_24gb")
-                            setattr(target, k, p_str if p_str in HARDWARE_PROFILES else "custom")
-                        elif k == "vram_gib":
-                            try:
-                                setattr(target, k, round(max(4.0, min(256.0, float(v))), 1))
-                            except (TypeError, ValueError):
-                                pass
-                        elif k == "vram_guard_max_mp":
-                            try:
-                                setattr(target, k, round(max(0.1, min(2.0, float(v))), 2))
-                            except (TypeError, ValueError):
-                                pass
-                        elif k == "vram_guard_max_duration":
-                            try:
-                                setattr(target, k, round(max(1.0, min(150.0, float(v))), 1))
-                            except (TypeError, ValueError):
-                                pass
-                        elif k == "allow_vae_preview":
-                            setattr(target, k, bool(v))
-                        else:
-                            setattr(target, k, str(v or ""))
-                        continue
-                    if sec_name == "attention" and k == "preset":
-                        setattr(target, k, normalize_attention_preset(v))
-                        continue
-                    if sec_name == "live_preview" and k == "vae_preview":
-                        setattr(target, k, str(v) if cfg.hardware.allow_vae_preview else "off")
-                        continue
-                    if sec_name == "live_preview" and k == "pip_auto_open":
-                        setattr(target, k, bool(v))
-                        continue
-                    if sec_name == "ui":
-                        if k == "chat_display":
-                            if str(v) in ("auto", "open", "collapsed"):
-                                setattr(target, k, str(v))
-                        elif k in ("pip_auto_open", "sidebar_collapsed", "video_muted"):
-                            setattr(target, k, bool(v))
-                        elif k == "theme":
-                            t = str(v or "").strip()
-                            if t:
-                                setattr(target, k, t)
-                        elif k == "custom_theme" and isinstance(v, dict):
-                            allowed_keys = {
-                                "scheme", "bg", "bg_elev", "bg_card", "border",
-                                "text", "text_dim", "accent", "text_on_accent",
-                                "green", "amber", "red", "radius", "border_w",
-                                "font", "blur",
-                            }
-                            clean_ct: dict[str, Any] = {}
-                            for ck, cv in v.items():
-                                if ck not in allowed_keys:
-                                    continue
-                                if ck == "scheme":
-                                    clean_ct[ck] = "light" if str(cv).lower() == "light" else "dark"
-                                elif ck == "radius":
-                                    try:
-                                        clean_ct[ck] = max(0, min(20, int(cv)))
-                                    except (TypeError, ValueError):
-                                        pass
-                                elif ck == "border_w":
-                                    try:
-                                        clean_ct[ck] = max(1, min(3, int(cv)))
-                                    except (TypeError, ValueError):
-                                        pass
-                                elif ck == "blur":
-                                    clean_ct[ck] = bool(cv)
-                                elif ck == "font":
-                                    f_val = str(cv or "sans").lower()
-                                    if f_val in ("sans", "mono", "serif"):
-                                        clean_ct[ck] = f_val
-                                else:
-                                    s_val = str(cv or "").strip()
-                                    if re.fullmatch(r"#[0-9a-fA-F]{3,8}", s_val):
-                                        clean_ct[ck] = s_val
-                            setattr(target, k, clean_ct)
-                        continue
-                    if sec_name == "generation" and k == "seed":
-                        try:
-                            s_val = int(v)
-                            setattr(target, k, -1 if s_val < 0 else min((1 << 50) - 1, s_val))
-                        except (TypeError, ValueError):
-                            pass
-                        continue
-                    if sec_name == "generation" and k == "loras" and isinstance(v, list):
-                        clean_loras: list[dict[str, Any]] = []
-                        for row in v:
-                            if not isinstance(row, dict):
-                                continue
-                            name = str(row.get("lora") or row.get("name") or "").strip()
-                            if not name:
-                                continue
-                            try:
-                                strength = round(float(row.get("strength", 1.0)), 3)
-                            except (TypeError, ValueError):
-                                strength = 1.0
-                            is_on = bool(row["on"]) if "on" in row else bool(row.get("enabled", True))
-                            clean_loras.append({"on": is_on, "lora": name, "strength": strength})
-                        setattr(target, k, clean_loras)
-                        continue
-                    if sec_name == "generation" and k == "steps":
-                        try:
-                            setattr(target, k, max(1, min(50, int(v))))
-                        except (TypeError, ValueError):
-                            pass
-                        continue
-                    if sec_name == "generation" and k == "aspect_ratio":
-                        ar_str = str(v or "").strip()
-                        if is_valid_aspect_ratio(ar_str):
-                            setattr(target, k, ar_str)
-                        continue
-                    if sec_name in ("krea2", "h3_image") and k == "aspect_ratio":
-                        ar_str = str(v or "").strip()
-                        if is_valid_aspect_ratio(ar_str):
-                            setattr(target, k, ar_str)
-                        continue
-                    if sec_name == "cf3090" and k == "megapixels":
-                        try:
-                            setattr(target, k, round(max(0.1, min(2.0, float(v))), 2))
-                        except (TypeError, ValueError):
-                            pass
-                        continue
-                    if sec_name == "krea2":
-                        if k == "native_preview_enabled":
-                            setattr(target, k, bool(v))
-                            continue
-                        if k == "native_preview_method":
-                            m = str(v or "auto").lower()
-                            if m in ("auto", "latent2rgb", "taesd", "none"):
-                                setattr(target, k, m)
-                            continue
-                        if k == "native_preview_size":
-                            try:
-                                setattr(target, k, max(128, min(1024, int(v))))
-                            except (TypeError, ValueError):
-                                pass
-                            continue
-                    if sec_name == "h3_image":
-                        if k == "mode":
-                            m = str(v or "H3_IMG_T2I").upper()
-                            if m in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"):
-                                setattr(target, k, m)
-                            continue
-                        if k == "megapixels":
-                            try:
-                                setattr(target, k, round(max(0.5, min(16.0, float(v))), 2))
-                            except (TypeError, ValueError):
-                                pass
-                            continue
-                        if k == "steps":
-                            try:
-                                setattr(target, k, max(1, min(50, int(v))))
-                            except (TypeError, ValueError):
-                                pass
-                            continue
-                        if k == "denoise":
-                            try:
-                                setattr(target, k, round(max(0.05, min(1.0, float(v))), 2))
-                            except (TypeError, ValueError):
-                                pass
-                            continue
-                        if k in ("anchor_ref_latents", "match_source_size"):
-                            setattr(target, k, bool(v))
-                            continue
-                    if sec_name == "comfy":
-                        if k == "ram_profile":
-                            rp = str(v or "auto").lower()
-                            if rp in ("auto", "conservative", "balanced", "performance", "custom"):
-                                setattr(target, k, rp)
-                            continue
-                        if k == "cache_mode":
-                            cm = str(v or "auto").lower()
-                            if cm in ("auto", "ram", "lru", "none"):
-                                setattr(target, k, cm)
-                            continue
-                        if k == "prefetch_weights":
-                            setattr(target, k, v if isinstance(v, bool) else str(v).lower() in ("1", "true", "on", "yes"))
-                            continue
-                        if k == "prefetch_max_gib":
-                            try:
-                                setattr(target, k, round(max(0.0, min(64.0, float(v))), 1))
-                            except (TypeError, ValueError):
-                                pass
-                            continue
-                        if k == "disable_pinned_memory":
-                            pm = str(v or "auto").lower()
-                            if pm in ("auto", "on", "off"):
-                                setattr(target, k, pm)
-                            continue
-                        if k in ("cache_ram_active_gb", "cache_ram_inactive_gb", "vram_headroom_gb"):
-                            try:
-                                cap = 16.0 if k == "vram_headroom_gb" else 512.0
-                                setattr(target, k, round(max(0.0, min(cap, float(v))), 1))
-                            except (TypeError, ValueError):
-                                pass
-                            continue
-                        if k == "cache_lru_size":
-                            try:
-                                setattr(target, k, max(1, min(32, int(v))))
-                            except (TypeError, ValueError):
-                                pass
-                            continue
-                    setattr(target, k, v)
-        lp_sub = body.get("live_preview") if isinstance(body.get("live_preview"), dict) else {}
-        ui_sub = body.get("ui") if isinstance(body.get("ui"), dict) else {}
-        if "pip_auto_open" in lp_sub:
-            cfg.ui.pip_auto_open = bool(cfg.live_preview.pip_auto_open)
-        elif "pip_auto_open" in ui_sub:
-            cfg.live_preview.pip_auto_open = bool(cfg.ui.pip_auto_open)
+        apply_config_patch(cfg, body, valid_edit_profiles=set(KREA2_EDIT_PROFILES.keys()))
         save_pipeline_config(cfg)
-        if isinstance(body.get("comfy"), dict) or any(
-            k in (body.get("krea2") or {}) for k in ("native_preview_enabled", "native_preview_method", "native_preview_size")
+        if (
+            isinstance(body.get("comfy"), dict)
+            or isinstance(body.get("llm"), dict)
+            or "vram_gib" in (body.get("hardware") or {})
+            or any(k in (body.get("krea2") or {}) for k in ("native_preview_enabled", "native_preview_method", "native_preview_size"))
         ):
             try:
                 write_berth_toml(cfg)
@@ -3250,12 +3133,20 @@ def create_app(
     async def on_cleanup(_app: web.Application) -> None:
         if srv._watchdog_task:
             srv._watchdog_task.cancel()
+            try:
+                await srv._watchdog_task
+            except asyncio.CancelledError:
+                pass
         if srv._telemetry_task:
             srv._telemetry_task.cancel()
             try:
                 await srv._telemetry_task
             except asyncio.CancelledError:
                 pass
+        for t in list(srv._bg_tasks):
+            t.cancel()
+        if srv._bg_tasks:
+            await asyncio.gather(*list(srv._bg_tasks), return_exceptions=True)
         await srv.downloads.close()
         await pipe.close()
         st.close()

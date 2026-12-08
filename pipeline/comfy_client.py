@@ -34,6 +34,8 @@ class ComfyAPIClient:
         self._ws_task: asyncio.Task[None] | None = None
         self._handlers: list[EventHandler] = []
         self._ws_connected: bool = False
+        self._ws_wake = asyncio.Event()
+        self._ws_connected_ev = asyncio.Event()
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -74,6 +76,17 @@ class ComfyAPIClient:
         if self._session and not self._session.closed:
             await self._session.close()
 
+    async def ensure_ws_connected(self, timeout_s: float = 3.0) -> bool:
+        """Wake the WebSocket reconnect loop and wait briefly for a live connection."""
+        if self._ws_connected:
+            return True
+        self._ws_wake.set()
+        try:
+            await asyncio.wait_for(self._ws_connected_ev.wait(), timeout=max(0.1, float(timeout_s)))
+            return True
+        except asyncio.TimeoutError:
+            return self._ws_connected
+
     async def _ws_loop(self) -> None:
         while True:
             try:
@@ -81,6 +94,7 @@ class ComfyAPIClient:
                 ws_url = self._ws_url()
                 async with sess.ws_connect(ws_url, heartbeat=25.0, max_msg_size=64 * 1024 * 1024) as ws:
                     self._ws_connected = True
+                    self._ws_connected_ev.set()
                     await self._emit({"type": "comfy_ws_status", "connected": True})
                     async for msg in ws:
                         if msg.type == aiohttp.WSMsgType.TEXT:
@@ -99,8 +113,13 @@ class ComfyAPIClient:
                 if self._ws_connected:
                     LOGGER.info("ComfyUI WS disconnected (%s); retrying...", exc)
                 self._ws_connected = False
+                self._ws_connected_ev.clear()
                 await self._emit({"type": "comfy_ws_status", "connected": False})
-                await asyncio.sleep(2.0)
+                self._ws_wake.clear()
+                try:
+                    await asyncio.wait_for(self._ws_wake.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
 
     async def _handle_text_message(self, payload: dict[str, Any]) -> None:
         ev_type = payload.get("type")
@@ -188,7 +207,6 @@ class ComfyAPIClient:
             "KeystoneReferenceGeneration",
             "KeystoneH3AddGuide",
             "KeystoneSaveVideo",
-            "KeystoneTurboPreset",
             "KeystoneKrea2Edit",
             "KeystoneKrea2EditOptions",
             "BasicGuider",

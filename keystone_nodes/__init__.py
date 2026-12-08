@@ -18,7 +18,7 @@ from .media import (
 from .model_loader import KeystoneDiffusionModelLoader
 from .model_paths_api import register_model_paths_route
 from .reference import KeystoneReferenceEncodes, KeystoneReferenceGeneration
-from .samplers import KeystoneTurboPreset, register_power_shift_scheduler
+from .samplers import register_keystone_schedulers
 
 LOG = logging.getLogger("Keystone")
 
@@ -34,7 +34,6 @@ KEYSTONE_NODES: list[type[io.ComfyNode]] = [
     KeystoneReferenceGeneration,
     KeystoneH3AddGuide,
     KeystoneSaveVideo,
-    KeystoneTurboPreset,
     KeystoneKrea2Edit,
     KeystoneKrea2EditOptions,
 ]
@@ -46,9 +45,9 @@ class KeystoneExtension(ComfyExtension):
 
 
 async def comfy_entrypoint() -> KeystoneExtension:
-    register_power_shift_scheduler()
+    register_keystone_schedulers()
     register_model_paths_route()
-    LOG.info("Keystone: loaded %d V3 nodes + power_shift scheduler", len(KEYSTONE_NODES))
+    LOG.info("Keystone: loaded %d V3 nodes + custom schedulers (power_shift, flow_turbo)", len(KEYSTONE_NODES))
     return KeystoneExtension()
 
 

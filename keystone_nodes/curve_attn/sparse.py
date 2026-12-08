@@ -537,15 +537,23 @@ def _step_of(decision):
 
 
 def _offload_plan(plan):
-    """Move a CUDA reblock plan's tensors to host RAM for cross-step caching."""
+    """Move a CUDA reblock plan's tensors to pinned host RAM for cross-step caching."""
     if not plan["src"].is_cuda:
         return plan
+
+    def _to_host(t):
+        cpu_t = t.to("cpu")
+        try:
+            return cpu_t.pin_memory()
+        except RuntimeError:
+            return cpu_t
+
     return {
         **plan,
-        "src": plan["src"].to("cpu"),
-        "inv": plan["inv"].to("cpu"),
-        "live": plan["live"].to("cpu"),
-        "block_len": plan["block_len"].to("cpu"),
+        "src": _to_host(plan["src"]),
+        "inv": _to_host(plan["inv"]),
+        "live": _to_host(plan["live"]),
+        "block_len": _to_host(plan["block_len"]),
     }
 
 
@@ -610,7 +618,7 @@ def _run_reblock(state, q, k, v, views, heads, skip_reshape, skip_output_reshape
     live = plan["live"]
     block_len = plan["block_len"]
     del plan
-    src_gpu = src if src.device == device else src.to(device)
+    src_gpu = src if src.device == device else src.to(device, non_blocking=src.is_pinned())
     del src
     qs, ks, vs = gather_heads(qs, ks, vs, src_gpu, dead, video_start, suffix=suffix)
     del src_gpu
@@ -624,11 +632,11 @@ def _run_reblock(state, q, k, v, views, heads, skip_reshape, skip_output_reshape
     if summary == "reweighted" and state.reweight_failed is not None:
         summary = "pooled"
     out = None
-    block_len_gpu = block_len if block_len.device == device else block_len.to(device)
+    block_len_gpu = block_len if block_len.device == device else block_len.to(device, non_blocking=block_len.is_pinned())
     del block_len
     try:
         if summary == "reweighted":
-            live_gpu = live if live.device == device else live.to(device)
+            live_gpu = live if live.device == device else live.to(device, non_blocking=live.is_pinned())
             try:
                 out = reweighted_attention(
                     qs, ks, vs,
@@ -668,7 +676,7 @@ def _run_reblock(state, q, k, v, views, heads, skip_reshape, skip_output_reshape
         LOG.warning("%s: %s; using dense for this run", WHO, state.failure_reason)
         return dense(state.failure_reason)
     del qs, ks, vs, block_len_gpu, live
-    inv_gpu = inv if inv.device == device else inv.to(device)
+    inv_gpu = inv if inv.device == device else inv.to(device, non_blocking=inv.is_pinned())
     del inv
     out = scatter_heads(out, inv_gpu, video_start, suffix=suffix)
     del inv_gpu
@@ -695,27 +703,32 @@ def make_attention_override(state: SparseState, previous=None):
                  skip_reshape=False, skip_output_reshape=False, **kwargs):
         transformer_options = kwargs.get("transformer_options") or {}
 
-        def dense(reason=None, count=True):
-            return _run_dense(state, previous, q, k, v, heads, mask, attn_precision,
-                              skip_reshape, skip_output_reshape, kwargs,
-                              reason=reason, count=count)
-
         decision, reason, passthrough = state.resolve(transformer_options)
         if decision is None:
-            return dense(reason, count=not passthrough)
+            return _run_dense(state, previous, q, k, v, heads, mask, attn_precision,
+                              skip_reshape, skip_output_reshape, kwargs,
+                              reason=reason, count=not passthrough)
         if mask is not None:
-            return dense("attention mask present")
+            return _run_dense(state, previous, q, k, v, heads, mask, attn_precision,
+                              skip_reshape, skip_output_reshape, kwargs,
+                              reason="attention mask present")
         if state.failure_reason is not None:
-            return dense(state.failure_reason)
+            return _run_dense(state, previous, q, k, v, heads, mask, attn_precision,
+                              skip_reshape, skip_output_reshape, kwargs,
+                              reason=state.failure_reason)
         if not getattr(state, "sol_available", True):
-            return dense(state.sol_unavailable_reason
-                         or "Comfy Kitchen sol_attn is not available on this GPU; using dense")
+            return _run_dense(state, previous, q, k, v, heads, mask, attn_precision,
+                              skip_reshape, skip_output_reshape, kwargs,
+                              reason=(state.sol_unavailable_reason
+                                      or "Comfy Kitchen sol_attn is not available on this GPU; using dense"))
         owned = isinstance(q, AttentionTensorContainer)
         inputs = [tensor.peek() for tensor in (q, k, v)] if owned else [q, k, v]
         tokens = inputs[0].shape[2] if skip_reshape else inputs[0].shape[1]
         if tokens < state.min_tokens:
             del inputs
-            return dense(f"{tokens} tokens < min_tokens {state.min_tokens}")
+            return _run_dense(state, previous, q, k, v, heads, mask, attn_precision,
+                              skip_reshape, skip_output_reshape, kwargs,
+                              reason=f"{tokens} tokens < min_tokens {state.min_tokens}")
         if skip_reshape:
             b, _, _, dim_head = inputs[0].shape
             qs, ks, vs = (t.transpose(1, 2) for t in inputs)
@@ -726,7 +739,15 @@ def make_attention_override(state: SparseState, previous=None):
         del inputs
         reason = _ineligible(qs, ks, vs, dim_head)
         if reason is not None:
-            return dense(reason)
+            return _run_dense(state, previous, q, k, v, heads, mask, attn_precision,
+                              skip_reshape, skip_output_reshape, kwargs,
+                              reason=reason)
+
+        def dense(fallback_reason=None, count=True):
+            return _run_dense(state, previous, q, k, v, heads, mask, attn_precision,
+                              skip_reshape, skip_output_reshape, kwargs,
+                              reason=fallback_reason, count=count)
+
         if state.selection == "reblock":
             views = [qs, ks, vs]
             del qs, ks, vs

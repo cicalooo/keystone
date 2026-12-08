@@ -9,6 +9,9 @@ from .config import (
     H3_ASPECT_RATIOS,
     H3ImageGenerationRequest,
     PipelineConfig,
+    normalize_compile_dit,
+    normalize_sampler_name,
+    normalize_scheduler_name,
     parse_aspect_ratio_wh,
 )
 from .h3_workflow import _GraphBuilder, _clamp, _normalize_lora_rows
@@ -105,8 +108,8 @@ def build_h3_image_workflow(
     width, height = solve_h3_image_dimensions(aspect_ratio, megapixels)
     steps = max(1, min(50, int(req.steps or config.h3_image.steps or 6)))
     seed = secrets.randbelow(2**31 - 1) if int(req.seed) < 0 else int(req.seed)
-    sampler_name = str(req.sampler_name or config.h3_image.sampler_name or "euler")
-    scheduler = str(req.scheduler or config.h3_image.scheduler or "simple")
+    sampler_name = normalize_sampler_name(req.sampler_name or config.h3_image.sampler_name, "minimax_h3_image")
+    scheduler = normalize_scheduler_name(req.scheduler or config.h3_image.scheduler, "minimax_h3_image")
 
     raw_refs = [p for p in (req.ref_images or []) if p]
     if len(raw_refs) > H3_IMAGE_MAX_REFS:
@@ -161,6 +164,16 @@ def build_h3_image_workflow(
             lora_inputs[f"lora_{idx}"] = row
         lora_id = g.add("KeystoneLoras", lora_inputs, title="Keystone LoRAs (H3 Image)")
         model_ref = [lora_id, 0]
+
+    # 2b. Opt-in torch.compile / CUDA Graph wrapper for fixed-shape image inference
+    compile_dit = normalize_compile_dit(req.compile_dit if req.compile_dit is not None else getattr(config.h3_image, "compile_dit", "off"))
+    if compile_dit in ("inductor", "cudagraphs"):
+        tc_id = g.add(
+            "TorchCompileModel",
+            {"model": model_ref, "backend": compile_dit},
+            title=f"TorchCompileModel ({compile_dit})",
+        )
+        model_ref = [tc_id, 0]
 
     # 3. Load MiniMax Qwen3-VL CLIP & H3 Image VAE
     clip_id = g.add(
@@ -229,7 +242,14 @@ def build_h3_image_workflow(
         title="BasicGuider (CFG 1.0 PDD)",
     )
     noise_id = g.add("RandomNoise", {"noise_seed": seed}, title="RandomNoise")
-    samp_id = g.add("KSamplerSelect", {"sampler_name": sampler_name}, title=f"KSamplerSelect ({sampler_name})")
+    if sampler_name == "er_sde":
+        samp_id = g.add(
+            "SamplerER_SDE",
+            {"solver_type": "ODE", "max_stage": 3, "eta": 0.0, "s_noise": 1.0},
+            title="Sampler ER-SDE (ODE)",
+        )
+    else:
+        samp_id = g.add("KSamplerSelect", {"sampler_name": sampler_name}, title=f"KSamplerSelect ({sampler_name})")
     sched_id = g.add(
         "BasicScheduler",
         {"model": model_ref, "scheduler": scheduler, "steps": steps, "denoise": denoise},
@@ -259,6 +279,7 @@ def build_h3_image_workflow(
         "modality": "image",
         "adapter": "minimax_h3_image",
         "mode": effective_mode,
+        "prompt": req.prompt,
         "seed": seed,
         "cfg": H3_IMAGE_CFG_LOCKED,
         "steps": steps,
@@ -282,6 +303,7 @@ def build_h3_image_workflow(
         "user_loras": user_loras,
         "loras": user_loras,
         "lora_quantized_layers": lora_quantized_layers,
+        "compile_dit": compile_dit,
         "cond_node_id": cond_id,
         "save_node_id": save_id,
         "notes": notes,

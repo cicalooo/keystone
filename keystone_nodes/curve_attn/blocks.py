@@ -47,31 +47,43 @@ class CurveBlockDispatch:
 
     def block_attention(self, options):
         """Chunked attention of the provider that owns this step, if any."""
-        for state, fn in reversed(self.providers):
+        providers = self.providers
+        if len(providers) == 1:
+            state, fn = providers[0]
+            decision, _, _ = state.resolve(options)
+            return fn if decision is not None else None
+        for state, fn in reversed(providers):
             decision, _, _ = state.resolve(options)
             if decision is not None:
                 return fn
         return None
 
+    def _run_fresh(self, options, block_args, block_extra):
+        attention = self.block_attention(options)
+        if attention is not None:
+            local = dict(block_args)
+            local["attention"] = attention
+            return block_extra["original_block"](local)
+        if self.foreign is not None:
+            return self.foreign(block_args, block_extra)
+        return block_extra["original_block"](block_args)
+
     def __call__(self, args, extra):
         options = args["transformer_options"]
-
-        def fresh(block_args, block_extra):
-            attention = self.block_attention(options)
-            if attention is not None:
-                local = dict(block_args)
-                local["attention"] = attention
-                return block_extra["original_block"](local)
-            if self.foreign is not None:
-                return self.foreign(block_args, block_extra)
-            return block_extra["original_block"](block_args)
-
         cache = self.cache
         run = cache.run_scope.current() if cache is not None else None
         if run is None:
-            return fresh(args, extra)
-        return run.cache.call(self.index, self.count, args, extra,
-                              partial(cache.metadata, options, run), fresh)
+            return self._run_fresh(options, args, extra)
+        first = 0 if cache.span == "whole" else 1
+        meta = partial(cache.metadata, options, run) if self.index == first else None
+        return run.cache.call(
+            self.index,
+            self.count,
+            args,
+            extra,
+            meta,
+            lambda block_args, block_extra: self._run_fresh(options, block_args, block_extra),
+        )
 
 
 def _dit(model_options) -> dict:

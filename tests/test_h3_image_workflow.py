@@ -115,7 +115,20 @@ def test_h3_image_t2i_ref_and_i2i_workflows():
     assert "KeystoneTurboPreset" not in ctypes
     clip_node = next(n for n in g_t2i.values() if n["class_type"] == "CLIPLoader")
     assert clip_node["inputs"]["type"] == "minimax"
+    assert m_t2i["sampler_name"] == "euler"
+    assert m_t2i["scheduler"] == "simple"
+    assert m_t2i["steps"] == 6
     assert not validate_workflow_against_object_info(g_t2i, obj_info)
+
+    # 1b. ER-SDE uses SamplerER_SDE ODE node cleanly
+    g_er, m_er = build_h3_image_workflow(
+        H3ImageGenerationRequest(prompt="ER-SDE H3 image.", sampler_name="er_sde", scheduler="beta"),
+        cfg,
+    )
+    assert m_er["sampler_name"] == "er_sde"
+    assert m_er["scheduler"] == "beta"
+    er_node = next(n for n in g_er.values() if n["class_type"] == "SamplerER_SDE")
+    assert er_node["inputs"] == {"solver_type": "ODE", "max_stage": 3, "eta": 0.0, "s_noise": 1.0}
 
     # 2. Ref-to-Image mode with up to 16 refs, match_source_size=True, anchor_ref_latents=False
     refs18 = [f"ref_{i}.png" for i in range(1, 19)]
@@ -208,7 +221,8 @@ def test_h3_image_discovery_stack_migration_recipes_and_vlm(tmp_path):
 
     schema = build_stack_override_schema(h3img_stack, cfg.discovered_models)
     keys = {f["key"] for f in schema["fields"]}
-    assert "defaults.denoise" in keys and "defaults.anchor_ref_latents" in keys
+    assert {"components.unet", "components.clip", "components.vae", "loader.compute_dtype"} <= keys
+    assert not any(k.startswith(("defaults.", "edit_defaults.")) for k in keys)
     unet_field = next(f for f in schema["fields"] if f["key"] == "components.unet")
     assert unet_field["options"][0] == "minimax_h3_image_pruned_w4a8.safetensors"
     assert "minimax_h3_ref2va_pruned_w6a8.safetensors" in unet_field["options"]

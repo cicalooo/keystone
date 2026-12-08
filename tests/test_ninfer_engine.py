@@ -247,20 +247,55 @@ def test_ninfer_503_loading_is_retried_then_streams(tmp_path):
 def test_ninfer_expert_residency_and_lease_fit_the_card(tmp_path):
     from pipeline.berth import ninfer_expert_residency, ninfer_needs_mib, ninfer_usable_mib
 
+    orig_other = berth_mod.gpu_other_apps_mib
+    berth_mod.gpu_other_apps_mib = lambda device_index=0: (1707, ["Discord 791 MiB"])  # measured desktop
+    try:
+        _residency_checks(tmp_path, ninfer_expert_residency, ninfer_needs_mib, ninfer_usable_mib)
+    finally:
+        berth_mod.gpu_other_apps_mib = orig_other
+
+
+def _residency_checks(tmp_path, ninfer_expert_residency, ninfer_needs_mib, ninfer_usable_mib):
     model = _qwen4_model(tmp_path)
     with open(model, "r+b") as f:  # sparse 20.4 GiB file, like the Qwen4 IQ4_XS artifact
         f.truncate(int(20.45 * 1024 ** 3))
     llm = LLMConfig(backend="ninfer", ninfer_serve_bin=str(_fake_serve(tmp_path, _ALL_FLAGS + " --expert-residency")),
                     ninfer_model_path=str(model))
     usable = ninfer_usable_mib(24.0)
-    assert ninfer_expert_residency(llm, 24.0) == "host"  # does not fit beside a desktop
-    assert ninfer_needs_mib(llm, 24.0) <= usable <= 22446  # Berth could free 22446 MiB here
+    assert usable == 24 * 1024 - 1707 - berth_mod.NINFER_FIT_MARGIN_MIB
+    assert ninfer_expert_residency(llm, 24.0) == "host"  # does not fit beside the desktop apps
+    assert ninfer_needs_mib(llm, 24.0) == berth_mod.NINFER_HOST_EXPERTS_LEASE_MIB < 21000
     berth_mod._HELP_CACHE.clear()
     cmd = build_ninfer_serve_command(llm, 24.0)
     assert cmd[cmd.index("--expert-residency") + 1] == "host"
     assert ninfer_expert_residency(llm, 48.0) == "device"  # a bigger card keeps experts on the GPU
     llm.ninfer_expert_residency = "device"
-    assert ninfer_expert_residency(llm, 24.0) == "device" and ninfer_needs_mib(llm, 24.0) == usable
+    want = int(20.45 * 1024) + berth_mod.NINFER_RUNTIME_OVERHEAD_MIB
+    assert ninfer_expert_residency(llm, 24.0) == "device" and abs(ninfer_needs_mib(llm, 24.0) - want) <= 1
 
     dense = LLMConfig(backend="ninfer", ninfer_model_path=str(_qwen35_model(tmp_path)))
     assert ninfer_expert_residency(dense, 24.0) == ""  # no experts: flag not passed
+
+
+def test_engine_lease_wait_reason_reads_berth_engine_log(tmp_path):
+    import os
+    import time
+
+    from pipeline.berth import BerthClient
+
+    home = os.environ.get("HOME")
+    os.environ["HOME"] = str(tmp_path)
+    try:
+        log_dir = tmp_path / ".local" / "state" / "berth" / "engines"
+        log_dir.mkdir(parents=True)
+        log = log_dir / "keystone-ninfer.log"
+        since = time.time() - 1
+        log.write_text("old line\nberth: waiting: next in line: needs 22016 MiB; at most 21906 MiB can be freed\n")
+        client = BerthClient.__new__(BerthClient)
+        assert "can be freed" in client.engine_lease_wait_reason("keystone-ninfer", since)
+        log.write_text(log.read_text() + "berth: granted\nninfer listening\n")
+        assert client.engine_lease_wait_reason("keystone-ninfer", since) == ""
+        assert client.engine_lease_wait_reason("keystone-ninfer", time.time() + 60) == ""  # stale log
+        assert client.engine_lease_wait_reason("missing-engine", since) == ""
+    finally:
+        os.environ["HOME"] = home or ""

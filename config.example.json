@@ -77,7 +77,9 @@
     "cache_ram_inactive_gb": 0.0,
     "cache_lru_size": 2,
     "disable_pinned_memory": "auto",
-    "vram_headroom_gb": 1.0
+    "vram_headroom_gb": 1.0,
+    "prefetch_weights": true,
+    "prefetch_max_gib": 16.0
   },
   "hardware": {
     "profile": "auto",
@@ -136,10 +138,11 @@
     "steps": 6,
     "cfg": 1.0,
     "seed": 0,
-    "sampler_name": "er_sde",
-    "scheduler": "power_shift",
+    "sampler_name": "res_multistep",
+    "scheduler": "flow_turbo",
     "shift_video": 12.0,
     "shift_audio": 3.0,
+    "use_video_audio": true,
     "lora_quantized_layers": "auto",
     "loras": []
   },
@@ -155,17 +158,60 @@
     "batch_size": 1,
     "sampler_name": "euler",
     "scheduler": "simple",
+    "prompt_preset": "krea2_auto",
+    "edit_profile": "identity_v2_restage",
+    "profile_boosts": {
+      "identity_v2_restage": 2.0,
+      "identity_v2_facelock": 1.5,
+      "general_v2": 4.0,
+      "identity_v1_2": 4.0,
+      "hybrid_v2": 2.5
+    },
+    "ref_boost": null,
+    "ref_boost_first": 1.0,
+    "fit_mode": "fit",
+    "ref_position": "auto (recipe)",
+    "ref_position_first": "auto (recipe)",
+    "grounding_px": 768,
+    "hybrid_strength": 0.6,
+    "bypass_edit": false,
+    "compile_dit": "off",
+    "loras": []
+  },
+  "h3_image": {
+    "mode": "H3_IMG_T2I",
+    "megapixels": 4.0,
+    "aspect_ratio": "16:9",
+    "steps": 6,
+    "batch_size": 1,
+    "sampler_name": "euler",
+    "scheduler": "simple",
+    "prompt_preset": "h3_img_auto",
+    "denoise": 0.75,
+    "anchor_ref_latents": true,
+    "match_source_size": false,
+    "compile_dit": "off",
     "loras": []
   },
   "live_preview": {
     "enabled": true,
+    "pip_auto_open": false,
     "tae_decoder": "auto",
     "preview_frames": 0,
     "preview_fps": 24,
     "max_resolution": 512,
-    "every_n_steps": 1,
+    "every_n_steps": 0,
     "tae_mode": "auto",
     "encode_quality": "auto",
     "vae_preview": "off"
+  },
+  "ui": {
+    "pip_auto_open": false,
+    "theme": "keystone",
+    "custom_theme": {},
+    "chat_display": "auto",
+    "sidebar_collapsed": false,
+    "video_muted": false,
+    "version": 1
   }
 }

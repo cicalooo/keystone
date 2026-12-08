@@ -62,13 +62,20 @@ class CFLoraBranch:
         self.bank: CFLoraBank = bank_patcher.model
         self.name = name
         self.original = original
+        idx = self.bank.index[name]
+        self._up_key = f"up{idx}"
+        self._down_key = f"down{idx}"
+        self._params = self.bank._parameters
 
     def __call__(self, input: torch.Tensor, *args, **kwargs):
         out = self.original(input, *args, **kwargs)
         if out.numel() == 0:
             return out
-        up, down = self.bank.get(self.name)
-        down_w = comfy.model_management.cast_to_device(down, input.device, input.dtype)
+        params = self._params
+        up = params[self._up_key]
+        down = params[self._down_key]
+        in_dev, in_dtype = input.device, input.dtype
+        down_w = down if (down.device == in_dev and down.dtype == in_dtype) else comfy.model_management.cast_to_device(down, in_dev, in_dtype)
         inp_2d = (
             input if input.ndim == 2
             else (input.view(-1, input.shape[-1]) if input.ndim > 2 and input.is_contiguous() else None)
@@ -81,32 +88,33 @@ class CFLoraBranch:
             and not (out.requires_grad or input.requires_grad)
             and (not torch.is_inference_mode_enabled() or out.is_inference())
         )
+        out_dev, out_dtype = out.device, out.dtype
         if can_addmm:
             out_2d = out.view(-1, out.shape[-1])
             if out_2d.shape[0] == inp_2d.shape[0]:
                 rows = inp_2d.shape[0]
+                up_w = up if (up.device == out_dev and up.dtype == out_dtype) else comfy.model_management.cast_to_device(up, out_dev, out_dtype)
                 if rows <= _BRANCH_ROW_CHUNK:
                     h = F.linear(inp_2d, down_w)
                     del down_w
-                    if h.dtype != out.dtype:
-                        h = h.to(out.dtype)
-                    up_w = comfy.model_management.cast_to_device(up, out.device, out.dtype)
+                    if h.dtype != out_dtype:
+                        h = h.to(out_dtype)
                     out_2d.addmm_(h, up_w.t())
                     return out
-                up_t = comfy.model_management.cast_to_device(up, out.device, out.dtype).t()
+                up_t = up_w.t()
                 for start in range(0, rows, _BRANCH_ROW_CHUNK):
                     end = start + _BRANCH_ROW_CHUNK
                     h = F.linear(inp_2d[start:end], down_w)
-                    if h.dtype != out.dtype:
-                        h = h.to(out.dtype)
+                    if h.dtype != out_dtype:
+                        h = h.to(out_dtype)
                     out_2d[start:end].addmm_(h, up_t)
                     del h
                 return out
         h = F.linear(input, down_w)
         del down_w
-        if h.dtype != out.dtype:
-            h = h.to(out.dtype)
-        up_w = comfy.model_management.cast_to_device(up, out.device, out.dtype)
+        if h.dtype != out_dtype:
+            h = h.to(out_dtype)
+        up_w = up if (up.device == out_dev and up.dtype == out_dtype) else comfy.model_management.cast_to_device(up, out_dev, out_dtype)
         delta = F.linear(h, up_w)
         del h, up_w
         if (type(out) is torch.Tensor

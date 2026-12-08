@@ -963,14 +963,13 @@ def _rgb_matrices(latent_format, device, dtype):
 
 
 def _rgb_tensor_to_pil(rgb):
-    """[T, H, W, 3] float/uint8 -> list of PIL frames (one frame at a time)."""
-    frames = []
-    for i in range(rgb.shape[0]):
-        frame = rgb[i]
-        if frame.dtype != torch.uint8:
-            frame = frame.float().mul(255.0).clamp_(0, 255).to(torch.uint8)
-        frames.append(Image.fromarray(frame.cpu().numpy()))
-    return frames
+    """[T, H, W, 3] float/uint8 -> list of PIL frames with a single bulk host copy."""
+    if rgb.shape[0] == 0:
+        return []
+    if rgb.dtype != torch.uint8:
+        rgb = rgb.float().mul(255.0).clamp_(0, 255).to(torch.uint8)
+    arr = rgb.contiguous().cpu().numpy()
+    return [Image.fromarray(arr[i]) for i in range(arr.shape[0])]
 
 
 def _latent_to_pil(video, latent_format, max_frames):

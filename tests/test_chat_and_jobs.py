@@ -193,7 +193,13 @@ def test_cancel_marks_queued_jobs_cancelled_and_blocks_late_progress(tmp_path):
         st.update_job_by_prompt_id("pid_running_1", status="running", step=2, total_steps=6)
 
         async with TestClient(TestServer(app)) as client:
-            resp = await client.post("/api/cancel")
+            import re
+            from server.app import STREAM_TOKEN_HEADER
+
+            html = await (await client.get("/")).text()
+            tok = re.search(r'name="keystone-stream-token" content="([^"]+)"', html).group(1)
+            hdrs = {STREAM_TOKEN_HEADER: tok}
+            resp = await client.post("/api/cancel", headers=hdrs)
             assert resp.status == 200
             data = await resp.json()
             assert data["comfy_interrupted"] is True
@@ -467,6 +473,7 @@ def test_stream_chat_model_never_served_raises_clear_error():
         finally:
             vllm_mod.MODEL_SERVED_TIMEOUT_S = real_timeout
             vllm_mod.MODEL_SERVED_POLL_S = real_poll
+            await berth.close()
 
     asyncio.run(_run())
 
@@ -798,21 +805,27 @@ def test_cancel_scopes_keep_chat_and_render_independent(tmp_path):
         app = create_app(pipeline=pipe, store=st)
         srv: StudioServer = app["studio_server"]
         async with TestClient(TestServer(app)) as client:
+            import re
+            from server.app import STREAM_TOKEN_HEADER
+
+            html = await (await client.get("/")).text()
+            tok = re.search(r'name="keystone-stream-token" content="([^"]+)"', html).group(1)
+            hdrs = {STREAM_TOKEN_HEADER: tok}
             # Stopping a render must not end the chat turn that is streaming.
             ev = asyncio.Event()
             srv._active_chat_cancel = ev
-            data = await (await client.post("/api/cancel", json={"scope": "render"})).json()
+            data = await (await client.post("/api/cancel", json={"scope": "render"}, headers=hdrs)).json()
             assert data["comfy_interrupted"] is True and data["chat_cancelled"] is False
             assert not ev.is_set()
             # Stopping the chat must not interrupt ComfyUI.
             pipe.comfy.interrupt.reset_mock()
-            data = await (await client.post("/api/cancel", json={"scope": "chat"})).json()
+            data = await (await client.post("/api/cancel", json={"scope": "chat"}, headers=hdrs)).json()
             assert data["chat_cancelled"] is True and ev.is_set()
             pipe.comfy.interrupt.assert_not_called()
             # No body = global stop (both), as before.
             ev2 = asyncio.Event()
             srv._active_chat_cancel = ev2
-            data = await (await client.post("/api/cancel")).json()
+            data = await (await client.post("/api/cancel", headers=hdrs)).json()
             assert data["scope"] == "all" and ev2.is_set() and data["comfy_interrupted"] is True
         st.close()
 
