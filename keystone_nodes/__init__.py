@@ -9,6 +9,7 @@ from .curve_attn import KeystoneCurveAttnCache, KeystoneCurveAttnSparse
 from .krea2_edit import KeystoneKrea2Edit, KeystoneKrea2EditOptions
 from .live_preview import KeystoneLivePreview
 from .loras.node import KeystoneLoras
+from .loras.sidecars import ensure_load_hook as ensure_h3_adaln_sidecar_hook
 from .media import (
     KeystoneH3AddGuide,
     KeystoneH3Frameset,
@@ -47,6 +48,7 @@ class KeystoneExtension(ComfyExtension):
 async def comfy_entrypoint() -> KeystoneExtension:
     register_keystone_schedulers()
     register_model_paths_route()
+    ensure_h3_adaln_sidecar_hook()
     LOG.info("Keystone: loaded %d V3 nodes + custom schedulers (power_shift, flow_turbo)", len(KEYSTONE_NODES))
     return KeystoneExtension()
 

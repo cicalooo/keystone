@@ -13,6 +13,7 @@ import folder_paths
 from comfy_api.latest import io
 
 from . import apply as apply_mod
+from . import sidecars as sidecar_mod
 
 LOG = logging.getLogger("cuteandfunny.cf_loras")
 
@@ -90,6 +91,11 @@ class KeystoneLoras(io.ComfyNode):
                             "branch: never modify a diffusion weight. merge: stock behaviour "
                             "(lossy on int4/w4a8).",
                 ),
+                io.Combo.Input(
+                    "adaln_port", options=["auto", "strip", "off"], default="auto", optional=True,
+                    tooltip="MiniMax H3 adaLN basis conversion: auto rebases dense (2688) <-> curve (8) "
+                            "pairs and emits bias deltas; strip drops mismatched pairs; off disables.",
+                ),
             ],
             outputs=[
                 io.Model.Output(display_name="MODEL"),
@@ -99,11 +105,22 @@ class KeystoneLoras(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, quantized_layers="auto", **kwargs) -> io.NodeOutput:
+    def execute(cls, model, quantized_layers="auto", adaln_port="auto", **kwargs) -> io.NodeOutput:
         entries = collect_rows(kwargs)
         if not entries:
-            return io.NodeOutput(model, "no LoRAs enabled")
-        patcher, report = apply_mod.apply_stack(model, entries, mode=quantized_layers)
+            has_adaln_patches = (
+                adaln_port != "off"
+                and sidecar_mod.is_h3_base(getattr(model, "model", None))
+                and any(
+                    isinstance(k, str) and k.endswith("adaln_proj.linear.weight")
+                    for k in (getattr(model, "patches", None) or {})
+                )
+            )
+            if not has_adaln_patches:
+                return io.NodeOutput(model, "no LoRAs enabled")
+        patcher, report = apply_mod.apply_stack(
+            model, entries, mode=quantized_layers, adaln_mode=adaln_port
+        )
         text = report.text()
         LOG.info("Keystone LoRAs:\n%s", text)
         return io.NodeOutput(patcher, text)

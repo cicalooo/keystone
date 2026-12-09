@@ -62,6 +62,7 @@ def main() -> int:
         "test_glimmer_video",
         "test_h3_workflow",
         "test_keystone_nodes",
+        "test_h3_adaln_lora",
         "test_krea2_edit_nodes",
         "test_stacks",
         "test_krea2_workflow",

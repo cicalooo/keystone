@@ -28,6 +28,8 @@ LOG = logging.getLogger("cuteandfunny.cf_loras")
 # is never truncated to ``.A``.  Used for Krea 2 aliasing and for the report's
 # matched/unmatched accounting on every architecture.
 _LORA_SUFFIXES = (
+    ".lora_linear_layer.down.weight", ".lora_linear_layer.up.weight",
+    "_lora.down.weight", "_lora.up.weight",
     ".lora_down.weight", ".lora_up.weight",
     ".lora_A.weight", ".lora_B.weight",
     ".lora_A.default.weight", ".lora_B.default.weight",
@@ -158,3 +160,28 @@ def extend_for_krea2(lora_sd: dict, key_map: dict, index: dict, model_keys) -> t
         key_map[body] = weight_key if weight_key in model_keys else module
         aliased.add(body)
     return out, len(aliased)
+
+
+def normalize_for_h3(lora_sd: dict, index: dict) -> tuple[dict, int]:
+    """Rewrite H3 LoRA keys onto canonical ``diffusion_model.<path>`` module keys.
+
+    Preserves non-adapter passenger tensors (e.g. ``adaln_t_table``) and leaves
+    unmatched keys (such as text-encoder keys) intact for ``match_stats``.
+    Returns ``(normalized_sd, normalized_module_count)``.
+    """
+    out: dict = {}
+    normalized: set[str] = set()
+    for key, value in lora_sd.items():
+        body, suffix = split_suffix(key)
+        if body is None:
+            out[key] = value
+            continue
+        new_suffix = _SUFFIX_REWRITE.get(suffix, suffix)
+        module = canonical_module(body, index)
+        if module is not None:
+            out[module + new_suffix] = value
+            if module != body or new_suffix != suffix:
+                normalized.add(module)
+        else:
+            out[body + new_suffix] = value
+    return out, len(normalized)

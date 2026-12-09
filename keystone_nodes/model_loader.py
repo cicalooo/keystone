@@ -10,6 +10,8 @@ import torch
 from comfy.cli_args import args
 from comfy_api.latest import io
 
+from .loras import sidecars as h3_sidecars
+
 LOG = logging.getLogger("Keystone.model_loader")
 
 _DTYPE_MAP = {
@@ -44,12 +46,17 @@ def _load_diffusion_model_keystone(
         prefix = comfy.sd.model_detection.unet_prefix_from_state_dict(sd)
         sd = comfy.utils.state_dict_prefix_replace(sd, {prefix: ""}, filter_keys=False)
 
+    h3_sidecars.ensure_load_hook()
     model = comfy.sd.load_diffusion_model_state_dict(
         sd,
         model_options=opts,
         metadata=metadata,
         disable_dynamic=disable_dynamic,
     )
+    if model is not None and h3_sidecars.is_h3_base(model.model) and h3_sidecars.collect(model) is None:
+        extra = h3_sidecars.peel(sd, "")
+        if extra:
+            h3_sidecars.attach(model.model, extra)
     model.cached_patcher_init = (_load_diffusion_model_keystone, (unet_path, opts, extra_state_dict))
     return model
 
