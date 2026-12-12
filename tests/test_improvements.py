@@ -142,6 +142,8 @@ def test_outputs_endpoint_attaches_job_meta_for_remix(tmp_path):
     async def _run():
         pipe = load_pipeline(cfg_path)
         pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
         pipe.config.comfy.comfy_root = str(tmp_path / "comfy")
         pipe.comfy.start_ws_listener = AsyncMock()
         vault = VaultManager(tmp_path / "vault.json", keyring=MemoryKeyring())

@@ -130,6 +130,13 @@ class StudioStore:
                 updated_at REAL NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS subjects (
+                id TEXT PRIMARY KEY,
+                data_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_jobs_prompt ON jobs(prompt_id);
             CREATE INDEX IF NOT EXISTS idx_jobs_conv ON jobs(conversation_id, created_at);
@@ -139,6 +146,8 @@ class StudioStore:
         cols = {row[1] for row in self._conn.execute("PRAGMA table_info(conversations)").fetchall()}
         if "ref_attachments_json" not in cols:
             self._conn.execute("ALTER TABLE conversations ADD COLUMN ref_attachments_json TEXT NOT NULL DEFAULT ''")
+        if "ref_subjects_json" not in cols:
+            self._conn.execute("ALTER TABLE conversations ADD COLUMN ref_subjects_json TEXT NOT NULL DEFAULT ''")
         self._conn.commit()
 
     def migrate_plaintext_to_encrypted(self) -> int:
@@ -146,11 +155,12 @@ class StudioStore:
         if not self.vault.is_unlocked:
             raise VaultLockedError("Cannot migrate plaintext rows while vault is locked.")
         specs = (
-            ("conversations", ("title", "ref_attachments_json")),
+            ("conversations", ("title", "ref_attachments_json", "ref_subjects_json")),
             ("messages", ("content", "reasoning", "h3_meta_json", "attachments_json", "metrics_json")),
             ("jobs", ("workflow_json", "meta_json", "outputs_json", "error")),
             ("attachments", ("filename",)),
             ("secrets", ("value",)),
+            ("subjects", ("data_json",)),
         )
         migrated_fields = 0
         for table, columns in specs:
@@ -181,11 +191,12 @@ class StudioStore:
         if not self.vault.is_unlocked:
             raise VaultLockedError("Cannot re-encrypt rows while vault is locked.")
         specs = (
-            ("conversations", ("title", "ref_attachments_json")),
+            ("conversations", ("title", "ref_attachments_json", "ref_subjects_json")),
             ("messages", ("content", "reasoning", "h3_meta_json", "attachments_json", "metrics_json")),
             ("jobs", ("workflow_json", "meta_json", "outputs_json", "error")),
             ("attachments", ("filename",)),
             ("secrets", ("value",)),
+            ("subjects", ("data_json",)),
         )
         reencrypted = 0
         for table, columns in specs:
@@ -222,6 +233,11 @@ class StudioStore:
             d["ref_attachments"] = json.loads(raw_refs) if raw_refs else []
         except (TypeError, json.JSONDecodeError):
             d["ref_attachments"] = []
+        raw_subj = self._dec("conversations", cid, "ref_subjects_json", d.pop("ref_subjects_json", "") or "")
+        try:
+            d["ref_subject_ids"] = [str(x) for x in json.loads(raw_subj)] if raw_subj else []
+        except (TypeError, json.JSONDecodeError):
+            d["ref_subject_ids"] = []
         return d
 
     def create_conversation(
@@ -295,6 +311,10 @@ class StudioStore:
         if "ref_attachments" in fields:
             updates["ref_attachments_json"] = self._enc(
                 "conversations", cid, "ref_attachments_json", json.dumps(fields["ref_attachments"] or [])
+            )
+        if "ref_subject_ids" in fields:
+            updates["ref_subjects_json"] = self._enc(
+                "conversations", cid, "ref_subjects_json", json.dumps([str(x) for x in fields["ref_subject_ids"] or []])
             )
         if not updates:
             return self.get_conversation(cid)
@@ -627,12 +647,17 @@ class StudioStore:
         hint = f"{pt[:5]}…{pt[-4:]}" if len(pt) > 10 else "••••"
         return {"configured": bool(pt), "hint": hint, "updated_at": float(row["updated_at"])}
 
-    def reset_all(self) -> dict[str, int]:
-        """Wipe all conversations, messages, jobs, attachments, and secrets while keeping vault DEK intact."""
+    def reset_all(self, include_subjects: bool = False) -> dict[str, int]:
+        """Wipe all conversations, messages, jobs, attachments, and secrets while keeping vault DEK intact.
+
+        Reference Cluster subjects survive unless ``include_subjects`` is set."""
         if not self.vault.is_unlocked:
             raise VaultLockedError("Vault is locked.")
         counts: dict[str, int] = {}
-        for tbl in ("messages", "jobs", "conversations", "attachments", "secrets"):
+        tables = ["messages", "jobs", "conversations", "attachments", "secrets"]
+        if include_subjects:
+            tables.append("subjects")
+        for tbl in tables:
             row = self._conn.execute(f"SELECT COUNT(*) AS n FROM {tbl}").fetchone()
             counts[tbl] = int(row["n"] or 0) if row else 0
             self._conn.execute(f"DELETE FROM {tbl}")
@@ -643,3 +668,46 @@ class StudioStore:
             pass
         self._enforce_file_perms()
         return counts
+
+    # ---------- Reference Cluster subjects ----------
+
+    def _hydrate_subject(self, row: sqlite3.Row) -> dict[str, Any]:
+        sid = str(row["id"])
+        raw = self._dec("subjects", sid, "data_json", row["data_json"] or "")
+        try:
+            data = json.loads(raw) if raw else {}
+        except (TypeError, json.JSONDecodeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.update({"id": sid, "created_at": float(row["created_at"]), "updated_at": float(row["updated_at"])})
+        data.setdefault("members", [])
+        return data
+
+    def list_subjects(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM subjects ORDER BY updated_at DESC").fetchall()
+        return [self._hydrate_subject(r) for r in rows]
+
+    def get_subject(self, sid: str) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM subjects WHERE id = ?", (sid,)).fetchone()
+        return self._hydrate_subject(row) if row else None
+
+    def save_subject(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Insert or replace a subject; everything but the id and timestamps is encrypted."""
+        sid = str(data.get("id") or f"subj_{uuid.uuid4().hex[:12]}")
+        payload = {k: v for k, v in data.items() if k not in ("id", "created_at", "updated_at")}
+        now = time.time()
+        enc = self._enc("subjects", sid, "data_json", json.dumps(payload))
+        cur = self._conn.execute("UPDATE subjects SET data_json = ?, updated_at = ? WHERE id = ?", (enc, now, sid))
+        if cur.rowcount == 0:
+            self._conn.execute(
+                "INSERT INTO subjects (id, data_json, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (sid, enc, now, now),
+            )
+        self._conn.commit()
+        return self.get_subject(sid)  # type: ignore[return-value]
+
+    def delete_subject(self, sid: str) -> bool:
+        cur = self._conn.execute("DELETE FROM subjects WHERE id = ?", (sid,))
+        self._conn.commit()
+        return cur.rowcount > 0

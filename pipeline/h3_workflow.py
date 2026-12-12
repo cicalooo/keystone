@@ -502,11 +502,40 @@ def build_h3_workflow(
         aid = g.add("LoadAudio", {"audio": aud_name}, title=f"Ref Audio <Audio {i}>")
         aud_node_refs.append([aid, 0])
 
-    has_refs = bool(img_node_refs or vid_node_refs or aud_node_refs)
+    # Saved Reference Cluster RefMods: their stored latents skip the VAE encode and continue
+    # each type's <Picture>/<Video>/<Audio> numbering after the wired sockets above.
+    refmod_ref: list[Any] | None = None
+    refmod_names: list[str] = []
+    for spec in req.refmods or []:
+        name = str((spec or {}).get("name") or "").strip()
+        if not name:
+            continue
+        try:
+            strength = _clamp(float(spec.get("strength", 1.0)), 0.0, 1.0)
+        except (TypeError, ValueError):
+            strength = 1.0
+        if strength <= 0.0:
+            continue
+        components = str(spec.get("components") or "All")
+        load_inputs: dict[str, Any] = {
+            "refmod": name,
+            "strength": strength,
+            "components": components if components in ("All", "Visual", "Audio") else "All",
+            "visual_strength": 1.0,
+            "audio_strength": 1.0,
+        }
+        if refmod_ref is not None:
+            load_inputs["refmods"] = refmod_ref
+        rid = g.add("KeystoneRefModLoad", load_inputs, title=f"Keystone Load RefMod ({name})")
+        refmod_ref = [rid, 0]
+        refmod_names.append(name)
+
+    has_refs = bool(img_node_refs or vid_node_refs or aud_node_refs or refmod_ref)
     mode_upper = req.mode.upper()
 
     # 8. Conditioning & AV Latent
-    if mode_upper in ("I2VA", "L2VA") and img_node_refs and not vid_node_refs and not aud_node_refs:
+    if (mode_upper in ("I2VA", "L2VA") and img_node_refs and not vid_node_refs and not aud_node_refs
+            and refmod_ref is None):
         i2v_inputs: dict[str, Any] = {
             "clip": [clip_id, 0],
             "vae": [v_vae_id, 0],
@@ -550,6 +579,8 @@ def build_h3_workflow(
             enc_inputs[f"ref_videos.ref_video_{i}"] = ref
         for i, ref in enumerate(aud_node_refs, 1):
             enc_inputs[f"ref_audios.ref_audio_{i}"] = ref
+        if refmod_ref is not None:
+            enc_inputs["refmods"] = refmod_ref
 
         enc_id = g.add("KeystoneReferenceEncodes", enc_inputs, title="Keystone Reference Encodes (Cache)")
         ref_gen_id = g.add(
@@ -728,6 +759,8 @@ def build_h3_workflow(
         "live_preview_node_id": live_preview_node_id,
         "save_node_id": save_id,
         "ref_gen_node_id": ref_gen_id,
+        "refmods": refmod_names,
+        "subjects": [dict(x) for x in (req.subjects or [])],
         "notes": notes,
     }
     return g.nodes, meta

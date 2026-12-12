@@ -87,6 +87,8 @@ def test_server_endpoints_and_path_traversal_blocked(tmp_path):
         cfg_file = tmp_path / "config.json"
         pipe = load_pipeline(cfg_file)
         pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
         # Avoid real ComfyUI WS connection during unit test
         pipe.comfy.start_ws_listener = AsyncMock()
         pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
@@ -342,6 +344,8 @@ def test_comfy_event_terminal_progress_logging(tmp_path):
     async def _run():
         pipe = load_pipeline(tmp_path / "config.json")
         pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
         pipe.comfy.delete_history = AsyncMock(return_value=True)
         st = _make_test_store(tmp_path, "studio_log.db")
         app = create_app(pipeline=pipe, store=st)

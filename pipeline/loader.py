@@ -15,12 +15,15 @@ from .config import (
     PipelineConfig,
     discover_local_models,
     load_pipeline_config,
+    refmods_dir,
     save_pipeline_config,
     write_comfy_extra_model_paths,
 )
 from .h3_image_workflow import build_h3_image_workflow
 from .h3_workflow import build_h3_workflow, validate_workflow_against_object_info
 from .krea2_workflow import KREA2_EDIT_PROFILES, build_krea2_workflow
+from .reference_cluster import enabled_members
+from .refmod_workflow import build_refmod_workflow
 from .prefetch import resolve_component_paths, schedule_prefetch
 from .stacks import (
     evaluate_stack_readiness,
@@ -155,6 +158,7 @@ class KeystonePipeline:
         return write_comfy_extra_model_paths(
             self.config.model_stores.comfy_model_dirs,
             self.config.comfy.extra_model_paths_file,
+            refmods_root=refmods_dir(self.config.state_dir),
         )
 
     def save_config(self) -> Path:
@@ -253,12 +257,15 @@ class KeystonePipeline:
         stage_paths: bool = False,
     ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
         if stage_paths:
+            staged_videos = {p: self.comfy.stage_media(Path(p)) for p in req.ref_videos}
             req = H3GenerationRequest(
                 **{
                     **req.__dict__,
                     "ref_images": [self.comfy.stage_media(Path(p)) for p in req.ref_images],
-                    "ref_videos": [self.comfy.stage_media(Path(p)) for p in req.ref_videos],
+                    "ref_videos": [staged_videos[p] for p in req.ref_videos],
                     "ref_audios": [self.comfy.stage_media(Path(p)) for p in req.ref_audios],
+                    # Trims are keyed by source path; the graph sees the staged name.
+                    "video_trims": {staged_videos.get(k, k): v for k, v in (req.video_trims or {}).items()},
                 }
             )
         return build_h3_workflow(req, self.config)
@@ -327,6 +334,39 @@ class KeystonePipeline:
             await self.comfy.ensure_ws_connected(timeout_s=3.0)
         submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
         return await self.comfy.submit_workflow(graph, submit_url=submit_url, prompt_id=prompt_id)
+
+    def build_refmod_workflow(
+        self,
+        subject: dict[str, Any],
+        *,
+        video_vae: str,
+        audio_vae: str,
+        settings: dict[str, Any] | None = None,
+        stage_paths: bool = True,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        """Compile graph for a Reference Cluster subject (stages its enabled media)."""
+        staged = {
+            str(m["id"]): (self.comfy.stage_media(Path(m["path"])) if stage_paths else Path(m["path"]).name)
+            for m in enabled_members(subject)
+        }
+        return build_refmod_workflow(subject, staged, video_vae=video_vae, audio_vae=audio_vae, settings=settings)
+
+    async def create_refmod(
+        self,
+        subject: dict[str, Any],
+        *,
+        video_vae: str,
+        audio_vae: str,
+        settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Acquire a Berth ComfyUI turn and queue a RefMod compile for ``subject``."""
+        turn = await self.berth.acquire_comfy_turn()
+        if not self.comfy._ws_connected:
+            await self.comfy.ensure_ws_connected(timeout_s=3.0)
+        graph, meta = self.build_refmod_workflow(subject, video_vae=video_vae, audio_vae=audio_vae, settings=settings)
+        submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
+        prompt_id = await self.comfy.submit_workflow(graph, submit_url=submit_url)
+        return {"prompt_id": prompt_id, "meta": meta, "workflow": graph}
 
     async def create_h3_image(
         self,

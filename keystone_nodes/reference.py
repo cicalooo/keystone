@@ -42,6 +42,7 @@ from .cache import ENCODE_CACHE as _ENCODE_CACHE
 from .cache import fingerprint as _fingerprint
 from .cache import cache_get as _cache_get
 from .cache import cache_put as _cache_put
+from .refmod.core import decode_jpeg
 from comfy_extras.nodes_minimax_h3 import CANVAS_MULTIPLE as _CANVAS
 from comfy_extras.nodes_minimax_h3 import FPS as _FPS
 from comfy_extras.nodes_minimax_h3 import PH3_IMAGE_EDIT as _PH3_EDIT
@@ -89,7 +90,7 @@ _VAE_TILE = 256
 _VAE_OVERLAP = 64
 _VAE_CHUNK = 17
 _SNAP_MAX_LOSS = 0.08
-_TIMING_KEYS = ("decode", "resample", "resize", "vae", "qwen_prep", "audio", "tokenize", "text_encode")
+_TIMING_KEYS = ("decode", "resample", "resize", "vae", "qwen_prep", "audio", "refmods", "tokenize", "text_encode")
 
 
 # ---------- grid / snap ----------
@@ -568,6 +569,113 @@ def _log_size(label, name, kind, mode, fw, fh, nw, nh, native_w, native_h, rw, r
           f"{n} frame{'s' if n != 1 else ''}, {passes}, {tokens}.")
 
 
+# ---------- RefMods (saved reference latents) ----------
+
+KEYSTONE_REFMODS_TYPE = "KEYSTONE_REFMODS"
+
+
+def _refmod_presentation(mod, vae, label: str) -> tuple[torch.Tensor, list[float]]:
+    """Frames [N,H,W,3] + timestamps (s) that Qwen is shown for a RefMod.
+
+    Keystone-compiled RefMods carry their own JPEG frames; other files (e.g. made
+    with the upstream pack) are decoded from the stored latent with the video VAE.
+    """
+    if mod.qwen_frames:
+        frames = torch.stack([decode_jpeg(f) for f in mod.qwen_frames])
+        stamps = list(mod.qwen_timestamps) or [i / 2.0 for i in range(int(frames.shape[0]))]
+        return frames, stamps
+    if vae is None:
+        raise ValueError(f"[{label}] RefMod '{mod.name}' has no stored presentation frames; "
+                         f"connect the H3 video VAE so it can be decoded for the text encoder.")
+    pixels = vae.decode(mod.latent)
+    if pixels.ndim == 5 and pixels.shape[0] == 1:
+        pixels = pixels[0]
+    if pixels.ndim != 4 or pixels.shape[-1] != 3:
+        raise ValueError(f"[{label}] decoding RefMod '{mod.name}' gave shape {tuple(pixels.shape)}.")
+    pixels = pixels.float().cpu()
+    if mod.kind == "image":
+        return pixels[:1], [0.0]
+    return pixels, [i / float(_FPS) for i in range(int(pixels.shape[0]))]
+
+
+def _pick_by_time(stamps: list[float], fps: float, max_frames: int) -> list[int]:
+    """Indices of stored frames nearest to a ``fps`` grid, evenly capped at ``max_frames``."""
+    if not stamps:
+        return []
+    step = 1.0 / max(1e-6, float(fps))
+    picked: list[int] = []
+    t = stamps[0]
+    while t <= stamps[-1] + 1e-6:
+        idx = min(range(len(stamps)), key=lambda i: abs(stamps[i] - t))
+        if not picked or idx != picked[-1]:
+            picked.append(idx)
+        t += step
+    if max_frames and len(picked) > max_frames:
+        picked = [picked[round(k * (len(picked) - 1) / max(1, max_frames - 1))] for k in range(max_frames)]
+    return picked
+
+
+def _refmod_seconds(mod) -> float:
+    if mod.kind == "audio":
+        return round(mod.latent_t / 40.0, 2)
+    if mod.kind == "video" and mod.latent_t >= 2:
+        return round((((mod.latent_t - 2) // 5) * 17 + 5) / float(_FPS), 2)
+    return 0.0
+
+
+def _append_refmods(kinds, refmods, *, width, height, ref_image_size, ref_qwen_size, ref_qwen_fps,
+                    ref_qwen_max_frames, ref_resize_filter, vae, audio_vae, label,
+                    ref_items, ref_blocks, ref_map_src) -> tuple[int, int]:
+    """Append the RefMod members of ``kinds`` after the wired refs of that phase.
+
+    Returns (visual DiT tokens, audio rows) added. Order within a kind follows
+    the RefMod list, so <Picture>/<Video>/<Audio> numbers continue after the
+    wired sockets of the same type.
+    """
+    tokens = audio_rows = 0
+    for mod, strength in refmods or ():
+        if mod.kind not in kinds:
+            continue
+        block = mod.ref_block(float(strength))
+        if block is None:
+            continue
+        src = f"refmod:{mod.name}"
+        if mod.kind == "audio":
+            # The stored latent needs no audio VAE.
+            ref_items.append({"type": "audio"})
+            ref_map_src.append({"kind": "audio", "src": src, "s": _refmod_seconds(mod)})
+            ref_blocks.append(block)
+            audio_rows += 2 * int(mod.latent_t)
+            continue
+        frames, stamps = _refmod_presentation(mod, vae, label)
+        h, w = int(frames.shape[1]), int(frames.shape[2])
+        if mod.kind == "image":
+            tw, th = _image_budget(w, h, width, height, ref_image_size, snap=False)
+            ref_items.append({"type": "image", "data": _resize(frames[:1], tw, th, ref_resize_filter)})
+            ref_map_src.append({"kind": "image", "src": src})
+        else:
+            qwen_mode = _norm_mode(ref_qwen_size or "follow-video")
+            if qwen_mode == "none":
+                ref_map_src.append({"kind": "video", "src": src, "s": _refmod_seconds(mod), "untagged": True})
+            else:
+                idx = _pick_by_time(stamps, ref_qwen_fps, int(ref_qwen_max_frames or 0))
+                sel = frames[torch.tensor(idx, dtype=torch.long)]
+                qw, qh = w, h
+                if qwen_mode not in ("follow-video", "native"):
+                    target = "0.2mp" if qwen_mode == "auto" else ref_qwen_size
+                    qw, qh = _video_budget(w, h, width, height, target, snap=False)
+                    if (qw, qh) != (w, h):
+                        sel = _resize(sel, qw, qh, ref_resize_filter)
+                ref_items.append({"type": "video", "data": sel, "timestamps": [stamps[i] for i in idx]})
+                ref_map_src.append({"kind": "video", "src": src, "s": _refmod_seconds(mod)})
+        ref_blocks.append(block)
+        tokens += int(mod.token_count)
+        cf_log(f"[{label}] RefMod {mod.name}: {mod.kind} {mod.mode} latent "
+               f"{mod.latent_t}x{mod.latent_h}x{mod.latent_w}, strength {float(strength):g}, "
+               f"{int(mod.token_count):,} DiT tokens/step (no VAE encode).")
+    return tokens, audio_rows
+
+
 # ---------- core build (shared by both nodes) ----------
 
 def _build_refs(
@@ -577,7 +685,7 @@ def _build_refs(
     vae=None, audio_vae=None,
     ref_images=None, ref_videos=None, ref_video_audios=None, ref_audios=None, refs=None,
     label="CF Reference Generation", ref_video_fps=0.0, ref_video_use_own_audio=False,
-    encode_cache=True, timings=None,
+    encode_cache=True, timings=None, refmods=None,
 ) -> dict:
     if timings is None:
         timings = {}
@@ -591,6 +699,20 @@ def _build_refs(
 
     def _tick(key: str, t0: float) -> None:
         timings[key] = timings.get(key, 0.0) + (time.perf_counter() - t0)
+
+    def _refmod_phase(kinds) -> None:
+        nonlocal ref_tokens, ref_audio_rows
+        if not refmods:
+            return
+        t0 = time.perf_counter()
+        tok, rows = _append_refmods(
+            kinds, refmods, width=width, height=height, ref_image_size=ref_image_size,
+            ref_qwen_size=ref_qwen_size, ref_qwen_fps=ref_qwen_fps, ref_qwen_max_frames=ref_qwen_max_frames,
+            ref_resize_filter=ref_resize_filter, vae=vae, audio_vae=audio_vae, label=label,
+            ref_items=ref_items, ref_blocks=ref_blocks, ref_map_src=ref_map_src)
+        ref_tokens += tok
+        ref_audio_rows += rows
+        _tick("refmods", t0)
 
     named_images = [
         (key, img) for key, img in sorted((ref_images or {}).items(), key=lambda kv: _sort_key(kv[0]))
@@ -629,6 +751,7 @@ def _build_refs(
                 cf_log(f"[{label}] {name}: VAE encode cache hit {tuple(z.shape)}.")
             _tick("vae", t0)
             ref_blocks.append({"kind": "image", "latent_h": th // 16, "latent_w": tw // 16, "latent": z})
+    _refmod_phase(("image",))
 
     ref_video_audios = ref_video_audios or {}
     fp_cache: dict = {}
@@ -735,6 +858,7 @@ def _build_refs(
         ref_blocks.append({"kind": "video_audio" if ref_audio_t else "video",
                            "latent_t": z.shape[2], "latent_h": ch // 16, "latent_w": cw // 16,
                            "ref_audio_t": ref_audio_t, "latent": z, "audio_latent": audio_latent})
+    _refmod_phase(("video",))
 
     for aname, audio in sorted((ref_audios or {}).items(), key=lambda kv: _sort_key(kv[0])):
         if audio is None:
@@ -749,6 +873,7 @@ def _build_refs(
             ref_audio_rows += 2 * int(ref_audio_t)
             _tick("audio", t0)
             ref_blocks.append({"kind": "audio", "ref_audio_t": ref_audio_t, "audio_latent": audio_latent})
+    _refmod_phase(("audio",))
 
     render_tokens = _dit_tokens(frame_count, int(width), int(height))
     target_audio_rows = 2 * int(_temporal_shape(frame_count)[2])
@@ -871,6 +996,8 @@ def _ref_inputs() -> list:
                               prefix="ref_audio_", min=0, max=3)),
         io.Custom(CF_REFS_TYPE).Input("refs", optional=True,
                                       tooltip="Ordered refs cable from CF Image Bin (CF_REFS). Continues <Picture> numbering after the ref_images sockets, in bin order."),
+        io.Custom(KEYSTONE_REFMODS_TYPE).Input("refmods", optional=True,
+                                               tooltip="Saved references from Keystone Load RefMod. Their stored latents skip the VAE encode; each member continues the <Picture>/<Video>/<Audio> numbering of its type after the wired sockets."),
     ]
 
 
@@ -935,7 +1062,7 @@ class KeystoneReferenceEncodes(io.ComfyNode):
                 ref_resize_filter="bilinear", audio_vae=None,
                 ref_images=None, ref_videos=None, ref_video_audios=None, ref_audios=None, refs=None,
                 ref_video_fps=0.0, ref_video_use_own_audio=False, length_snap="down",
-                encode_cache=True) -> io.NodeOutput:
+                encode_cache=True, refmods=None) -> io.NodeOutput:
         t_all = time.perf_counter()
         timings: dict = {}
         length = _snap_length(length, length_snap, "CF Reference Encodes")
@@ -946,7 +1073,7 @@ class KeystoneReferenceEncodes(io.ComfyNode):
             ref_images=ref_images, ref_videos=ref_videos, ref_video_audios=ref_video_audios,
             ref_audios=ref_audios, refs=refs, label="CF Reference Encodes",
             ref_video_fps=ref_video_fps, ref_video_use_own_audio=ref_video_use_own_audio,
-            encode_cache=bool(encode_cache), timings=timings)
+            encode_cache=bool(encode_cache), timings=timings, refmods=refmods)
         _log_timing("CF Reference Encodes", timings, time.perf_counter() - t_all)
         return io.NodeOutput(encoded, _reference_map(encoded))
 
@@ -990,7 +1117,7 @@ class KeystoneReferenceGeneration(io.ComfyNode):
                 ref_images=None, ref_videos=None, ref_video_audios=None, ref_audios=None, refs=None,
                 ref_qwen_fps=_QWEN_FPS_DEFAULT, ref_qwen_max_frames=0, encoded_refs=None,
                 ref_video_fps=0.0, ref_video_use_own_audio=False, length_snap="down",
-                encode_cache=True) -> io.NodeOutput:
+                encode_cache=True, refmods=None) -> io.NodeOutput:
         t_all = time.perf_counter()
         timings: dict = {}
         reused = encoded_refs is not None
@@ -999,7 +1126,7 @@ class KeystoneReferenceGeneration(io.ComfyNode):
                                                     "CF Reference Generation")
             has_local = any(any(v is not None for v in (d or {}).values())
                             for d in (ref_images, ref_videos, ref_video_audios, ref_audios)
-                            ) or bool(_normalize_refs(refs))
+                            ) or bool(_normalize_refs(refs)) or bool(refmods)
             if has_local:
                 cf_log("[Keystone Reference Generation] encoded_refs connected; ignoring local ref sockets / refs cable.")
             encoded = encoded_refs
@@ -1013,7 +1140,7 @@ class KeystoneReferenceGeneration(io.ComfyNode):
                 ref_video_audios=ref_video_audios, ref_audios=ref_audios, refs=refs,
                 label="CF Reference Generation", ref_video_fps=ref_video_fps,
                 ref_video_use_own_audio=ref_video_use_own_audio, encode_cache=bool(encode_cache),
-                timings=timings)
+                timings=timings, refmods=refmods)
         latent, _ = _empty_av_latent(width, height, length)
         cond = _condition(clip, prompt, encoded, timings)
         _warn_ref_tags(prompt, encoded, "CF Reference Generation")

@@ -40,6 +40,7 @@ from .config import (
     PipelineConfig,
     estimate_glimmer_vram_gib,
     load_pipeline_config,
+    refmods_dir,
     resolve_binary,
     write_comfy_extra_model_paths,
 )
@@ -1333,6 +1334,7 @@ def write_berth_toml(config: PipelineConfig, path: str | Path | None = None) -> 
     write_comfy_extra_model_paths(
         config.model_stores.comfy_model_dirs,
         config.comfy.extra_model_paths_file,
+        refmods_root=refmods_dir(config.state_dir),
     )
     target = Path(path or config.berth.config_file)
     target.parent.mkdir(parents=True, exist_ok=True)

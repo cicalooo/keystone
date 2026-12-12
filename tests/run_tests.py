@@ -84,6 +84,8 @@ def main() -> int:
         "test_gguf_speculation",
         "test_ninfer_engine",
         "test_gpu_fallback",
+        "test_refmod_core",
+        "test_reference_cluster",
         "test_improvements",
     )
     for mod_name in modules:

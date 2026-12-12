@@ -19,6 +19,7 @@ from .media import (
 from .model_loader import KeystoneDiffusionModelLoader
 from .model_paths_api import register_model_paths_route
 from .reference import KeystoneReferenceEncodes, KeystoneReferenceGeneration
+from .refmod.nodes import KeystoneRefModCreate, KeystoneRefModLoad
 from .samplers import register_keystone_schedulers
 
 LOG = logging.getLogger("Keystone")
@@ -37,6 +38,8 @@ KEYSTONE_NODES: list[type[io.ComfyNode]] = [
     KeystoneSaveVideo,
     KeystoneKrea2Edit,
     KeystoneKrea2EditOptions,
+    KeystoneRefModCreate,
+    KeystoneRefModLoad,
 ]
 
 

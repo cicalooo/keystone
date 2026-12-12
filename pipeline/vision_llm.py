@@ -301,8 +301,12 @@ def build_system_prompt(
     modality: str = "video",
     edit_profile: str | None = None,
     image_adapter: str | None = None,
+    subject_text: str = "",
 ) -> tuple[str, str]:
-    """Assemble the full system prompt for MiniMax H3 Video, MiniMax H3 Image, or Krea 2 Turbo."""
+    """Assemble the full system prompt for MiniMax H3 Video, MiniMax H3 Image, or Krea 2 Turbo.
+
+    ``subject_text`` (video only) describes Reference Cluster subjects: those attached to
+    this turn and the catalog the LLM may pull from with @handle."""
     if custom_system_prompt:
         return custom_system_prompt, "custom"
 
@@ -414,6 +418,8 @@ def build_system_prompt(
     ]
     if extra:
         parts.append(extra)
+    if subject_text.strip():
+        parts.append(subject_text.strip())
     return "\n\n---\n\n".join(parts), guide_kind
 
 
@@ -520,6 +526,19 @@ def video_has_audio(path: Path | str) -> bool:
         has = False
     _AUDIO_PROBE_CACHE[key] = has
     return has
+
+
+def _media_caption(att: dict[str, Any], path: Path) -> str:
+    """How a reference is introduced to the LLM: its filename, or its Reference Cluster subject."""
+    handle = att.get("subject_handle")
+    if not handle:
+        return str(att.get("filename") or path.name)
+    role = str(att.get("subject_role") or "").strip()
+    return f"subject @{handle}, {att.get('subject_name') or handle}" + (f", {role}" if role else "")
+
+
+def _subject_note(att: dict[str, Any]) -> dict[str, Any]:
+    return {"subject": att["subject_handle"]} if att.get("subject_handle") else {}
 
 
 def reference_audio_labels(attachments: list[dict[str, Any]], keep_video_audio: bool) -> tuple[dict[int, str], dict[int, str]]:
@@ -991,33 +1010,36 @@ class VisionLLMClient:
             path = Path(att["path"])
             if not path.is_file():
                 continue
+            # Reference Cluster media carries the label the render will give it.
+            subject_label = str(att.get("subject_label") or "")
+            source = _media_caption(att, path)
             if kind == "image":
                 pic_idx += 1
-                label = f"<Picture {pic_idx}>"
+                label = subject_label or f"<Picture {pic_idx}>"
                 uri = _encode_image_data_uri(path, max_side=self.config.image_max_side)
-                parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}):"})
+                parts.append({"type": "text", "text": f"{label} ({source}):"})
                 parts.append({"type": "image_url", "image_url": {"url": uri}})
-                media_notes.append({"label": label, "kind": "image", "filename": path.name})
+                media_notes.append({"label": label, "kind": "image", "filename": path.name, **_subject_note(att)})
             elif kind == "audio":
-                label = audio_labels.get(att_i) or "<Audio ?>"
+                label = subject_label or audio_labels.get(att_i) or "<Audio ?>"
                 try:
                     aud_dur = float(att.get("duration_s") or 0.0)
                 except (TypeError, ValueError):
                     aud_dur = 0.0
                 dur_tag = f", {aud_dur:.1f}s" if aud_dur > 0 else ""
-                parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}{dur_tag}):"})
-                note: dict[str, Any] = {"label": label, "kind": "audio", "filename": path.name}
+                parts.append({"type": "text", "text": f"{label} ({source}{dur_tag}):"})
+                note: dict[str, Any] = {"label": label, "kind": "audio", "filename": path.name, **_subject_note(att)}
                 if aud_dur > 0:
                     note["duration_s"] = round(aud_dur, 2)
                 media_notes.append(note)
             elif kind == "video":
                 vid_idx += 1
-                label = f"<Video {vid_idx}>"
+                label = subject_label or f"<Video {vid_idx}>"
                 trim_start, trim_end = self._attachment_trim(att)
                 range_note = ""
                 if trim_end is not None:
                     range_note = f" [reference trimmed to {trim_start or 0.0:.1f}-{trim_end:.1f}s]"
-                parts.append({"type": "text", "text": f"{label} ({att.get('filename', path.name)}):{range_note}"})
+                parts.append({"type": "text", "text": f"{label} ({source}):{range_note}"})
                 clip = (
                     ninfer_video_clip(path, max_side=self.config.image_max_side, fps=self.config.video_fps,
                                       start_s=trim_start, end_s=trim_end)
@@ -1027,7 +1049,7 @@ class VisionLLMClient:
                     parts.append({"type": "video_url", "video_url": {"url": _encode_video_data_uri(clip)}})
                     media_notes.append({"label": label, "kind": "video", "filename": path.name,
                                         "transport": "ninfer_native_video_url",
-                                        "clip_bytes": clip.stat().st_size})
+                                        "clip_bytes": clip.stat().st_size, **_subject_note(att)})
                     sound = sound_labels.get(att_i)
                     if sound:
                         parts.append({"type": "text", "text": (
@@ -1045,7 +1067,7 @@ class VisionLLMClient:
                     end_s=trim_end,
                 )
                 parts.extend(v_parts)
-                media_notes.append({"label": label, "kind": "video", "filename": path.name, **v_meta})
+                media_notes.append({"label": label, "kind": "video", "filename": path.name, **v_meta, **_subject_note(att)})
                 sound = sound_labels.get(att_i)
                 if sound:
                     parts.append({"type": "text", "text": (
@@ -1171,7 +1193,9 @@ class VisionLLMClient:
                 continue
             content = str(m.get("content") or "")
             if role == "user":
-                m_atts = m.get("attachments") or []
+                # Reference Cluster media shown with that turn lives in the message meta,
+                # not in its attachments (those are the user's remixable uploads).
+                m_atts = list(m.get("attachments") or []) + list((m.get("h3_meta") or {}).get("subject_media") or [])
                 sig = self._attachment_sig(m_atts)
                 if sig and sig not in seen_sigs:
                     parts, _ = self.build_multimodal_user_content(content, m_atts, keep_audio)
@@ -1308,6 +1332,7 @@ class VisionLLMClient:
         modality: str = "video",
         edit_profile: str | None = None,
         image_adapter: str | None = None,
+        subject_text: str = "",
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """One attempt of stream_chat."""
@@ -1411,6 +1436,7 @@ class VisionLLMClient:
             modality=modality,
             edit_profile=edit_profile,
             image_adapter=image_adapter,
+            subject_text=subject_text,
         )
         yield {
             "type": "status",

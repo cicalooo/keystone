@@ -46,6 +46,8 @@ def test_ref2va_load_video_executed_does_not_complete_job_early(tmp_path):
     async def _run():
         pipe = load_pipeline(tmp_path / "config.json")
         pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
         pipe.comfy.delete_history = AsyncMock(return_value=True)
         pipe.comfy.get_history = AsyncMock(return_value={})
         st = _make_store(tmp_path)
@@ -155,6 +157,8 @@ def test_cancel_marks_queued_jobs_cancelled_and_blocks_late_progress(tmp_path):
     async def _run():
         pipe = load_pipeline(tmp_path / "config.json")
         pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
         pipe.comfy.start_ws_listener = AsyncMock()
         pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
         pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
@@ -281,6 +285,8 @@ def test_last_frame_extractor_and_hardware_settings(tmp_path):
     async def _run():
         pipe = load_pipeline(tmp_path / "config.json")
         pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
         pipe.comfy.start_ws_listener = AsyncMock()
         pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
         pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
@@ -487,6 +493,8 @@ def test_apply_llm_reports_model_loading_state(tmp_path):
         cfg_file = tmp_path / "config.json"
         pipe = load_pipeline(cfg_file)
         pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
         pipe.comfy.start_ws_listener = AsyncMock()
         pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
         pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
@@ -581,6 +589,7 @@ def test_keep_audio_request_mapping_and_audio_tag(tmp_path):
     assert PipelineConfig().generation.use_video_audio is True
 
     pipe = load_pipeline(tmp_path / "config.json")
+    pipe.config.state_dir = str(tmp_path)  # the server creates its folders under state_dir
     st = _make_store(tmp_path)
     srv = StudioServer(pipe, st)
     try:
@@ -629,6 +638,8 @@ def test_chat_stream_honours_user_mode_and_migrates_v2v_guide(tmp_path):
         cfg_file = tmp_path / "config.json"
         pipe = load_pipeline(cfg_file)
         pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
         pipe.comfy.start_ws_listener = AsyncMock()
         st = _make_store(tmp_path)
 
@@ -685,6 +696,8 @@ def test_chat_stream_honours_user_mode_and_migrates_v2v_guide(tmp_path):
 def _watchdog_fixture(tmp_path):
     pipe = load_pipeline(tmp_path / "config.json")
     pipe.config.state_dir = str(tmp_path)
+    pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+    pipe.config.berth.config_file = str(tmp_path / "berth.toml")
     pipe.comfy.delete_history = AsyncMock(return_value=True)
     pipe.comfy.interrupt = AsyncMock(return_value=True)
     st = _make_store(tmp_path)
@@ -796,6 +809,8 @@ def test_cancel_scopes_keep_chat_and_render_independent(tmp_path):
     async def _run():
         pipe = load_pipeline(tmp_path / "config.json")
         pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
         pipe.comfy.start_ws_listener = AsyncMock()
         pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
         pipe.comfy.get_queue = AsyncMock(return_value={"queue_running": [], "queue_pending": []})
@@ -839,6 +854,9 @@ def test_apply_llm_thinking_change_needs_no_engine_restart(tmp_path):
     async def _run():
         pipe = load_pipeline(tmp_path / "config.json")
         pipe.config.state_dir = str(tmp_path)
+        # Applying LLM settings rewrites berth.toml + extra_model_paths.yaml: keep them in tmp.
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
         pipe.comfy.start_ws_listener = AsyncMock()
         pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
         pipe.berth.reload_llm_engine = AsyncMock(return_value={"ok": True})

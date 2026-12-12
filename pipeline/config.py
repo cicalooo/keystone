@@ -1069,6 +1069,10 @@ class H3GenerationRequest:
     ref_audios: list[str] = field(default_factory=list)
     use_video_audio: bool = True
     video_trims: dict[str, list[float]] | None = None
+    # Saved Reference Cluster RefMods: [{"name": "keystone/subj_x", "strength": 1.0, "components": "All"}]
+    refmods: list[dict[str, Any]] = field(default_factory=list)
+    # Reference Cluster subjects this render uses ({id, handle, name, route, labels}); kept in job meta.
+    subjects: list[dict[str, Any]] = field(default_factory=list)
     loras: list[dict[str, Any]] = field(default_factory=list)
     lora_quantized_layers: str | None = None
     filename_prefix: str = "video/keystone"
@@ -1112,14 +1116,26 @@ def _normalize_dir_list(paths: list[str] | None) -> list[str]:
     return out
 
 
+def refmods_dir(state_dir: str | Path) -> Path:
+    """Where Keystone keeps compiled Reference Cluster RefMods (a ComfyUI ``refmods`` folder)."""
+    return Path(state_dir).expanduser() / "refmods"
+
+
 def write_comfy_extra_model_paths(
     comfy_model_dirs: list[str],
     yaml_path: str | Path = EXTRA_MODEL_PATHS_DEFAULT,
+    refmods_root: str | Path | None = None,
 ) -> Path:
-    """Write ComfyUI extra_model_paths.yaml covering all user-selected ComfyUI model store roots."""
+    """Write ComfyUI extra_model_paths.yaml covering all user-selected ComfyUI model store roots.
+
+    ``refmods_root`` registers Keystone's RefMod folder first for the ``refmods`` type, so
+    Keystone Create RefMod saves there and Keystone Load RefMod finds it."""
     target = Path(yaml_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     doc: dict[str, dict[str, Any]] = {}
+    if refmods_root is not None:
+        root = Path(refmods_root).expanduser()  # created on first save, not here
+        doc["keystone_refmods"] = {"base_path": str(root.parent), "is_default": True, "refmods": f"{root.name}/"}
 
     for idx, raw_dir in enumerate(_normalize_dir_list(comfy_model_dirs)):
         root = Path(raw_dir)
@@ -1146,6 +1162,7 @@ def write_comfy_extra_model_paths(
             "latent_upscale_models": "latent_upscale_models/",
             "model_patches": "model_patches/",
             "audio_encoders": "audio_encoders/",
+            "refmods": "refmods/",
         }
         doc[f"keystone_store_{idx}"] = section
 

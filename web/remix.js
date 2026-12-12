@@ -48,6 +48,10 @@ export function extractRemixPayload(jobOrMeta) {
     loras: loras
       .filter((r) => r && r.lora)
       .map((r) => ({ on: r.on !== false, lora: String(r.lora), strength: Number(r.strength ?? 1.0) })),
+    // Reference Cluster subjects the render used, with the labels its prompt names them by.
+    subjects: modality === "video" && Array.isArray(meta.subjects)
+      ? meta.subjects.filter((x) => x && x.id).map((x) => ({ ...x, labels: { ...(x.labels || {}) } }))
+      : [],
   };
 }
 
@@ -94,6 +98,9 @@ export function applyRemixToState(remix, state) {
     if (remix.aspect_ratio) state.videoAspectRatio = remix.aspect_ratio;
     if (remix.attention_preset) state.attentionPreset = remix.attention_preset;
     if (remix.cache_preset) state.cachePreset = remix.cache_preset;
+    const subjects = Array.isArray(remix.subjects) ? remix.subjects : [];
+    state.subjectIds = subjects.map((x) => String(x.id));
+    state.subjectLabels = subjects;
   }
   return remix;
 }

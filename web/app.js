@@ -11,6 +11,8 @@ import {
 } from "./sampling_utils.js";
 import { estimatePreflightVram } from "./vram_preflight.js";
 import { applyRemixToState, extractRemixPayload } from "./remix.js";
+import { composerSubjectChips, subjectLabelsText, subjectsForRender } from "./cluster.js";
+import { createClusterUI } from "./cluster_ui.js";
 
 const ASPECT_RATIO_GROUPS = [
   {
@@ -153,6 +155,8 @@ const state = {
   messages: [],
   jobs: [],
   attachments: [], // Active persistent Reference Media Tray for current conversation
+  subjectIds: [], // Reference Cluster subjects picked for this conversation (video / REF2VA)
+  subjectLabels: [], // labels a remixed prompt was written against ({id, labels}); sent with renders
 
   // Modality & Model Stacks
   activeModality: "video", // video | image
@@ -350,6 +354,7 @@ function setVaultUI(unlocked, errMsg = "") {
     state.messages = [];
     state.jobs = [];
     state.attachments = [];
+    state.subjectIds = [];
     if ($("conv-list")) $("conv-list").innerHTML = "";
     if ($("chat-thread")) $("chat-thread").innerHTML = "";
     if ($("attachment-strip")) $("attachment-strip").innerHTML = "";
@@ -375,6 +380,95 @@ async function api(path, opts = {}) {
     throw err;
   }
   return data;
+}
+
+// ---------- Reference Cluster (composer side) ----------
+const clusterUI = createClusterUI({
+  state,
+  api,
+  escapeHtml,
+  $,
+  switchTab: (name) => switchTab(name),
+  toast: (msg) => alert(msg),
+  togglePicked: (sid, on) => setSubjectPicked(sid, on),
+  onSubjectsChanged: () => renderSubjectStrip(),
+});
+
+let composerMentions = null; // @handle autocomplete on the composer ({hide, update})
+
+function setSubjectIds(ids, { persist = true } = {}) {
+  const next = [...new Set((ids || []).map(String))];
+  const changed = next.join(",") !== state.subjectIds.join(",");
+  state.subjectIds = next;
+  state.subjectLabels = (state.subjectLabels || []).filter((x) => next.includes(String(x.id)));
+  renderSubjectStrip();
+  if (changed && persist && state.activeConvId) {
+    syncConversationMeta({ ref_subject_ids: state.subjectIds });
+  }
+}
+
+function setSubjectPicked(sid, on) {
+  const ids = state.subjectIds.filter((x) => x !== sid);
+  if (on) ids.push(sid);
+  setSubjectIds(ids);
+  clusterUI.renderPanel();
+}
+
+function renderSubjectStrip() {
+  const strip = $("subject-strip");
+  const isVideo = state.activeModality !== "image";
+  const subjects = state.cluster?.subjects || [];
+  const chips = isVideo ? composerSubjectChips(state.subjectIds, $("composer-input")?.value || "", subjects) : [];
+  $("btn-subjects")?.classList.toggle("hidden", !isVideo);
+  const badge = $("subjects-count");
+  if (badge) {
+    const n = chips.length;
+    badge.textContent = String(n);
+    badge.classList.toggle("hidden", !n);
+  }
+  if (!strip) return;
+  strip.innerHTML = "";
+  strip.classList.toggle("hidden", !chips.length);
+  if (!chips.length) return;
+  const lbl = document.createElement("span");
+  lbl.className = "subject-strip-label";
+  lbl.textContent = "Subjects (REF2VA):";
+  strip.appendChild(lbl);
+  for (const c of chips) {
+    const s = c.subject;
+    const el = document.createElement("span");
+    el.className = `subject-chip${c.picked ? "" : " is-mentioned"}`;
+    el.title = c.picked
+      ? `${s.name}: attached to every turn of this conversation until removed`
+      : `${s.name}: attached because the message mentions @${s.handle}`;
+    el.innerHTML = `${s.cover_url ? `<img src="${escapeHtml(s.cover_url)}" alt="" />` : `<span class="subject-chip-dot">${s.counts?.audio ? "♪" : "·"}</span>`}
+      <span>${escapeHtml(s.name)}</span><span class="subject-handle">@${escapeHtml(s.handle)}</span>
+      ${c.picked ? `<button type="button" title="Remove from this conversation">✕</button>` : ""}`;
+    el.querySelector("button")?.addEventListener("click", () => setSubjectPicked(s.id, false));
+    strip.appendChild(el);
+  }
+}
+
+/** Subject chips for a chat message (user turn: what was attached; reply: labels, pulls, drops). */
+function messageSubjectsHtml(meta, { reply = false } = {}) {
+  const subjects = Array.isArray(meta?.subjects) ? meta.subjects : [];
+  const skipped = Array.isArray(meta?.subjects_skipped) ? meta.subjects_skipped : [];
+  if (!subjects.length && !skipped.length) return "";
+  const pulled = new Set(meta?.subjects_pulled || []);
+  const byId = new Map((state.cluster?.subjects || []).map((x) => [x.id, x]));
+  const chips = subjects.map((s) => {
+    const live = byId.get(s.id);
+    const labels = subjectLabelsText(s);
+    const how = pulled.has(s.handle) ? " · pulled by the LLM" : "";
+    const route = s.route === "refmod" ? " · RefMod" : "";
+    return `<span class="subject-chip" title="${escapeHtml(`${s.name} (@${s.handle})${route}${how}`)}">
+      ${live?.cover_url ? `<img src="${escapeHtml(live.cover_url)}" alt="" />` : `<span class="subject-chip-dot">·</span>`}
+      <span>@${escapeHtml(s.handle)}</span>${reply && labels ? ` <span class="att-tag">${escapeHtml(labels)}</span>` : ""}${pulled.has(s.handle) ? ` <span class="muted">pulled</span>` : ""}</span>`;
+  }).join("");
+  const warn = skipped.length
+    ? `<span class="msg-subjects-warn" title="These subjects would exceed MiniMax H3's reference limits (9 images, 3 clips, 3 audio)">Not attached (over the H3 limits): ${skipped.map((x) => `@${escapeHtml(x.handle)}`).join(", ")}</span>`
+    : "";
+  return `<div class="msg-subjects">${chips}${warn}</div>`;
 }
 
 function escapeHtml(s) {
@@ -1786,6 +1880,7 @@ function setModality(mod, { stackId = null, persist = true } = {}) {
   renderLoraRows();
   renderAttachments();
   renderFlyoutStacks();
+  clusterUI.closePicker();
   if (persist) scheduleAutoSave(true);
 }
 
@@ -2174,6 +2269,8 @@ function renderConversations() {
         state.messages = [];
         state.jobs = [];
         state.attachments = [];
+        state.subjectIds = [];
+        state.subjectLabels = [];
         renderAttachments();
       }
       await refreshConversations();
@@ -2230,6 +2327,8 @@ async function selectConversation(cid, { restoreConvSettings = true } = {}) {
           thumb_url: a.thumb_url || `/api/media/${a.id}/thumb`,
         }))
       : [];
+    if (switching) state.subjectLabels = [];
+    state.subjectIds = Array.isArray(conv.ref_subject_ids) ? conv.ref_subject_ids.map(String) : [];
     syncModalityUI();
     renderAttachments();
     updateActiveBadges();
@@ -2242,6 +2341,7 @@ async function selectConversation(cid, { restoreConvSettings = true } = {}) {
 }
 
 function renderAttachments() {
+  renderSubjectStrip();
   const strip = $("attachment-strip");
   strip.innerHTML = "";
   if (!state.attachments.length) return;
@@ -2352,13 +2452,26 @@ function renderAttachments() {
       ${trimLabel ? `<span class="att-trim-badge" title="Trimmed reference range">${escapeHtml(trimLabel)}</span>` : ""}
       ${isVisual ? `<button type="button" class="composer-att-sync${isSynced ? " active" : ""}" title="${isSynced ? "Aspect ratio synced to this reference" : "Sync output aspect ratio to this reference"}">${SVG_SYNC_AR}</button>` : ""}
       ${att.kind === "video" && Number(att.duration_s) > 0 ? `<button class="composer-att-trim" title="Trim video reference">✂</button>` : ""}
+      <button class="composer-att-trim composer-att-subject" title="Save to a Reference Cluster subject">☆</button>
       <button class="composer-att-rm" title="Remove reference">✕</button>
     `;
     const syncBtn = chip.querySelector(".composer-att-sync");
     const imgThumb = chip.querySelector("img");
     if (syncBtn) syncBtn.addEventListener("click", () => syncAspectToAttachment(att, imgThumb));
-    const trimBtn = chip.querySelector(".composer-att-trim");
+    const trimBtn = chip.querySelector(".composer-att-trim:not(.composer-att-subject)");
     if (trimBtn) trimBtn.addEventListener("click", () => openTrimModal(att.id));
+    const subjBtn = chip.querySelector(".composer-att-subject");
+    subjBtn.addEventListener("click", () => clusterUI.openPicker({
+      anchor: subjBtn,
+      title: `Save ${att.filename || "reference"} to…`,
+      allowCreate: true,
+      onPick: async (subject) => {
+        try {
+          await clusterUI.addFrom(subject.id, { attachment_id: att.id });
+          clusterUI.openEditor(subject.id);
+        } catch (err) { alert(`Could not save to @${subject.handle}: ${err.message || err}`); }
+      },
+    }));
     chip.querySelector(".composer-att-rm").addEventListener("click", () => {
       const removedId = att.id;
       state.attachments.splice(idx, 1);
@@ -2749,6 +2862,7 @@ function renderLightboxCurrent() {
   $("lb-btn-remix")?.classList.toggle("hidden", !extractRemixPayload(item.meta));
   $("lb-btn-edit")?.classList.toggle("hidden", isVideo || !item.relPath);
   $("lb-btn-ref")?.classList.toggle("hidden", !item.relPath);
+  $("lb-btn-subject")?.classList.toggle("hidden", !item.relPath);
   $("lb-btn-frame")?.classList.toggle("hidden", !isVideo || !item.relPath);
   $("lb-btn-pip")?.classList.toggle("hidden", !item.url);
 
@@ -2862,6 +2976,21 @@ function wireLightboxUI() {
     if (!cur?.relPath) return;
     closeLightbox();
     await stageImageForRef(cur.relPath);
+  });
+  $("lb-btn-subject")?.addEventListener("click", () => {
+    const cur = (state.lightbox.items || [])[state.lightbox.index];
+    if (!cur?.relPath) return;
+    clusterUI.openPicker({
+      anchor: $("lb-btn-subject"),
+      title: "Save this output to…",
+      allowCreate: true,
+      onPick: async (subject) => {
+        try {
+          await clusterUI.addFrom(subject.id, { rel_path: cur.relPath });
+          alert(`Saved to ${subject.name} (@${subject.handle}).`);
+        } catch (err) { alert(`Could not save to @${subject.handle}: ${err.message || err}`); }
+      },
+    });
   });
   $("lb-btn-frame")?.addEventListener("click", async () => {
     const cur = (state.lightbox.items || [])[state.lightbox.index];
@@ -3205,6 +3334,8 @@ function renderChat() {
       const txt = document.createElement("div");
       txt.textContent = m.content || "(Reference media attached)";
       el.appendChild(txt);
+      const subjHtml = messageSubjectsHtml(m.h3_meta);
+      if (subjHtml) el.insertAdjacentHTML("beforeend", subjHtml);
       thread.appendChild(el);
       continue;
     }
@@ -3258,6 +3389,7 @@ function renderChat() {
         ${m.attachments?.length ? `<span class="h3-badge">${m.attachments.length} ref(s)</span>` : ""}
         ${isEdited ? `<span class="edited-badge">Edited</span>` : ""}
       </div>
+      ${isImagePromptCard ? "" : messageSubjectsHtml(meta, { reply: true })}
       <div class="prompt-wrap">
         <div class="prompt-box${promptCollapsed ? " is-collapsed" : ""}" data-prompt-box>${escapeHtml(promptBody)}</div>
         ${showPromptToggle ? `<button type="button" class="prompt-collapse-btn" data-act="toggle-prompt">${promptCollapsed ? "Expand prompt ▾" : "Collapse ▴"}</button>` : ""}
@@ -3409,6 +3541,7 @@ function renderChat() {
         message_id: m.id,
         attachment_ids: cardAtts.map((a) => a.id),
         batch_count: state.batchByMsg.get(m.id) || 1,
+        ...subjectsForRender(meta),
       });
     });
 
@@ -3611,7 +3744,8 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
   if (state.chatStreaming) return;
   const input = $("composer-input");
   const text = input.value.trim();
-  if (!text && !state.attachments.length) {
+  const pickedSubjects = state.activeModality === "image" ? [] : state.subjectIds.slice();
+  if (!text && !state.attachments.length && !pickedSubjects.length) {
     if (autoGenerate) {
       const lastAssistant = [...state.messages].reverse().find((m) => m.role === "assistant");
       if (lastAssistant) {
@@ -3635,6 +3769,7 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
           aspect_ratio: state.aspectRatio,
           message_id: lastAssistant.id,
           attachment_ids: cardAtts.map((a) => a.id),
+          ...subjectsForRender(meta),
         });
       }
     }
@@ -3642,6 +3777,7 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
   }
   input.value = "";
   autoResizeComposer();
+  composerMentions?.hide();
   const abortCtrl = new AbortController();
   state.chatAbortController = abortCtrl;
   state.pendingChatRender = false;
@@ -3678,6 +3814,7 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
     h3_snap_mode: state.h3SnapMode || "nearest",
     use_video_audio: !!state.useVideoAudio,
   };
+  if (!isImageMod) payload.subject_ids = pickedSubjects;
 
   const thread = $("chat-thread");
   const empty = thread.querySelector(".empty-state");
@@ -3685,7 +3822,9 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
 
   const userEl = document.createElement("div");
   userEl.className = "msg-user";
-  userEl.textContent = text || `(Analyze ${state.attachments.length} reference file(s))`;
+  userEl.textContent = text || (state.attachments.length
+    ? `(Analyze ${state.attachments.length} reference file(s))`
+    : `(Analyze ${pickedSubjects.length} saved subject(s))`);
   thread.appendChild(userEl);
 
   const liveEl = document.createElement("div");
@@ -3773,6 +3912,19 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
         if (ev.type === "user_message") {
           state.activeConvId = ev.conversation_id;
           // Keep state.attachments pinned in the Reference Media Tray across turns!
+          // Subjects (picked + @mentioned) stay with the conversation the same way.
+          if (!isImageMod) setSubjectIds(ev.message?.h3_meta?.subject_ids || [], { persist: false });
+        } else if (ev.type === "restart") {
+          // The reply pulled saved subjects: the server re-reads with their media.
+          phaseEl.textContent = "Re-reading…";
+          statusEl.textContent = ev.message || "Re-reading with Reference Cluster subjects...";
+          reasonEl.textContent = "";
+          contentEl.textContent = "";
+          contentEl.classList.add("hidden");
+          rcharsEl.textContent = formatCharCount(0);
+          charsEl.textContent = formatCharCount(0);
+          hasCollapsedOnContent = false;
+          if (!isImageMod) setSubjectIds(ev.user_message?.h3_meta?.subject_ids || state.subjectIds, { persist: false });
         } else if (ev.type === "status") {
           statusEl.textContent = ev.message || "";
         } else if (ev.type === "vision_prepared") {
@@ -3818,6 +3970,9 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
         } else if (ev.type === "assistant_message") {
           assistantEvent = ev;
           phaseEl.textContent = "Done";
+          if (!isImageMod && Array.isArray(ev.parsed?.subject_ids)) {
+            setSubjectIds(ev.parsed.subject_ids, { persist: false });
+          }
         }
         scrollChatIfSticky(false);
       }
@@ -3880,6 +4035,7 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
         aspect_ratio: state.aspectRatio,
         message_id: msg.id,
         attachment_ids: genAtts.map((a) => a.id),
+        ...subjectsForRender(meta),
       });
     }
   } else if (state.activeConvId && (streamCancelled || state.pendingChatRender)) {
@@ -4069,6 +4225,10 @@ function buildWorkflowRequestBody(overrides = {}) {
     ),
     use_video_audio: !!state.useVideoAudio,
     batch_count: overrides.batch_count || 1,
+    // Reference Cluster: a reply's subjects (with the labels its prompt was written
+    // against), else the composer's picks; @handles in the prompt are found server-side.
+    subject_ids: overrides.subject_ids ?? (overrides.message_id ? [] : state.subjectIds.slice()),
+    subjects: overrides.subjects ?? (overrides.message_id ? [] : (state.subjectLabels || [])),
   };
 }
 
@@ -4359,6 +4519,8 @@ function remixFromMeta(jobOrMeta) {
     input.value = remix.prompt;
     autoResizeComposer();
   }
+  renderSubjectStrip();
+  if (state.activeConvId && remix.modality === "video") syncConversationMeta({ ref_subject_ids: state.subjectIds });
   syncControlsFromState();
   scheduleAutoSave(true);
   closeAllFlyouts();
@@ -4586,6 +4748,8 @@ function switchTab(name) {
     renderOutputs();
   } else if (name === "berth") {
     renderBerthTab();
+  } else if (name === "references") {
+    clusterUI.load().catch((err) => console.warn("Reference Cluster load failed:", err));
   } else if (name === "models") {
     renderModelsHubTab();
     // The refresh button lives in the Chat pipeline bar, so the hub rescans on open
@@ -4737,6 +4901,10 @@ function connectWs() {
           triggerGenerate(pending.overrides).catch(() => {});
         }
       }
+    } else if (msg.type === "cluster_update") {
+      clusterUI.applyUpdate(msg);
+    } else if (msg.type === "refmod_progress") {
+      clusterUI.applyProgress(msg);
     } else if (msg.type === "studio_reset") {
       if (!_studioResetInFlight) {
         try {
@@ -4988,7 +5156,7 @@ function wireUI() {
       await api("/api/system/reset", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ confirm: true }),
+        body: JSON.stringify({ confirm: true, include_cluster: !!$("reset-include-cluster")?.checked }),
       });
       try {
         Object.keys(localStorage)
@@ -5022,6 +5190,8 @@ function wireUI() {
       }),
     });
     state.attachments = [];
+    state.subjectIds = [];
+    state.subjectLabels = [];
     renderAttachments();
     await refreshConversations();
     await selectConversation(conv.id);
@@ -5649,6 +5819,16 @@ function wireUI() {
     scheduleAutoSave(true);
   });
   $("btn-attach").addEventListener("click", () => $("file-input").click());
+  $("btn-subjects")?.addEventListener("click", () => clusterUI.openPicker({
+    anchor: $("btn-subjects"),
+    title: "Subjects for this conversation",
+    mode: "toggle",
+    isOn: (sid) => state.subjectIds.includes(sid),
+    onToggle: (sid, on) => setSubjectPicked(sid, on),
+  }));
+  composerMentions = clusterUI.attachAutocomplete($("composer-input"), { onChange: renderSubjectStrip });
+  $("composer-input")?.addEventListener("input", renderSubjectStrip);
+  clusterUI.bindPanel();
   $("file-input").addEventListener("change", async (e) => {
     if (e.target.files?.length) await uploadFiles(e.target.files);
     e.target.value = "";
@@ -5910,6 +6090,7 @@ async function loadInitialData() {
   const v = state.bootstrap.vault || { unlocked: true };
   setVaultUI(!!v.unlocked, v.error || "");
   if (!v.unlocked) return;
+  clusterUI.load().catch((err) => console.warn("Reference Cluster load failed:", err));
   state.conversations = state.bootstrap.conversations || [];
   state.jobs = state.bootstrap.jobs || [];
   renderConversations();

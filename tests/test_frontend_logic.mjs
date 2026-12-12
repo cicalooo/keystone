@@ -14,6 +14,16 @@ import {
 } from "../web/sampling_utils.js";
 import { estimatePreflightVram, estimateUnetBaseGib } from "../web/vram_preflight.js";
 import { applyRemixToState, extractRemixPayload } from "../web/remix.js";
+import {
+  composerSubjectChips,
+  filterSubjects,
+  findMentions,
+  insertMention,
+  mentionAtCaret,
+  refmodBadge,
+  subjectCountsText,
+  subjectsForRender,
+} from "../web/cluster.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -152,7 +162,8 @@ test("remix restores video, H3 image, and keeps Krea 2 strictly locked", () => {
 
 test("web HTML/JS static and dynamic ID integrity check", () => {
   const html = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
-  const js = fs.readFileSync(path.join(ROOT, "web", "app.js"), "utf8");
+  const js = fs.readFileSync(path.join(ROOT, "web", "app.js"), "utf8")
+    + fs.readFileSync(path.join(ROOT, "web", "cluster_ui.js"), "utf8");
 
   const staticIds = [...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]);
   const counts = new Map();
@@ -167,4 +178,64 @@ test("web HTML/JS static and dynamic ID integrity check", () => {
   assert.deepEqual(missing, [], `JS $() refs missing from DOM: ${missing.join(", ")}`);
 
   assert.ok(!html.includes("res4com_turbo") && !html.includes("KeystoneTurboPreset"));
+});
+
+const SUBJECTS = [
+  { id: "s1", handle: "alice", name: "Alice Moreau", aliases: ["Ali"], category: "person", counts: { image: 2 }, description: "red coat" },
+  { id: "s2", handle: "bike", name: "Grandpa's bike", aliases: [], category: "vehicle", counts: { image: 1, video: 1 } },
+  { id: "s3", handle: "narrator", name: "Narrator", aliases: ["voice of god"], category: "voice", counts: { audio: 1 } },
+];
+
+test("cluster mentions mirror the server: no e-mails, no dialogue, :voice part", () => {
+  assert.deepEqual(
+    findMentions("@Alice rides @bike; mail me@x.com <d>hi @narrator</d> then @narrator:voice and @alice"),
+    [{ handle: "alice", part: "visual" }, { handle: "bike", part: "visual" }, { handle: "narrator", part: "voice" }],
+  );
+  assert.equal(mentionAtCaret("hello @al", 9).query, "al");
+  assert.equal(mentionAtCaret("hello @al", 9).start, 6);
+  assert.equal(mentionAtCaret("mail me@al", 10), null);
+  assert.equal(mentionAtCaret("no mention", 5), null);
+  assert.equal(mentionAtCaret("@", 1).query, "");
+  const ins = insertMention("hi @al and more", 6, 3, "alice");
+  assert.equal(ins.text, "hi @alice and more");
+  assert.equal(ins.caret, "hi @alice ".length);
+  const ins2 = insertMention("@alxyz", 3, 0, "alice");
+  assert.equal(ins2.text, "@alice ");
+});
+
+test("cluster filtering ranks handle, name, alias, then substring matches", () => {
+  assert.deepEqual(filterSubjects(SUBJECTS, "al").map((s) => s.id), ["s1"]);
+  assert.deepEqual(filterSubjects(SUBJECTS, "voice").map((s) => s.id), ["s3"]);
+  assert.deepEqual(filterSubjects(SUBJECTS, "").map((s) => s.id), ["s1", "s2", "s3"]);
+  assert.deepEqual(filterSubjects(SUBJECTS, "", { category: "vehicle" }).map((s) => s.id), ["s2"]);
+  assert.deepEqual(filterSubjects(SUBJECTS, "coat").map((s) => s.id), ["s1"]);
+  assert.equal(filterSubjects(SUBJECTS, "", { limit: 2 }).length, 2);
+});
+
+test("composer subject chips: picked first, then mentioned; unknown ids dropped", () => {
+  const chips = composerSubjectChips(["s2", "gone"], "@alice on @bike", SUBJECTS);
+  assert.deepEqual(chips.map((c) => [c.subject.id, c.picked, c.mentioned]), [["s2", true, true], ["s1", false, true]]);
+  assert.equal(subjectCountsText({ image: 2, video: 1, audio: 1 }), "2 images · 1 clip · 1 audio");
+  assert.equal(subjectCountsText({}), "no media");
+  assert.equal(refmodBadge({ state: "stale" }).tone, "amber");
+  assert.equal(refmodBadge(null).key, "none");
+});
+
+test("renders and remix carry a reply's subjects with their labels", () => {
+  const meta = {
+    mode: "REF2VA",
+    prompt: "<Picture 1> rides <Picture 2>",
+    subjects: [{ id: "s1", handle: "alice", labels: { visual: ["<Picture 1>"], audio: [] } },
+      { id: "s2", handle: "bike", labels: { visual: ["<Picture 2>"], audio: [] } }],
+  };
+  assert.deepEqual(subjectsForRender(meta).subject_ids, ["s1", "s2"]);
+  assert.deepEqual(subjectsForRender({ subject_ids: ["s9"] }), { subject_ids: ["s9"], subjects: [] });
+  const remix = extractRemixPayload(meta);
+  assert.equal(remix.subjects.length, 2);
+  const st = { loras: [], h3_image: {}, krea2: {}, subjectIds: [], subjectLabels: [] };
+  applyRemixToState(remix, st);
+  assert.deepEqual(st.subjectIds, ["s1", "s2"]);
+  assert.equal(st.subjectLabels[1].labels.visual[0], "<Picture 2>");
+  const img = extractRemixPayload({ mode: "KREA2_T2I", prompt: "x", subjects: meta.subjects });
+  assert.deepEqual(img.subjects, []);
 });

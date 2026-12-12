@@ -39,7 +39,22 @@ from pipeline.config import (
     normalize_scheduler_name,
     is_valid_aspect_ratio,
     parse_aspect_ratio_wh,
+    refmods_dir,
     save_pipeline_config,
+)
+from pipeline.reference_cluster import (
+    CATEGORIES as CLUSTER_CATEGORIES,
+    H3_LIMITS,
+    REFMOD_DEFAULTS,
+    ROLES as CLUSTER_ROLES,
+    ClusterError,
+    attached_subjects_text,
+    catalog_text,
+    enabled_members,
+    finalize_prompt,
+    mentioned_handles,
+    plan_references,
+    resolve_subjects,
 )
 from pipeline.schemas import apply_config_patch
 from pipeline.berth import (
@@ -63,8 +78,15 @@ from pipeline.stacks import (
     get_stack,
     upsert_stack,
 )
-from pipeline.vision_llm import H3_IMAGE_PROMPT_PRESETS, KREA2_PROMPT_PRESETS, PROMPT_PRESETS, apply_attachment_trims
+from pipeline.vision_llm import (
+    H3_IMAGE_PROMPT_PRESETS,
+    KREA2_PROMPT_PRESETS,
+    PROMPT_PRESETS,
+    apply_attachment_trims,
+    reference_audio_labels,
+)
 from pipeline.loader import KeystonePipeline
+from server.cluster import ClusterService
 from server.downloads import DownloadManager
 from server.store import StudioStore
 from server.vault import VaultError, VaultLockedError
@@ -276,6 +298,10 @@ class StudioServer:
         self._comfy_oom_retries: dict[str, int] = {}
         self._comfy_requeue_pending: set[str] = set()
         self._unlock_failures: dict[str, list[float]] = {}
+        # Reference Cluster: subjects + their media; RefMod compiles queued on ComfyUI
+        # (prompt_id -> {"subject_id", "create_node_id", "details", "workflow"}).
+        self.cluster = ClusterService(store, self.state_dir, refmods_dir(self.state_dir), _make_media_thumbnail)
+        self._refmod_jobs: dict[str, dict[str, Any]] = {}
         self.downloads = DownloadManager(
             pipeline=pipeline,
             state_dir=self.state_dir,
@@ -423,6 +449,11 @@ class StudioServer:
         prompt_id = data.get("prompt_id") or self._last_prompt_id
         if prompt_id and str(prompt_id) in self._job_timing:
             self._job_timing[str(prompt_id)]["last_event_at"] = time.monotonic()
+
+        refmod_pid = str(data.get("prompt_id") or "")
+        if refmod_pid and refmod_pid in self._refmod_jobs:
+            await self._on_refmod_event(str(ev_type or ""), data, refmod_pid)
+            return
 
         if ev_type == "comfy_ws_status":
             if event.get("connected"):
@@ -671,6 +702,71 @@ class StudioServer:
                 await self.pipeline.comfy.delete_history(pid)
                 out_type = "job_cancelled" if is_cancel else "job_error"
                 await self.broadcast({"type": out_type, "prompt_id": pid, "job": job, "error": err})
+
+    @staticmethod
+    def _refmod_details(text_output: Any) -> dict[str, Any] | None:
+        """Parse Keystone Create RefMod's ui text (a JSON details string)."""
+        items = text_output if isinstance(text_output, list) else [text_output]
+        for item in items:
+            try:
+                parsed = json.loads(str(item))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict) and parsed.get("name"):
+                return parsed
+        return None
+
+    async def _on_refmod_event(self, ev_type: str, data: dict[str, Any], pid: str) -> None:
+        job = self._refmod_jobs.get(pid) or {}
+        sid = str(job.get("subject_id") or "")
+        if ev_type == "execution_start":
+            LOGGER.info("[refmod] [%s] Compiling RefMod for %s", pid[:8], sid)
+            await self.broadcast({"type": "refmod_progress", "subject_id": sid, "stage": "running"})
+        elif ev_type == "executing" and data.get("node"):
+            spec = (job.get("workflow") or {}).get(str(data["node"])) or {}
+            title = (spec.get("_meta") or {}).get("title") or spec.get("class_type") or str(data["node"])
+            await self.broadcast({"type": "refmod_progress", "subject_id": sid, "stage": "running", "node": title})
+        elif ev_type == "progress":
+            await self.broadcast({"type": "refmod_progress", "subject_id": sid, "stage": "running",
+                                  "step": int(data.get("value") or 0), "total": int(data.get("max") or 0)})
+        elif ev_type == "executed":
+            if str(data.get("node") or "") == str(job.get("create_node_id") or ""):
+                job["details"] = self._refmod_details((data.get("output") or {}).get("text"))
+        elif ev_type in ("execution_success", "execution_error", "execution_interrupted"):
+            details, err = job.get("details"), ""
+            if ev_type == "execution_success" and details is None:
+                try:
+                    hist = await self.pipeline.comfy.get_history(pid)
+                    outs = ((hist.get(pid) or {}).get("outputs") or {}).get(str(job.get("create_node_id") or "")) or {}
+                    details = self._refmod_details(outs.get("text"))
+                except Exception as exc:  # the file check below still decides
+                    LOGGER.warning("[refmod] [%s] history lookup failed: %s", pid[:8], exc)
+            elif ev_type == "execution_interrupted":
+                err = "Stopped by user"
+            elif ev_type == "execution_error":
+                err = str(data.get("exception_message") or "RefMod compile failed").strip()
+            self._refmod_jobs.pop(pid, None)
+            try:
+                if job.get("discard") or not self.store.get_subject(sid):
+                    # The RefMod was removed (or the subject deleted) while it compiled.
+                    self.cluster.discard_refmod_files(sid, details)
+                    subject = self.store.get_subject(sid)
+                else:
+                    subject = self.cluster.finish_compile(sid, details, err)
+            except VaultLockedError:
+                subject = None  # resolved on the next cluster listing (recover_interrupted)
+            try:
+                await self.pipeline.comfy.delete_history(pid)
+            except Exception:
+                pass
+            state = ((subject or {}).get("refmod") or {}).get("status", "error")
+            LOGGER.info("[refmod] [%s] %s -> %s%s", pid[:8], sid, state, f" ({err})" if err else "")
+            await self.broadcast({
+                "type": "cluster_update",
+                "subject": self.cluster.public(subject) if subject else None,
+                "subject_id": sid,
+                "error": ((subject or {}).get("refmod") or {}).get("error") or err,
+            })
 
     # A render that runs out of GPU memory (other apps grew mid-render) is queued again
     # under the same prompt id: ComfyUI already unloaded its models, reuses the outputs of
@@ -1317,6 +1413,18 @@ class StudioServer:
         if trims:
             attachments = apply_attachment_trims(attachments, trims)
 
+        # Reference Cluster subjects (video only): the composer's picks, else the conversation's
+        # current set, plus @handles typed in the message. The LLM sees their media.
+        all_subjects: list[dict[str, Any]] = []
+        explicit: list[dict[str, Any]] = []
+        if modality == "video":
+            all_subjects = self.store.list_subjects()
+            if body.get("subject_ids") is not None:
+                picked = [str(x) for x in body.get("subject_ids") or []]
+            else:
+                picked = [str(x) for x in conv.get("ref_subject_ids") or []]
+            explicit = [s for s in resolve_subjects(all_subjects, picked, mentioned_handles(user_text)) if enabled_members(s)]
+
         if modality == "image":
             has_img_ref = any(a.get("kind") == "image" for a in attachments)
             if img_adapter == "minimax_h3_image":
@@ -1343,13 +1451,30 @@ class StudioServer:
                 mode = "REF2VA"
             elif not attachments and mode in ("REF2VA", "I2VA", "L2VA"):
                 mode = "T2VA"
+            if explicit:
+                mode = "REF2VA"  # saved subjects are references
             if preset in H3_IMAGE_PROMPT_PRESETS or preset in KREA2_PROMPT_PRESETS or preset not in PROMPT_PRESETS:
                 preset = "auto_official"
         use_video_audio = bool(body.get("use_video_audio", cfg.generation.use_video_audio))
-        self.store.update_conversation(cid, h3_mode=mode, preset=preset)
+        soundtracks = 0
+        plan = None
+        if all_subjects:
+            soundtracks = len(reference_audio_labels(attachments, use_video_audio)[0])
+        if explicit:
+            try:
+                plan = plan_references(attachments, explicit, soundtrack_count=soundtracks)
+            except ClusterError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+        conv_update: dict[str, Any] = {"h3_mode": mode, "preset": preset}
+        if modality == "video":
+            conv_update["ref_subject_ids"] = [str(s["id"]) for s in explicit]
+        self.store.update_conversation(cid, **conv_update)
+        subject_text = self._subject_prompt_text(plan, all_subjects, explicit)
 
         history = self.store.list_messages(cid)
-        user_msg = self.store.add_message(cid, "user", user_text, attachments=attachments)
+        user_msg = self.store.add_message(
+            cid, "user", user_text, attachments=attachments, h3_meta=self._subject_turn_meta(plan),
+        )
         if len(history) == 0 and user_text:
             self.store.update_conversation(cid, title=user_text[:52])
 
@@ -1378,62 +1503,124 @@ class StudioServer:
             return resp
 
         LOGGER.info(
-            "[llm] Chat | mode=%s preset=%s refs=%d dur=%gs ar=%s mp=%s steps=%s snap=%s keep_audio=%s",
-            mode, preset, len(attachments), duration, aspect_ratio, megapixels, steps, h3_snap, use_video_audio,
+            "[llm] Chat | mode=%s preset=%s refs=%d subjects=%d dur=%gs ar=%s mp=%s steps=%s snap=%s keep_audio=%s",
+            mode, preset, len(attachments), len(explicit), duration, aspect_ratio, megapixels, steps, h3_snap,
+            use_video_audio,
         )
+        llm_attachments = attachments + (plan.llm_attachments if plan else [])
+        run_mode = mode
+        reran = False
+        pulled_before_rerun: list[str] = []
         try:
-            async for ev in self.pipeline.enhance_prompt(
-                history=history,
-                user_text=user_text,
-                attachments=attachments,
-                preset=preset,
-                default_mode=mode,
-                default_duration=duration,
-                default_aspect_ratio=aspect_ratio,
-                default_megapixels=megapixels,
-                default_steps=steps,
-                default_snap=h3_snap,
-                use_video_audio=use_video_audio,
-                modality=modality,
-                edit_profile=edit_profile,
-                image_adapter=(img_adapter if modality == "image" else None),
-                cancel_event=cancel_ev,
-            ):
-                if ev["type"] == "done":
-                    a_msg = self.store.add_message(
-                        cid,
-                        "assistant",
-                        ev["content"],
-                        reasoning=ev["reasoning"],
-                        h3_meta=ev["parsed"],
-                        attachments=attachments,
-                        metrics=ev["metrics"],
-                        parent_id=user_msg["id"],
-                    )
-                    p_info = ev["parsed"]
-                    m_info = ev["metrics"]
-                    spec_note = (
-                        f" | draft {m_info['draft_accepted']}/{m_info['draft_tokens']} accepted"
-                        if m_info.get("draft_tokens") else ""
-                    )
-                    LOGGER.info(
-                        "[llm] Done in %ss | %s tok (%s t/s; decode %s t/s, prefill %s tok @ %s t/s%s) | Mode=%s %ss %s",
-                        m_info.get("elapsed_s", 0),
-                        m_info.get("completion_tokens", 0),
-                        m_info.get("tok_per_s", 0),
-                        m_info.get("decode_tok_per_s", "?"),
-                        m_info.get("prefill_tokens", "?"),
-                        m_info.get("prefill_tok_per_s", "?"),
-                        spec_note,
-                        p_info.get("mode", mode),
-                        p_info.get("duration", duration),
-                        p_info.get("aspect_ratio", aspect_ratio),
-                    )
-                    await send_sse({"type": "assistant_message", "message": a_msg, "parsed": ev["parsed"], "metrics": ev["metrics"]})
-                else:
-                    if not await send_sse(ev):
+            while True:
+                final_ev: dict[str, Any] | None = None
+                async for ev in self.pipeline.enhance_prompt(
+                    history=history,
+                    user_text=user_text,
+                    attachments=llm_attachments,
+                    preset=preset,
+                    default_mode=run_mode,
+                    default_duration=duration,
+                    default_aspect_ratio=aspect_ratio,
+                    default_megapixels=megapixels,
+                    default_steps=steps,
+                    default_snap=h3_snap,
+                    use_video_audio=use_video_audio,
+                    modality=modality,
+                    edit_profile=edit_profile,
+                    image_adapter=(img_adapter if modality == "image" else None),
+                    subject_text=subject_text,
+                    cancel_event=cancel_ev,
+                ):
+                    if ev["type"] == "done":
+                        final_ev = ev
+                    elif not await send_sse(ev):
                         cancel_ev.set()
                         break
+                if final_ev is None:
+                    break
+                parsed = dict(final_ev["parsed"])
+                pulled: list[dict[str, Any]] = []
+                if all_subjects:
+                    pulled = [
+                        s for s in resolve_subjects(all_subjects, (), mentioned_handles(parsed.get("enhanced_prompt") or ""))
+                        if s not in explicit and enabled_members(s)
+                    ]
+                if pulled and not reran and parsed.get("guide") != "ref":
+                    # A Base-guide reply pulled saved subjects: read it again with their media
+                    # under the Ref guide, so the prompt is written against the real references.
+                    reran = True
+                    try:
+                        new_plan = plan_references(attachments, explicit + pulled, soundtrack_count=soundtracks)
+                    except ClusterError:
+                        new_plan = None  # over the H3 limits: keep this reply; finalize drops what does not fit
+                    if new_plan is not None:
+                        explicit = explicit + pulled
+                        pulled_before_rerun = [str(s.get("handle")) for s in pulled]
+                        plan = new_plan
+                        run_mode = "REF2VA"
+                        llm_attachments = attachments + plan.llm_attachments
+                        subject_text = self._subject_prompt_text(plan, all_subjects, explicit)
+                        user_msg = self.store.update_message(user_msg["id"], h3_meta=self._subject_turn_meta(plan)) or user_msg
+                        names = ", ".join(f"@{s.get('handle')}" for s in pulled)
+                        LOGGER.info("[llm] Reply pulled %s from the Reference Cluster; re-reading with their references", names)
+                        if not await send_sse({
+                            "type": "restart",
+                            "message": f"Pulling {names} from the Reference Cluster; re-reading with their references...",
+                            "user_message": user_msg,
+                        }):
+                            cancel_ev.set()
+                            break
+                        continue
+                if plan is not None or pulled:
+                    fin = finalize_prompt(
+                        parsed.get("enhanced_prompt") or "", attachments, explicit, pulled,
+                        soundtrack_count=soundtracks, previous=plan.summaries() if plan else None,
+                    )
+                    parsed["enhanced_prompt"] = fin.text
+                    if fin.plan.subjects:
+                        parsed["mode"] = "REF2VA"
+                        parsed["subjects"] = fin.plan.summaries()
+                        parsed["subject_ids"] = fin.plan.subject_ids()
+                    pulled_handles = pulled_before_rerun + [str(s.get("handle")) for s in fin.pulled]
+                    if pulled_handles:
+                        parsed["subjects_pulled"] = list(dict.fromkeys(pulled_handles))
+                    if fin.skipped:
+                        parsed["subjects_skipped"] = [
+                            {"handle": s.get("handle"), "name": s.get("name")} for s in fin.skipped
+                        ]
+                    self.store.update_conversation(cid, ref_subject_ids=fin.plan.subject_ids())
+                a_msg = self.store.add_message(
+                    cid,
+                    "assistant",
+                    final_ev["content"],
+                    reasoning=final_ev["reasoning"],
+                    h3_meta=parsed,
+                    attachments=attachments,
+                    metrics=final_ev["metrics"],
+                    parent_id=user_msg["id"],
+                )
+                m_info = final_ev["metrics"]
+                spec_note = (
+                    f" | draft {m_info['draft_accepted']}/{m_info['draft_tokens']} accepted"
+                    if m_info.get("draft_tokens") else ""
+                )
+                LOGGER.info(
+                    "[llm] Done in %ss | %s tok (%s t/s; decode %s t/s, prefill %s tok @ %s t/s%s) | Mode=%s %ss %s%s",
+                    m_info.get("elapsed_s", 0),
+                    m_info.get("completion_tokens", 0),
+                    m_info.get("tok_per_s", 0),
+                    m_info.get("decode_tok_per_s", "?"),
+                    m_info.get("prefill_tokens", "?"),
+                    m_info.get("prefill_tok_per_s", "?"),
+                    spec_note,
+                    parsed.get("mode", mode),
+                    parsed.get("duration", duration),
+                    parsed.get("aspect_ratio", aspect_ratio),
+                    (" | subjects " + ", ".join(f"@{x.get('handle')}" for x in parsed["subjects"])) if parsed.get("subjects") else "",
+                )
+                await send_sse({"type": "assistant_message", "message": a_msg, "parsed": parsed, "metrics": final_ev["metrics"]})
+                break
         except (ConnectionResetError, ConnectionError):
             LOGGER.info("Chat SSE client disconnected")
         except Exception as exc:
@@ -1447,6 +1634,29 @@ class StudioServer:
             except Exception:
                 pass
         return resp
+
+    @staticmethod
+    def _subject_prompt_text(plan: Any, all_subjects: list[dict[str, Any]], explicit: list[dict[str, Any]]) -> str:
+        """System-prompt text: the subjects attached to this turn, then the pullable catalog."""
+        if not all_subjects:
+            return ""
+        chosen = {str(s.get("id")) for s in explicit}
+        parts = [
+            attached_subjects_text(plan) if plan is not None else "",
+            catalog_text([s for s in all_subjects if str(s.get("id")) not in chosen]),
+        ]
+        return "\n\n".join(p for p in parts if p)
+
+    @staticmethod
+    def _subject_turn_meta(plan: Any) -> dict[str, Any] | None:
+        """User-message meta for a turn with subjects: what the LLM was shown (history replays it)."""
+        if plan is None or not plan.subjects:
+            return None
+        return {
+            "subjects": plan.summaries(),
+            "subject_ids": plan.subject_ids(),
+            "subject_media": plan.llm_attachments,
+        }
 
     def _request_from_body(self, body: dict[str, Any]) -> tuple[H3GenerationRequest, list[dict[str, Any]]]:
         cfg = self.pipeline.config
@@ -1467,8 +1677,33 @@ class StudioServer:
         ref_images = [a["path"] for a in attachments if a.get("kind") == "image"]
         ref_videos = [a["path"] for a in attachments if a.get("kind") == "video"]
         ref_audios = [a["path"] for a in attachments if a.get("kind") == "audio"]
-        has_refs = bool(ref_images or ref_videos or ref_audios)
+
+        # Reference Cluster subjects: the reply's subjects (ids + the labels its prompt was
+        # written against) and any @handle in the prompt. Raises ClusterError past the H3 limits.
+        prompt_text = str(body.get("prompt") or "").strip()
+        subjects_in = [x for x in (body.get("subjects") or []) if isinstance(x, dict)]
+        sub_ids = [str(x) for x in body.get("subject_ids") or []] or [str(x["id"]) for x in subjects_in if x.get("id")]
+        handles = mentioned_handles(prompt_text)
+        subject_plan = None
+        if sub_ids or handles:
+            chosen = [s for s in resolve_subjects(self.store.list_subjects(), sub_ids, handles) if enabled_members(s)]
+            if chosen:
+                keep_audio = bool(body.get("use_video_audio", cfg.generation.use_video_audio))
+                fin = finalize_prompt(
+                    prompt_text, attachments, chosen,
+                    soundtrack_count=len(reference_audio_labels(attachments, keep_audio)[0]),
+                    previous=subjects_in,
+                )
+                prompt_text = fin.text
+                subject_plan = fin.plan
+                ref_images += subject_plan.extra_images
+                ref_videos += subject_plan.extra_videos
+                ref_audios += subject_plan.extra_audios
+
+        has_refs = bool(ref_images or ref_videos or ref_audios or (subject_plan and subject_plan.refmods))
         effective_mode = requested_mode or ("REF2VA" if has_refs else "T2VA")
+        if subject_plan is not None:
+            effective_mode = "REF2VA"
 
         video_stack = (
             get_stack(self.pipeline.stacks, body.get("stack_id") or cfg.active_video_stack_id)
@@ -1503,8 +1738,10 @@ class StudioServer:
                         continue
                     if we > max(0.0, ws):
                         video_trims[str(a["path"])] = [max(0.0, ws), we]
+        if subject_plan is not None:
+            video_trims.update(subject_plan.video_trims)
         req = H3GenerationRequest(
-            prompt=str(body.get("prompt") or "").strip(),
+            prompt=prompt_text,
             mode=effective_mode,
             duration=round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2),
             h3_snap_mode=body.get("h3_snap_mode") or cfg.generation.h3_snap_mode,
@@ -1539,6 +1776,8 @@ class StudioServer:
             ref_audios=ref_audios,
             use_video_audio=bool(body.get("use_video_audio", cfg.generation.use_video_audio)),
             video_trims=dict(video_trims),
+            refmods=list(subject_plan.refmods) if subject_plan else [],
+            subjects=subject_plan.summaries() if subject_plan else [],
             loras=list(loras_in or []),
             lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
         )
@@ -1824,7 +2063,10 @@ class StudioServer:
                     status=409,
                 )
             return web.json_response({"workflow": graph, "meta": meta})
-        req, _ = self._request_from_body(body)
+        try:
+            req, _ = self._request_from_body(body)
+        except ClusterError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         graph, meta = self.pipeline.build_workflow(req, stage_paths=False)
         return web.json_response({"workflow": graph, "meta": meta})
 
@@ -2032,7 +2274,10 @@ class StudioServer:
             await self.broadcast({"type": "job_queued", "job": job})
             return web.json_response({"jobs": [job], "conversation_id": cid, "message": created_message})
 
-        req, attachments = self._request_from_body(body)
+        try:
+            req, attachments = self._request_from_body(body)
+        except ClusterError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         if not req.prompt:
             return web.json_response({"error": "Prompt is required."}, status=400)
         cfg = self.pipeline.config
@@ -2068,17 +2313,22 @@ class StudioServer:
             for a in attachments:
                 a["url"] = f"/api/media/{a['id']}"
                 a["thumb_url"] = f"/api/media/{a['id']}/thumb"
-            u_msg = self.store.add_message(cid, "user", req.prompt, attachments=attachments)
+            typed = str(body.get("prompt") or "").strip() or req.prompt
+            u_msg = self.store.add_message(cid, "user", typed, attachments=attachments)
+            card_meta: dict[str, Any] = {
+                "mode": req.mode,
+                "duration": req.duration,
+                "aspect_ratio": req.aspect_ratio,
+                "enhanced_prompt": req.prompt,
+            }
+            if req.subjects:
+                card_meta["subjects"] = req.subjects
+                card_meta["subject_ids"] = [str(x.get("id")) for x in req.subjects]
             created_message = self.store.add_message(
                 cid,
                 "assistant",
                 req.prompt,
-                h3_meta={
-                    "mode": req.mode,
-                    "duration": req.duration,
-                    "aspect_ratio": req.aspect_ratio,
-                    "enhanced_prompt": req.prompt,
-                },
+                h3_meta=card_meta,
                 attachments=attachments,
                 parent_id=u_msg["id"],
             )
@@ -2906,6 +3156,264 @@ class StudioServer:
 
         return web.json_response({"ok": True, "opened": opened, "target": target, "path": str(target_dir)})
 
+    # ---------- Reference Cluster ----------
+
+    def _cluster_subject_or_404(self, sid: str) -> tuple[dict[str, Any] | None, web.Response | None]:
+        subject = self.store.get_subject(sid)
+        if not subject:
+            return None, web.json_response({"error": "Subject not found"}, status=404)
+        return subject, None
+
+    async def handle_cluster_list(self, request: web.Request) -> web.Response:
+        if denied := self._check_stream_access(request):
+            return denied
+        try:
+            if self.cluster.recover_interrupted(set(self._refmod_jobs)):
+                LOGGER.info("[refmod] Settled RefMod compiles the studio lost track of")
+        except Exception as exc:  # listing must still work
+            LOGGER.warning("[refmod] Compile recovery failed: %s", exc)
+        return web.json_response({
+            "subjects": self.cluster.list_public(),
+            "limits": H3_LIMITS,
+            "categories": list(CLUSTER_CATEGORIES),
+            "roles": list(CLUSTER_ROLES),
+            "refmod_defaults": REFMOD_DEFAULTS,
+        })
+
+    async def handle_cluster_create(self, request: web.Request) -> web.Response:
+        if denied := self._check_stream_access(request):
+            return denied
+        body = await request.json()
+        try:
+            subject = self.cluster.create(body if isinstance(body, dict) else {})
+        except ClusterError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"subject": self.cluster.public(subject)})
+
+    async def handle_cluster_update(self, request: web.Request) -> web.Response:
+        if denied := self._check_stream_access(request):
+            return denied
+        body = await request.json()
+        try:
+            subject = self.cluster.update(request.match_info["id"], body if isinstance(body, dict) else {})
+        except KeyError:
+            return web.json_response({"error": "Subject not found"}, status=404)
+        except ClusterError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        public = self.cluster.public(subject)
+        await self.broadcast({"type": "cluster_update", "subject": public, "subject_id": public["id"]})
+        return web.json_response({"subject": public})
+
+    async def handle_cluster_delete(self, request: web.Request) -> web.Response:
+        if denied := self._check_stream_access(request):
+            return denied
+        sid = request.match_info["id"]
+        if not self.cluster.delete(sid):
+            return web.json_response({"error": "Subject not found"}, status=404)
+        await self.broadcast({"type": "cluster_update", "subject": None, "subject_id": sid, "deleted": True})
+        return web.json_response({"ok": True})
+
+    async def _cluster_ingest(self, sid: str, src: Path, filename: str, *, move: bool) -> dict[str, Any]:
+        """File work in a worker thread, store update on the loop."""
+        subject = self.store.get_subject(sid)
+        if not subject:
+            raise KeyError(sid)
+        loop = asyncio.get_running_loop()
+        records = await loop.run_in_executor(
+            None,
+            lambda: self.cluster.prepare_member(sid, src, filename, members=list(subject.get("members") or []), move=move),
+        )
+        return self.cluster.attach_members(sid, records)
+
+    async def handle_cluster_add_members(self, request: web.Request) -> web.Response:
+        """Add media to a subject: multipart ``file`` fields, or JSON ``{"attachment_id"}``
+        (a chat upload) / ``{"rel_path"}`` (a finished render)."""
+        if denied := self._check_stream_access(request):
+            return denied
+        sid = request.match_info["id"]
+        _, missing = self._cluster_subject_or_404(sid)
+        if missing:
+            return missing
+        errors: list[str] = []
+        subject: dict[str, Any] | None = None
+        try:
+            if (request.content_type or "").startswith("multipart/"):
+                reader = await request.multipart()
+                while True:
+                    part = await reader.next()
+                    if part is None:
+                        break
+                    if part.name != "file":
+                        continue
+                    orig = Path(part.filename or "upload").name
+                    tmp = self.cluster.subject_dir(sid) / f".upload_{uuid.uuid4().hex[:10]}{Path(orig).suffix.lower()}"
+                    tmp.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        with open(tmp, "wb") as f:
+                            while chunk := await part.read_chunk(1 << 20):
+                                f.write(chunk)
+                        subject = await self._cluster_ingest(sid, tmp, orig, move=True)
+                    except ClusterError as exc:
+                        errors.append(f"{orig}: {exc}")
+                    finally:
+                        tmp.unlink(missing_ok=True)
+            else:
+                body = await request.json()
+                if body.get("attachment_id"):
+                    att = self.store.get_attachment(str(body["attachment_id"]))
+                    src = Path(att["path"]).resolve() if att else None
+                    if not att or not src or not src.is_relative_to(self.media_dir) or not src.is_file():
+                        return web.json_response({"error": "Attachment not found"}, status=404)
+                    subject = await self._cluster_ingest(sid, src, str(att.get("filename") or src.name), move=False)
+                elif body.get("rel_path"):
+                    src = (self.output_root / str(body["rel_path"]).lstrip("/")).resolve()
+                    if not src.is_relative_to(self.output_root) or not src.is_file():
+                        return web.json_response({"error": "Output file not found"}, status=404)
+                    subject = await self._cluster_ingest(sid, src, src.name, move=False)
+                else:
+                    return web.json_response({"error": "Send files, attachment_id or rel_path."}, status=400)
+        except KeyError:
+            return web.json_response({"error": "Subject not found"}, status=404)
+        except ClusterError as exc:
+            errors.append(str(exc))
+        if subject is None:
+            return web.json_response({"error": "; ".join(errors) or "No file received."}, status=400)
+        public = self.cluster.public(subject)
+        await self.broadcast({"type": "cluster_update", "subject": public, "subject_id": sid})
+        return web.json_response({"subject": public, "errors": errors})
+
+    async def handle_cluster_update_member(self, request: web.Request) -> web.Response:
+        if denied := self._check_stream_access(request):
+            return denied
+        sid, mid = request.match_info["id"], request.match_info["mid"]
+        body = await request.json()
+        try:
+            if "move" in body:
+                subject = self.cluster.move_member(sid, mid, int(body.get("move") or 0))
+            else:
+                subject = self.cluster.update_member(sid, mid, body)
+        except KeyError:
+            return web.json_response({"error": "Not found"}, status=404)
+        except (ClusterError, TypeError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        public = self.cluster.public(subject)
+        await self.broadcast({"type": "cluster_update", "subject": public, "subject_id": sid})
+        return web.json_response({"subject": public})
+
+    async def handle_cluster_delete_member(self, request: web.Request) -> web.Response:
+        if denied := self._check_stream_access(request):
+            return denied
+        sid, mid = request.match_info["id"], request.match_info["mid"]
+        try:
+            subject = self.cluster.delete_member(sid, mid)
+        except KeyError:
+            return web.json_response({"error": "Not found"}, status=404)
+        public = self.cluster.public(subject)
+        await self.broadcast({"type": "cluster_update", "subject": public, "subject_id": sid})
+        return web.json_response({"subject": public})
+
+    async def handle_cluster_member_file(self, request: web.Request) -> web.StreamResponse:
+        if denied := self._check_stream_access(request, require_token_header=False, require_unlocked=True):
+            return denied
+        subject = self.store.get_subject(request.match_info["id"])
+        p = self.cluster.member_file(subject, request.match_info["mid"]) if subject else None
+        if p is None:
+            return web.json_response({"error": "Not found"}, status=404)
+        return web.FileResponse(p, headers={"Cache-Control": "private, max-age=3600"})
+
+    async def handle_cluster_member_thumb(self, request: web.Request) -> web.StreamResponse:
+        if denied := self._check_stream_access(request, require_token_header=False, require_unlocked=True):
+            return denied
+        subject = self.store.get_subject(request.match_info["id"])
+        mid = request.match_info["mid"]
+        p = None
+        if subject:
+            p = self.cluster.member_file(subject, mid, thumb=True)
+            member = next((m for m in subject.get("members") or [] if m.get("id") == mid), {})
+            if p is None and member.get("kind") == "image":
+                p = self.cluster.member_file(subject, mid)
+        if p is None:
+            return web.json_response({"error": "Not found"}, status=404)
+        return web.FileResponse(p, headers={"Cache-Control": "private, max-age=3600"})
+
+    def _video_vae_names(self) -> tuple[str, str]:
+        cfg = self.pipeline.config
+        stack = (
+            get_stack(self.pipeline.stacks, cfg.active_video_stack_id)
+            or get_active_stack(cfg, self.pipeline.stacks, modality="video")
+        )
+        comps = (stack or {}).get("components") or {}
+        return (
+            str(comps.get("video_vae") or cfg.comfy.default_video_vae or ""),
+            str(comps.get("audio_vae") or cfg.comfy.default_audio_vae or ""),
+        )
+
+    async def handle_cluster_compile(self, request: web.Request) -> web.Response:
+        """Compile a subject's enabled media into a RefMod (Keystone Create RefMod on ComfyUI)."""
+        if denied := self._check_stream_access(request):
+            return denied
+        sid = request.match_info["id"]
+        subject, missing = self._cluster_subject_or_404(sid)
+        if missing:
+            return missing
+        body = await request.json() if request.can_read_body else {}
+        rm = subject.get("refmod") or {}
+        if rm.get("status") == "compiling" and rm.get("prompt_id") in self._refmod_jobs:
+            return web.json_response({"error": "This subject is already compiling."}, status=409)
+        counts = {k: len(enabled_members(subject, (k,))) for k in H3_LIMITS}
+        if not any(counts.values()):
+            return web.json_response({"error": "Enable at least one image, clip or audio file first."}, status=400)
+        over = [f"{counts[k]} {k} (max {H3_LIMITS[k]})" for k in H3_LIMITS if counts[k] > H3_LIMITS[k]]
+        if over:
+            return web.json_response({"error": "Too many enabled files: " + ", ".join(over)}, status=400)
+        video_vae, audio_vae = self._video_vae_names()
+        need = []
+        if (counts["image"] or counts["video"]) and not video_vae:
+            need.append("Video VAE")
+        if counts["audio"] and not audio_vae:
+            need.append("Audio VAE")
+        if need:
+            return web.json_response(
+                {"error": f"The MiniMax H3 Video stack has no {' or '.join(need)}. Open Models to select one."},
+                status=400,
+            )
+        settings = (body or {}).get("settings") or rm.get("settings")
+        try:
+            result = await self.pipeline.create_refmod(subject, video_vae=video_vae, audio_vae=audio_vae, settings=settings)
+        except (ValueError, FileNotFoundError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            LOGGER.exception("RefMod compile submit failed")
+            return web.json_response({"error": f"Could not queue the compile on ComfyUI: {exc}"}, status=502)
+        pid = str(result["prompt_id"])
+        self._refmod_jobs[pid] = {
+            "subject_id": sid,
+            "create_node_id": str(result["meta"]["create_node_id"]),
+            "details": None,
+            "workflow": result["workflow"],
+        }
+        subject = self.cluster.mark_compiling(sid, pid, result["meta"]["settings"])
+        LOGGER.info("[refmod] [%s] Queued RefMod compile for @%s (%s)", pid[:8], subject.get("handle"),
+                    ", ".join(f"{v} {k}" for k, v in result["meta"]["counts"].items() if v))
+        public = self.cluster.public(subject)
+        await self.broadcast({"type": "cluster_update", "subject": public, "subject_id": sid})
+        return web.json_response({"subject": public, "prompt_id": pid})
+
+    async def handle_cluster_remove_refmod(self, request: web.Request) -> web.Response:
+        if denied := self._check_stream_access(request):
+            return denied
+        sid = request.match_info["id"]
+        try:
+            subject = self.cluster.remove_refmod(sid)
+        except KeyError:
+            return web.json_response({"error": "Subject not found"}, status=404)
+        for pid, job in list(self._refmod_jobs.items()):
+            if job.get("subject_id") == sid:  # a running compile now just writes an orphan we drop on finish
+                job["discard"] = True
+        public = self.cluster.public(subject)
+        await self.broadcast({"type": "cluster_update", "subject": public, "subject_id": sid})
+        return web.json_response({"subject": public})
+
     async def handle_reset_data(self, request: web.Request) -> web.Response:
         """Reset Keystone settings, stacks, chat/job history, and cached media without removing model files."""
         if deny := self._check_stream_access(request, require_unlocked=True):
@@ -2923,7 +3431,13 @@ class StudioServer:
         self._job_timing.clear()
 
         cleared_downloads = await self.downloads.reset_all()
-        deleted_rows = self.store.reset_all()
+        include_cluster = body.get("include_cluster") is True
+        deleted_rows = self.store.reset_all(include_subjects=include_cluster)
+        removed_cluster = 0
+        if include_cluster:
+            for job in self._refmod_jobs.values():
+                job["discard"] = True
+            removed_cluster = self.cluster.wipe_files()
 
         removed_media = 0
         for cache_root in (self.media_dir, self.thumb_dir):
@@ -2943,10 +3457,11 @@ class StudioServer:
 
         fresh_cfg = self.pipeline.reset_to_defaults()
         LOGGER.info(
-            "[reset] Studio reset complete (db=%s, media=%d, downloads=%d; models & outputs preserved)",
+            "[reset] Studio reset complete (db=%s, media=%d, downloads=%d, cluster=%s; models & outputs preserved)",
             deleted_rows,
             removed_media,
             cleared_downloads,
+            f"{removed_cluster} files removed" if include_cluster else "kept",
         )
         await self.broadcast({"type": "studio_reset"})
         return web.json_response({
@@ -2954,6 +3469,8 @@ class StudioServer:
             "deleted": deleted_rows,
             "cleared_downloads": cleared_downloads,
             "removed_media_files": removed_media,
+            "cluster_kept": not include_cluster,
+            "removed_cluster_files": removed_cluster,
             "config": fresh_cfg.to_dict(),
             "stacks": self.pipeline.get_stacks_with_readiness(),
         })
@@ -3217,6 +3734,17 @@ def create_app(
     app.router.add_get("/api/media/{id}", srv.handle_get_media)
     app.router.add_get("/api/media/{id}/thumb", srv.handle_get_media_thumb)
     app.router.add_post("/api/chat/stream", srv.handle_chat_stream)
+    app.router.add_get("/api/cluster", srv.handle_cluster_list)
+    app.router.add_post("/api/cluster", srv.handle_cluster_create)
+    app.router.add_patch("/api/cluster/{id}", srv.handle_cluster_update)
+    app.router.add_delete("/api/cluster/{id}", srv.handle_cluster_delete)
+    app.router.add_post("/api/cluster/{id}/members", srv.handle_cluster_add_members)
+    app.router.add_patch("/api/cluster/{id}/members/{mid}", srv.handle_cluster_update_member)
+    app.router.add_delete("/api/cluster/{id}/members/{mid}", srv.handle_cluster_delete_member)
+    app.router.add_get("/api/cluster/{id}/members/{mid}", srv.handle_cluster_member_file)
+    app.router.add_get("/api/cluster/{id}/members/{mid}/thumb", srv.handle_cluster_member_thumb)
+    app.router.add_post("/api/cluster/{id}/refmod", srv.handle_cluster_compile)
+    app.router.add_delete("/api/cluster/{id}/refmod", srv.handle_cluster_remove_refmod)
     app.router.add_post("/api/workflow/preview", srv.handle_workflow_preview)
     app.router.add_post("/api/generate", srv.handle_generate)
     app.router.add_post("/api/cancel", srv.handle_cancel)

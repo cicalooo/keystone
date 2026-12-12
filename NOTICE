@@ -23,3 +23,11 @@ Component License Boundaries
    Ported from Kredit (Apache-2.0, by conradlocke) with AUX prompt removed and
    distributed as part of `keystone_nodes/` under GNU General Public License v3.0
    (see `keystone_nodes/LICENSE`).
+
+6. RefMod ComfyUI Nodes (`keystone_nodes/refmod/`):
+   Ported from ComfyUI-MiniMaxH3Mod (https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod),
+   Copyright (c) 2026 Luisa (luisacaotica), MIT License (full text in
+   `keystone_nodes/refmod/LICENSE-MIT`). The RefMod core (Full and Compressed modes,
+   audio RefMods, strength) is re-implemented as Keystone nodes; the v4/v5
+   `.safetensors` RefMod format is kept for interoperability. Distributed as part of
+   `keystone_nodes/` under GNU General Public License v3.0 (see `keystone_nodes/LICENSE`).

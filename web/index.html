@@ -23,6 +23,9 @@
         <button class="tab-btn" data-tab="output" role="tab">
           <span class="icon">▣</span> Output
         </button>
+        <button class="tab-btn" data-tab="references" role="tab" title="Reference Cluster: saved subjects for MiniMax H3 REF2VA">
+          <span class="icon">◎</span> References
+        </button>
         <button class="tab-btn" data-tab="berth" role="tab">
           <span class="dot dot-amber" id="dot-berth"></span> Berth
         </button>
@@ -747,6 +750,7 @@
           <div class="composer-wrap" id="drop-zone">
             <div class="missing-lora-banner hidden" id="missing-lora-banner"></div>
             <div class="attachment-strip" id="attachment-strip"></div>
+            <div class="subject-strip hidden" id="subject-strip"></div>
             <div class="aspect-flyout hidden" id="aspect-flyout" role="dialog" aria-label="Aspect Ratio"></div>
             <div class="composer-bar">
               <div class="composer-input-row">
@@ -762,6 +766,10 @@
                   <button type="button" class="pill-toggle media-attach-btn" id="btn-attach" title="Attach reference images, videos, or audio">
                     <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="15" height="14" rx="2"/><circle cx="8.5" cy="9" r="1.4"/><path d="M18 10l4-2.5v9L18 14"/><path d="M3 15l4.5-4.5 5 5"/></svg>
                     <span>Media</span>
+                  </button>
+                  <button type="button" class="pill-toggle media-attach-btn" id="btn-subjects" title="Attach saved Reference Cluster subjects (MiniMax H3 REF2VA) · or type @handle">
+                    <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5"/></svg>
+                    <span>Subjects</span><span class="subject-count-badge hidden" id="subjects-count"></span>
                   </button>
                   <select class="preset-select hidden" id="krea2-profile-select" title="Krea 2 Turbo mode & Edit LoRA profile">
                     <option value="t2i">T2I (No Edit LoRA)</option>
@@ -842,6 +850,28 @@
             <span class="section-title">Rendered Outputs</span>
           </div>
           <div class="output-grid" id="output-grid"></div>
+        </section>
+
+        <!-- TAB: REFERENCE CLUSTER -->
+        <section class="tab-panel" id="panel-references">
+          <div class="cluster-hub">
+            <div class="berth-header">
+              <div>
+                <h2 class="section-title">Reference Cluster</h2>
+                <p class="muted">Saved subjects (people, objects, places, concepts) with their reference media. Chat attaches them to MiniMax H3 REF2VA renders when you pick one or type <code>@handle</code>, and the LLM can pull them in from your request.</p>
+              </div>
+              <div class="toolbar-actions">
+                <span class="muted" id="cluster-count"></span>
+                <button type="button" class="pill-btn" id="btn-cluster-refresh" title="Reload the Reference Cluster">Refresh</button>
+                <button type="button" class="pill-btn" id="btn-cluster-new">+ New subject</button>
+              </div>
+            </div>
+            <div class="cluster-filters">
+              <input type="search" id="cluster-search" placeholder="Search name, @handle, alias, notes…" />
+              <select id="cluster-category"><option value="">All categories</option></select>
+            </div>
+            <div class="cluster-grid" id="cluster-grid"></div>
+          </div>
         </section>
 
         <!-- TAB: BERTH -->
@@ -1298,13 +1328,26 @@
           <p class="muted" style="margin-top:0;">This resets Keystone Studio back to a clean default state for testing or re-setup.</p>
           <ul class="reset-summary-list">
             <li><strong class="reset-del">Will be removed / reset:</strong> <code>config.json</code>, <code>stacks.json</code>, custom theme, model folder paths, saved HF token, download queue history, all conversations, jobs, and cached reference uploads.</li>
-            <li><strong class="reset-keep">Will NOT be touched:</strong> All model weights on disk (<code>diffusion_models/</code>, <code>loras/</code>, <code>text_encoders/</code>, <code>vae/</code>, LLM GGUFs) and rendered files in <code>output/</code>.</li>
+            <li><strong class="reset-keep">Will NOT be touched:</strong> All model weights on disk (<code>diffusion_models/</code>, <code>loras/</code>, <code>text_encoders/</code>, <code>vae/</code>, LLM GGUFs), rendered files in <code>output/</code>, and the Reference Cluster unless you tick the box below.</li>
           </ul>
+          <label class="subject-toggle reset-cluster-opt"><input type="checkbox" id="reset-include-cluster" /> Also delete the Reference Cluster: every saved subject, its media and its compiled RefMod</label>
         </div>
         <div class="modal-footer">
           <button type="button" class="mini-action" id="btn-cancel-reset">Cancel</button>
           <button type="button" class="danger-btn" id="btn-confirm-reset">Remove Data &amp; Reset</button>
         </div>
+      </div>
+    </div>
+
+    <!-- Reference Cluster subject editor -->
+    <div class="modal-backdrop hidden" id="subject-modal" role="dialog" aria-modal="true" aria-label="Reference Cluster subject">
+      <div class="modal modal-wide subject-modal">
+        <div class="modal-header">
+          <h3 id="subject-modal-title">Subject</h3>
+          <button type="button" class="icon-btn" id="btn-close-subject-modal">✕</button>
+        </div>
+        <div class="modal-body" id="subject-modal-body"></div>
+        <div class="modal-footer" id="subject-modal-footer"></div>
       </div>
     </div>
 
@@ -1603,6 +1646,7 @@
           <button type="button" class="mini-action hidden" id="lb-btn-edit" title="Edit this image in active Image stack">Edit</button>
           <button type="button" class="mini-action hidden" id="lb-btn-ref" title="Append as &lt;Picture i&gt; / Ref into composer">+ Ref</button>
           <button type="button" class="mini-action hidden" id="lb-btn-frame" title="Extract last video frame as &lt;Picture i&gt; ref">+ Frame</button>
+          <button type="button" class="mini-action hidden" id="lb-btn-subject" title="Save this output into a Reference Cluster subject">+ Subject</button>
           <button type="button" class="mini-action" id="lb-btn-pip" title="Pop out to floating PiP window">PiP ⧉</button>
           <a class="mini-action" id="lb-btn-dl" href="#" download="keystone_output" title="Download full file">⬇ Download</a>
           <button type="button" class="icon-btn" id="lb-btn-close" title="Close Lightbox (Esc)">✕</button>

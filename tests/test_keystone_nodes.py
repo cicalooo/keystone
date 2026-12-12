@@ -11,7 +11,7 @@ if str(KEYSTONE_ROOT) not in sys.path:
     sys.path.insert(0, str(KEYSTONE_ROOT))
 
 
-def test_keystone_nodes_register_all_13_and_schedulers():
+def test_keystone_nodes_register_all_15_and_schedulers():
     if str(COMFY_ROOT) not in sys.path:
         sys.path.insert(0, str(COMFY_ROOT))
 
@@ -36,8 +36,12 @@ def test_keystone_nodes_register_all_13_and_schedulers():
             "KeystoneSaveVideo",
             "KeystoneKrea2Edit",
             "KeystoneKrea2EditOptions",
+            "KeystoneRefModCreate",
+            "KeystoneRefModLoad",
         }
         assert set(schemas.keys()) == expected
+        for nid in ("KeystoneReferenceEncodes", "KeystoneReferenceGeneration"):
+            assert "refmods" in {inp.id for inp in schemas[nid].inputs}
         assert "KeystoneTurboPreset" not in schemas
         for nid, sc in schemas.items():
             assert sc.category.startswith("Keystone"), f"{nid} category not Keystone-branded: {sc.category}"
