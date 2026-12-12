@@ -8,11 +8,11 @@ const DIALOGUE_RE = /<d>[\s\S]*?<\/d>/gi;
 const HANDLE_CHARS = /^[A-Za-z0-9_-]*$/;
 
 export const REFMOD_STATE_LABELS = {
-  none: { label: "No RefMod", tone: "dim", hint: "Rendered from its media (VAE-encoded each render)." },
-  compiling: { label: "Compiling…", tone: "info", hint: "ComfyUI is encoding this subject into a RefMod." },
-  ready: { label: "RefMod ready", tone: "green", hint: "Renders reuse the saved latents: no VAE encode." },
-  stale: { label: "RefMod stale", tone: "amber", hint: "Media changed since the compile: renders use the media until you compile again." },
-  error: { label: "Compile failed", tone: "red", hint: "See the error, then compile again." },
+  none: { label: "Not compiled", tone: "dim", hint: "Compiled from its media the first time the subject is rendered, or compile it now." },
+  compiling: { label: "Compiling…", tone: "info", hint: "ComfyUI is compiling this subject's media into its RefMod." },
+  ready: { label: "RefMod ready", tone: "green", hint: "Renders use this saved RefMod." },
+  stale: { label: "Recompile due", tone: "amber", hint: "The media changed since the compile: the next render recompiles the RefMod first (or compile it now)." },
+  error: { label: "Compile failed", tone: "red", hint: "See the error. The next render tries again, or compile it now." },
 };
 
 /** Ordered unique [{handle, part}] mentions (part: "visual" | "voice"), ignoring <d>…</d> dialogue. */
@@ -113,12 +113,6 @@ export function subjectCountsText(counts) {
   if (c.video) parts.push(`${c.video} clip${c.video === 1 ? "" : "s"}`);
   if (c.audio) parts.push(`${c.audio} audio`);
   return parts.join(" · ") || "no media";
-}
-
-/** Reference labels a reply assigned to a subject: "<Picture 2>, <Audio 1>". */
-export function subjectLabelsText(summary) {
-  const l = summary?.labels || {};
-  return [...(l.visual || []), ...(l.audio || [])].join(", ");
 }
 
 export function refmodBadge(refmod) {

@@ -334,6 +334,21 @@ class ComfyAPIClient:
         except Exception:
             return False
 
+    async def delete_queue_item(self, prompt_id: str) -> bool:
+        """Remove one pending prompt from ComfyUI's queue (a running prompt is not affected)."""
+        if not prompt_id:
+            return False
+        try:
+            sess = await self._get_session()
+            async with sess.post(
+                f"{self.base_url}/queue",
+                json={"delete": [str(prompt_id)]},
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
     async def clear_queue(self) -> bool:
         try:
             sess = await self._get_session()

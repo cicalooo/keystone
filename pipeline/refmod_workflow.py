@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .reference_cluster import H3_LIMITS, enabled_members, normalize_refmod_settings
+from .reference_cluster import H3_LIMITS, enabled_members, normalize_refmod_settings, refmod_name
 
 CONCEPT_BY_CATEGORY = {
     "person": "identity",
@@ -17,11 +17,6 @@ CONCEPT_BY_CATEGORY = {
     "voice": "voice",
     "other": "generic",
 }
-
-
-def refmod_name(subject_id: str) -> str:
-    """RefMod name (relative to Keystone's refmods folder) for a subject."""
-    return f"keystone/{subject_id}"
 
 
 def build_refmod_workflow(

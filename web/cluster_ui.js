@@ -205,8 +205,10 @@ export function createClusterUI(ctx) {
       grid.innerHTML = `<div class="cluster-empty muted">
         <p><b>No subjects yet.</b> A subject is a person, object, place or concept with its reference media
         (up to 9 images, 3 clips and 3 audio files).</p>
-        <p>Use it in chat by picking it under <b>Subjects</b> or typing <code>@handle</code>; the LLM can also pull
-        saved subjects into a MiniMax H3 REF2VA render on its own. Compile a <b>RefMod</b> to skip re-encoding its media on every render.</p>
+        <p>Its media is compiled into the subject's <b>RefMod</b>, and renders use only the RefMod: compile it here, or
+        Keystone compiles it before the first render that uses the subject. Use a subject in chat by picking it under
+        <b>Subjects</b> or typing <code>@handle</code>; the LLM can also pull saved subjects on its own. The LLM knows a
+        subject by its name, category and notes, never by its media.</p>
       </div>`;
       return;
     }
@@ -311,7 +313,7 @@ export function createClusterUI(ctx) {
   const SAVE_FIELDS = {
     name: ["subject-f-name"], handle: ["subject-f-handle"], category: ["subject-f-category"],
     aliases: ["subject-f-aliases"], description: ["subject-f-description"],
-    use_refmod: ["subject-use-refmod"], strength: ["subject-strength"],
+    strength: ["subject-strength"],
     refmod_settings: ["subject-rm-mode", "subject-rm-image-size", "subject-rm-video-size", "subject-rm-video-max",
       "subject-rm-audio-max", "subject-rm-grid", "subject-rm-refine"],
   };
@@ -439,15 +441,16 @@ export function createClusterUI(ctx) {
         <div class="subject-drop" id="subject-drop" tabindex="0" title="Drop files here, or click here and paste (Ctrl+V)">
           <input type="file" id="subject-file-input" multiple accept="image/*,video/*,audio/*" hidden />
           <button type="button" class="mini-action" id="btn-subject-add-media">+ Add media</button>
-          <span class="muted">or drop or paste (Ctrl+V) files here. Clips are stored without sound; their sound becomes a separate audio file you can enable as the subject's voice.</span>
+          <span class="muted">or drop or paste (Ctrl+V) files here. These files are what the subject's RefMod is compiled from. Clips are stored without sound; their sound becomes a separate audio file you can enable as the subject's voice.</span>
         </div>
         <div class="subject-members" id="subject-members"></div>
       </div>
 
       <div class="settings-section">
         <h4>RefMod <span class="refmod-badge tone-${badge.tone}" title="${escapeHtml(badge.hint)}">${escapeHtml(badge.label)}</span></h4>
-        <p class="muted subject-hint">A RefMod stores this subject's encoded latents (ComfyUI-MiniMaxH3Mod format), so renders skip the VAE encode.
-          <b>Compressed</b> pools them onto a small grid: far fewer tokens per step, softer detail.</p>
+        <p class="muted subject-hint">Renders use this subject only through its RefMod: its media encoded once and saved
+          (ComfyUI-MiniMaxH3Mod format). If it is not compiled, or the media changed since, the next render compiles it first.
+          <b>Compressed</b> pools the latents onto a small grid: far fewer tokens per step, softer detail.</p>
         <div class="form-grid">
           <label class="field-label">Mode <select id="subject-rm-mode">${optionList(["full", "compressed"], { full: "Full (exact latents)", compressed: "Compressed (pooled + refined)" }, rs.mode)}</select></label>
           <label class="field-label">Image size <select id="subject-rm-image-size">${optionList(IMAGE_SIZES, null, rs.image_size)}</select></label>
@@ -458,7 +461,6 @@ export function createClusterUI(ctx) {
           <label class="field-label compressed-only">Refine steps <input type="number" id="subject-rm-refine" min="0" max="5000" step="50" value="${escapeHtml(rs.refine_steps)}" /></label>
         </div>
         <div class="subject-refmod-row">
-          <label class="subject-toggle"><input type="checkbox" id="subject-use-refmod"${s.use_refmod ? " checked" : ""} /> Render from the RefMod when it is ready</label>
           <label class="subject-toggle">Strength <input type="range" id="subject-strength" min="0.05" max="1" step="0.05" value="${escapeHtml(s.strength)}" /> <span id="subject-strength-val">${Number(s.strength).toFixed(2)}</span></label>
         </div>
         <div class="subject-refmod-status">
@@ -482,7 +484,6 @@ export function createClusterUI(ctx) {
     $("subject-f-category").addEventListener("change", (e) => scheduleSave(sid, "category", e.target.value));
     $("subject-f-aliases").addEventListener("input", (e) => scheduleSave(sid, "aliases", e.target.value));
     $("subject-f-description").addEventListener("input", (e) => scheduleSave(sid, "description", e.target.value));
-    $("subject-use-refmod").addEventListener("change", (e) => scheduleSave(sid, "use_refmod", e.target.checked));
     $("subject-strength").addEventListener("input", (e) => {
       $("subject-strength-val").textContent = Number(e.target.value).toFixed(2);
       scheduleSave(sid, "strength", Number(e.target.value));

@@ -31,10 +31,11 @@ from pipeline.reference_cluster import (
     finalize_prompt,
     members_signature,
     normalize_handle,
+    attached_subjects_text,
     plan_references,
+    refmod_ready,
     refmod_state,
     remap_labels,
-    render_route,
     rewrite_mentions,
     slugify_handle,
 )
@@ -55,7 +56,7 @@ def _member(mid: str, kind: str, path: str = "", **kw) -> dict:
 
 def _subject(sid: str, handle: str, members: list[dict], *, refmod: bool = False, **kw) -> dict:
     s = {"id": sid, "handle": handle, "name": handle.title(), "category": "person", "members": members,
-         "use_refmod": True, "strength": 1.0, **kw}
+         "strength": 1.0, **kw}
     if refmod:
         s["refmod"] = {"status": "ready", "name": f"keystone/{sid}", "members_sig": members_signature(members)}
     return s
@@ -97,22 +98,20 @@ def test_handles_and_mentions():
     assert find_mentions(text) == [("alice", "visual"), ("bob", "voice"), ("alice", "voice")]
 
 
-def test_plan_orders_attachments_media_then_refmod_subjects_per_kind():
+def test_plan_renders_every_subject_from_its_refmod_after_the_attachments():
     atts = [{"kind": "image", "path": "/a.png"}, {"kind": "video", "path": "/a.mp4"}, {"kind": "audio", "path": "/a.wav"}]
     alice = _subject("s1", "alice", [_member("a1", "image"), _member("a2", "image"), _member("a3", "audio")], refmod=True)
-    bob = _subject("s2", "bob", [_member("b1", "image"), _member("b2", "video", trim=[1.0, 3.0])])
+    bob = _subject("s2", "bob", [_member("b1", "image"), _member("b2", "video", trim=[1.0, 3.0])], strength=0.5)
     plan = plan_references(atts, [alice, bob], soundtrack_count=1)
     by = plan.labels_by_handle
-    # bob is media-routed: wired sockets right after the attachments; alice's RefMod follows them.
-    assert by["bob"] == {"visual": ["<Picture 2>", "<Video 2>"], "audio": []}
-    assert by["alice"] == {"visual": ["<Picture 3>", "<Picture 4>"], "audio": ["<Audio 3>"]}  # 1 soundtrack + 1 audio first
-    assert plan.extra_images == ["/x/b1"] and plan.extra_videos == ["/x/b2"] and plan.extra_audios == []
-    assert plan.video_trims == {"/x/b2": [1.0, 3.0]}
-    assert plan.refmods == [{"name": "keystone/s1", "strength": 1.0, "components": "All"}]
-    # The LLM sees subject media labelled exactly as the render will number it.
-    assert [(a["subject_handle"], a["subject_label"]) for a in plan.llm_attachments] == [
-        ("bob", "<Picture 2>"), ("alice", "<Picture 3>"), ("alice", "<Picture 4>"),
-        ("bob", "<Video 2>"), ("alice", "<Audio 3>")]
+    # Per kind: wired attachments first, then each subject's RefMod references in subject order.
+    assert by["alice"] == {"visual": ["<Picture 2>", "<Picture 3>"], "audio": ["<Audio 3>"]}  # 1 soundtrack + 1 audio first
+    assert by["bob"] == {"visual": ["<Picture 4>", "<Video 2>"], "audio": []}
+    # bob has no compiled RefMod yet: it still renders from one (generation compiles it first).
+    assert plan.refmods == [{"name": "keystone/s1", "strength": 1.0, "components": "All"},
+                            {"name": "keystone/s2", "strength": 0.5, "components": "All"}]
+    assert not hasattr(plan, "extra_images") and not hasattr(plan, "llm_attachments")
+    assert all(p.summary()["route"] == "refmod" for p in plan.subjects)
 
 
 def test_plan_enforces_h3_limits_only_when_subjects_add_that_kind():
@@ -123,15 +122,13 @@ def test_plan_enforces_h3_limits_only_when_subjects_add_that_kind():
         plan_references(many, [_subject("s2", "face", [_member("f", "image")])])
 
 
-def test_route_follows_a_fresh_refmod():
+def test_refmod_ready_only_while_it_matches_the_media():
     members = [_member("a", "image")]
     s = _subject("s1", "alice", members, refmod=True)
-    assert render_route(s) == "refmod" and refmod_state(s) == "ready"
+    assert refmod_ready(s) and refmod_state(s) == "ready"
     s["members"] = members + [_member("b", "image")]
-    assert refmod_state(s) == "stale" and render_route(s) == "media"
-    s["members"] = members
-    s["use_refmod"] = False
-    assert render_route(s) == "media"
+    assert refmod_state(s) == "stale" and not refmod_ready(s)
+    assert not refmod_ready(_subject("s2", "bob", members))  # never compiled
 
 
 def test_rewrite_remap_and_finalize_with_pulled_and_skipped():
@@ -142,29 +139,38 @@ def test_rewrite_remap_and_finalize_with_pulled_and_skipped():
         == "<Picture 3> then <Picture 2>"
 
     atts = [{"kind": "image", "path": "/a.png"}]
-    alice = _subject("s1", "alice", [_member("a1", "image")], refmod=True)   # explicit, RefMod route
-    bob = _subject("s2", "bob", [_member("b1", "image")])                    # pulled, media route
-    before = plan_references(atts, [alice])
-    assert before.labels_by_handle["alice"]["visual"] == ["<Picture 2>"]
-    # The LLM saw alice as <Picture 2> and pulled @bob from the catalog.
-    fin = finalize_prompt("<Picture 2> hugs @bob.", atts, [alice], [bob], previous=before.summaries())
-    # bob's wired image goes before alice's RefMod image, so alice moves to <Picture 3>.
-    assert fin.text == "<Picture 3> hugs <Picture 2>."
+    alice = _subject("s1", "alice", [_member("a1", "image")], refmod=True)   # explicit
+    bob = _subject("s2", "bob", [_member("b1", "image"), _member("b2", "image")])  # pulled from the catalog
+    # Chat: the LLM wrote @handles; the chat prompt keeps them (no labels), and settles the pull.
+    fin = finalize_prompt("@alice hugs @bob in <Picture 1>.", atts, [alice], [bob], expand=False)
+    assert fin.text == "@alice hugs @bob in <Picture 1>."
     assert [s["handle"] for s in fin.pulled] == ["bob"] and fin.plan.subject_ids() == ["s1", "s2"]
+    # Render: each @handle becomes its RefMod's labels, after the attachment.
+    out = finalize_prompt(fin.text, atts, [alice, bob]).text
+    assert out == "<Picture 2> hugs <Picture 3> and <Picture 4> in <Picture 1>."
+
+    # Older replies stored labels; ``previous`` still remaps them to the current plan.
+    old = [{"id": "s1", "labels": {"visual": ["<Picture 4>"], "audio": []}}]
+    assert finalize_prompt("<Picture 4> waves", atts, [alice], previous=old).text == "<Picture 2> waves"
 
     crowd = [{"kind": "image", "path": f"/{i}.png"} for i in range(9)]
-    fin2 = finalize_prompt("@bob waves", crowd, [], [bob])
+    fin2 = finalize_prompt("@bob waves", crowd, [], [bob], expand=False)
     assert fin2.text == "Bob waves" and [s["handle"] for s in fin2.skipped] == ["bob"] and not fin2.plan.subjects
 
 
-def test_catalog_lists_usable_subjects_without_inventing_labels():
-    subjects = [
-        _subject("s1", "alice", [_member("a", "image")], description="Red coat, short hair", aliases=["Ali"]),
-        _subject("s2", "empty", []),
-    ]
-    text = catalog_text(subjects)
-    assert "@alice — Alice (also: Ali), person, 1 image: Red coat, short hair" in text
+def test_llm_knows_subjects_by_name_and_notes_only():
+    alice = _subject("s1", "alice", [_member("a", "image"), _member("a2", "image")],
+                     description="Red coat, short hair", aliases=["Ali"])
+    narrator = _subject("s3", "narrator", [_member("n", "audio")], category="voice")
+    text = catalog_text([alice, _subject("s2", "empty", []), narrator])
+    assert "@alice — Alice (also: Ali), person: Red coat, short hair" in text
+    assert "@narrator — Narrator, voice; voice/sound: @narrator:voice" in text
     assert "@empty" not in text and "never invent handles" in text
+    assert "You do not see its media" in text and "image" not in text.split("\n")[1]  # no media counts
+
+    attached = attached_subjects_text(plan_references([{"kind": "image", "path": "/a.png"}], [alice]))
+    assert "- @alice = Alice (person). Notes: Red coat, short hair" in attached
+    assert "<Picture 2>" not in attached and "Never write <Picture>/<Video>/<Audio> labels for a subject" in attached
 
 
 # ---------------------------------------------------------------- store + service
@@ -219,7 +225,7 @@ def test_cluster_service_ingest_limits_and_refmod_lifecycle(tmp_path):
     out.write_bytes(b"x")
     subj = svc.finish_compile(sid, {"name": f"keystone/{sid}", "visual_tokens": 120, "audio_tokens": 0})
     pub = svc.public(subj)
-    assert pub["refmod"]["state"] == "ready" and pub["route"] == "refmod" and pub["refmod"]["visual_tokens"] == 120
+    assert pub["refmod"]["state"] == "ready" and "route" not in pub and "use_refmod" not in pub and pub["refmod"]["visual_tokens"] == 120
     assert pub["refmod"]["settings"]["mode"] == "compressed"
     subj = svc.update_member(sid, img["id"], {"enabled": False})
     assert svc.public(subj)["refmod"]["state"] == "stale"
@@ -423,7 +429,7 @@ def test_cluster_add_members_from_pasted_local_paths(tmp_path):
     asyncio.run(_run())
 
 
-def test_generate_expands_subjects_and_rewrites_mentions(tmp_path):
+def test_generate_binds_subject_handles_to_their_refmods(tmp_path):
     pipe, st, app = _app(tmp_path)
     srv: StudioServer = app["studio_server"]
     svc = srv.cluster
@@ -438,13 +444,15 @@ def test_generate_expands_subjects_and_rewrites_mentions(tmp_path):
         "prompt": "@alice and @bob dance in <Picture 1>", "mode": "T2VA", "attachment_ids": [att["id"]]})
     assert req.mode == "REF2VA" and len(atts) == 1
     assert req.prompt == "<Picture 2> and <Picture 3> dance in <Picture 1>"
-    assert req.ref_images == [str(att_path), alice["members"][0]["path"]]
-    assert req.refmods == [{"name": f"keystone/{bob['id']}", "strength": 1.0, "components": "All"}]
+    # Subject media is never wired: both render from RefMods (alice's is compiled before the render).
+    assert req.ref_images == [str(att_path)] and req.ref_videos == [] and req.ref_audios == []
+    assert req.refmods == [{"name": f"keystone/{alice['id']}", "strength": 1.0, "components": "All"},
+                           {"name": f"keystone/{bob['id']}", "strength": 1.0, "components": "All"}]
     assert [s["handle"] for s in req.subjects] == ["alice", "bob"]
 
-    # A reply written when bob was media-routed (<Picture 3>) is remapped after bob's route changed.
-    previous = [{"id": bob["id"], "labels": {"visual": ["<Picture 2>"], "audio": []}},
-                {"id": alice["id"], "labels": {"visual": ["<Picture 3>"], "audio": []}}]
+    # An older reply stored labels (written when bob's media was wired first): remapped.
+    previous = [{"id": alice["id"], "labels": {"visual": ["<Picture 3>"], "audio": []}},
+                {"id": bob["id"], "labels": {"visual": ["<Picture 2>"], "audio": []}}]
     req2, _ = srv._request_from_body({"prompt": "<Picture 2> lifts <Picture 3>", "subjects": previous,
                                       "attachment_ids": [att["id"]]})
     assert req2.prompt == "<Picture 3> lifts <Picture 2>"
@@ -455,7 +463,7 @@ def test_generate_expands_subjects_and_rewrites_mentions(tmp_path):
         srv._request_from_body({"prompt": "@alice", "attachment_ids": crowd})
 
 
-def test_chat_pulls_catalog_subject_reruns_with_its_media_and_rewrites(tmp_path):
+def test_chat_pulls_catalog_subject_without_its_media_and_keeps_the_handle(tmp_path):
     async def _run():
         pipe, st, app = _app(tmp_path)
         srv: StudioServer = app["studio_server"]
@@ -470,7 +478,8 @@ def test_chat_pulls_catalog_subject_reruns_with_its_media_and_rewrites(tmp_path)
             yield {
                 "type": "done", "reasoning": "", "content": "x",
                 "parsed": {"mode": kw["default_mode"], "duration": 5, "aspect_ratio": "16:9",
-                           "enhanced_prompt": "@alice walks in the rain" if first else "<Picture 1> walks in the rain under @alice's umbrella",
+                           "enhanced_prompt": "@alice walks in the rain" if first
+                           else "subject_definitions: <Subject 1> is @alice, in a red coat. <Subject 1> walks in the rain",
                            "guide": "base" if kw["default_mode"] == "T2VA" else "ref"},
                 "metrics": {"elapsed_s": 0.1, "completion_tokens": 5, "tok_per_s": 50.0},
             }
@@ -487,15 +496,116 @@ def test_chat_pulls_catalog_subject_reruns_with_its_media_and_rewrites(tmp_path)
         assert len(calls) == 2
         assert "@alice" in calls[0]["subject_text"] and calls[0]["default_mode"] == "T2VA"
         assert calls[1]["default_mode"] == "REF2VA"
-        assert [a.get("subject_label") for a in calls[1]["attachments"]] == ["<Picture 1>"]
+        assert calls[0]["attachments"] == [] and calls[1]["attachments"] == []  # never the subject's media
         assert "Attached Reference Cluster subjects" in calls[1]["subject_text"]
+        assert "@alice = Alice (person). Notes: red coat" in calls[1]["subject_text"]
         assert any(e["type"] == "restart" for e in events)
         done = next(e for e in events if e["type"] == "assistant_message")
         parsed = done["parsed"]
         assert parsed["mode"] == "REF2VA" and parsed["subject_ids"] == [alice["id"]]
         assert parsed["subjects_pulled"] == ["alice"]  # still credited to the LLM after the re-read
-        assert parsed["enhanced_prompt"] == "<Picture 1> walks in the rain under <Picture 1>'s umbrella"
+        # The chat prompt keeps the handle: labels are bound only when it renders.
+        assert parsed["enhanced_prompt"] == "subject_definitions: <Subject 1> is @alice, in a red coat. <Subject 1> walks in the rain"
         assert conv["ref_subject_ids"] == [alice["id"]]
         assert stored_user["attachments"] == [] and stored_user["h3_meta"]["subject_ids"] == [alice["id"]]
+        assert "subject_media" not in stored_user["h3_meta"]
+
+    asyncio.run(_run())
+
+
+def test_generate_compiles_missing_or_stale_refmods_before_the_render(tmp_path):
+    """Subjects render only from RefMods: generation queues a compile for a missing or stale
+    one ahead of the render (ComfyUI runs them in order), once per compile, and fails the
+    renders queued behind a compile that fails."""
+    async def _run():
+        pipe, st, app = _app(tmp_path)
+        srv: StudioServer = app["studio_server"]
+        pipe.config.comfy.default_unet = "h3.safetensors"
+        pipe.config.comfy.default_clip = "h3_te.safetensors"
+        compiles = iter(["cmp-1", "cmp-2"])
+        pipe.create_refmod = AsyncMock(side_effect=lambda *a, **k: {
+            "prompt_id": next(compiles), "workflow": {"9": {"class_type": "KeystoneRefModCreate", "inputs": {}}},
+            "meta": {"create_node_id": "9", "settings": {"mode": "full"}, "counts": {"image": 1, "video": 0, "audio": 0}},
+        })
+        renders = iter(f"rnd-{i}" for i in range(1, 9))
+        sent: list = []
+
+        async def fake_create_video(req, stage_paths=True):
+            sent.append(req)
+            return {"prompt_id": next(renders), "workflow": {"1": {"class_type": "X", "inputs": {}}},
+                    "meta": {"attention_preset": "auto", "cache_preset": "off", "refmods": [m["name"] for m in req.refmods]}}
+
+        pipe.create_video = fake_create_video
+        pipe.comfy.delete_queue_item = AsyncMock(return_value=True)
+        svc = srv.cluster
+        alice = svc.add_member_file(svc.create({"name": "Alice"})["id"], _png(tmp_path / "a.png"), "a.png")
+        bob = svc.add_member_file(svc.create({"name": "Bob"})["id"], _png(tmp_path / "b.png"), "b.png")
+        bob = st.save_subject({**bob, "refmod": {"status": "ready", "name": f"keystone/{bob['id']}",
+                                                 "members_sig": members_signature(bob["members"])}})
+        async with TestClient(TestServer(app)) as client:
+            hdrs = await _client_headers(client)
+            body = {"prompt": "@alice and @bob walk", "mode": "REF2VA"}
+            r = await client.post("/api/generate", headers=hdrs, json=body)
+            data = await r.json()
+            assert r.status == 200, data
+            # Only alice needed a compile; the render follows it and uses both RefMods, no media.
+            assert pipe.create_refmod.await_count == 1 and data["refmod_compiles"] == ["alice"]
+            assert data["jobs"][0]["meta"]["refmod_wait"] == ["alice"]
+            assert sent[0].prompt == "<Picture 1> and <Picture 2> walk" and sent[0].ref_images == []
+            assert [m["name"] for m in sent[0].refmods] == [f"keystone/{alice['id']}", f"keystone/{bob['id']}"]
+            assert st.get_subject(alice["id"])["refmod"]["status"] == "compiling"
+            # A second render while alice compiles follows the same compile.
+            r = await client.post("/api/generate", headers=hdrs, json=body)
+            assert r.status == 200 and pipe.create_refmod.await_count == 1
+            assert srv._refmod_jobs["cmp-1"]["dependents"] == ["rnd-1", "rnd-2"]
+
+            # The compile fails: both renders come off ComfyUI's queue as errors that say why.
+            await srv.on_comfy_event({"type": "execution_error",
+                                      "data": {"prompt_id": "cmp-1", "exception_message": "VAE exploded"}})
+            assert {c.args[0] for c in pipe.comfy.delete_queue_item.await_args_list} == {"rnd-1", "rnd-2"}
+            for pid in ("rnd-1", "rnd-2"):
+                job = st.get_job_by_prompt_id(pid)
+                assert job["status"] == "error" and "@alice could not be compiled: VAE exploded" in job["error"]
+
+            # Next try compiles again; this time it succeeds and the RefMod is saved.
+            r = await client.post("/api/generate", headers=hdrs, json=body)
+            assert r.status == 200 and pipe.create_refmod.await_count == 2
+            out = svc.refmod_path(alice["id"])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"refmod")
+            await srv.on_comfy_event({"type": "executed", "data": {"prompt_id": "cmp-2", "node": "9", "output": {
+                "text": [json.dumps({"name": f"keystone/{alice['id']}", "path": str(out), "visual_tokens": 9})]}}})
+            await srv.on_comfy_event({"type": "execution_success", "data": {"prompt_id": "cmp-2"}})
+            assert st.get_job_by_prompt_id("rnd-3")["status"] == "queued"  # not failed
+            assert st.get_subject(alice["id"])["refmod"]["status"] == "ready"
+
+            # Saved: later renders reuse it without compiling.
+            r = await client.post("/api/generate", headers=hdrs, json=body)
+            assert r.status == 200 and pipe.create_refmod.await_count == 2 and (await r.json())["refmod_compiles"] == []
+
+            # New media makes it stale: the next render recompiles, after dropping the old file
+            # (no queued render still uses it once those jobs finish).
+            for j in st.list_jobs(limit=20):
+                st.update_job_by_prompt_id(j["prompt_id"], status="done")
+            svc.add_member_file(alice["id"], _png(tmp_path / "a2.png", color=(1, 2, 3)), "a2.png")
+            with pytest.raises(StopIteration):
+                next(compiles)  # both scripted compile ids are used up...
+            compiles_left = iter(["cmp-3"])
+            pipe.create_refmod.side_effect = lambda *a, **k: {
+                "prompt_id": next(compiles_left), "workflow": {}, "meta": {
+                    "create_node_id": "9", "settings": {"mode": "full"}, "counts": {"image": 2, "video": 0, "audio": 0}}}
+            r = await client.post("/api/generate", headers=hdrs, json=body)
+            assert r.status == 200 and (await r.json())["refmod_compiles"] == ["alice"]
+            assert not out.exists()
+            assert sent[-1].prompt == "<Picture 1> and <Picture 2> and <Picture 3> walk"
+
+            # A compile that cannot be queued refuses the render with the subject and the reason.
+            pipe.create_refmod.side_effect = RuntimeError("ComfyUI is down")
+            svc.add_member_file(svc.create({"name": "Carol"})["id"], _png(tmp_path / "c.png"), "c.png")
+            n_jobs = len(st.list_jobs(limit=50))
+            r = await client.post("/api/generate", headers=hdrs, json={"prompt": "@carol waves", "mode": "REF2VA"})
+            err = (await r.json())["error"]
+            assert r.status == 502 and "@carol" in err and "ComfyUI is down" in err
+            assert len(st.list_jobs(limit=50)) == n_jobs  # no render queued
 
     asyncio.run(_run())

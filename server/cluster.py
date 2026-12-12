@@ -26,7 +26,6 @@ from pipeline.reference_cluster import (
     normalize_handle,
     normalize_refmod_settings,
     refmod_state,
-    render_route,
     slugify_handle,
 )
 from pipeline.refmod_workflow import refmod_name
@@ -188,9 +187,7 @@ class ClusterService:
             "members": members,
             "cover_url": f"/api/cluster/{sid}/members/{cover}/thumb" if cover else "",
             "counts": {k: len(enabled_members(subject, (k,))) for k in ("image", "video", "audio")},
-            "use_refmod": bool(subject.get("use_refmod", True)),
             "strength": float(subject.get("strength", 1.0)),
-            "route": render_route(subject),
             "refmod": {
                 "state": refmod_state(subject),
                 "settings": normalize_refmod_settings(rm.get("settings")),
@@ -248,8 +245,6 @@ class ClusterService:
                 if a and a not in aliases:
                     aliases.append(a)
             out["aliases"] = aliases[:ALIASES_MAX]
-        if "use_refmod" in body:
-            out["use_refmod"] = bool(body.get("use_refmod"))
         if "strength" in body:
             try:
                 out["strength"] = round(max(0.05, min(1.0, float(body.get("strength")))), 3)
@@ -267,7 +262,7 @@ class ClusterService:
         return out
 
     def create(self, body: dict[str, Any]) -> dict[str, Any]:
-        base = {"members": [], "use_refmod": True, "strength": 1.0, "description": "", "aliases": [],
+        base = {"members": [], "strength": 1.0, "description": "", "aliases": [],
                 "refmod": {"status": "none", "settings": normalize_refmod_settings(None)}}
         data = self.apply_fields(base, body, creating=True)
         saved = self.store.save_subject(data)

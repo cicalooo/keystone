@@ -54,6 +54,8 @@ from pipeline.reference_cluster import (
     finalize_prompt,
     mentioned_handles,
     plan_references,
+    refmod_name,
+    refmod_ready,
     resolve_subjects,
 )
 from pipeline.schemas import apply_config_patch
@@ -92,6 +94,14 @@ from server.store import StudioStore
 from server.vault import VaultError, VaultLockedError
 
 LOGGER = logging.getLogger("keystone.server")
+
+
+class RefModCompileError(Exception):
+    """A RefMod compile could not be queued (``status`` is the HTTP status to answer with)."""
+
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.status = status
 _VIDEO_MODES = ("T2VA", "I2VA", "L2VA", "REF2VA")
 # Retired modes still stored in old conversations/messages.
 _LEGACY_VIDEO_MODES = {"V2V_GUIDE": "REF2VA", "FL2VA": "I2VA"}
@@ -746,9 +756,11 @@ class StudioServer:
             elif ev_type == "execution_error":
                 err = str(data.get("exception_message") or "RefMod compile failed").strip()
             self._refmod_jobs.pop(pid, None)
+            removed = False
             try:
                 if job.get("discard") or not self.store.get_subject(sid):
                     # The RefMod was removed (or the subject deleted) while it compiled.
+                    removed = True
                     self.cluster.discard_refmod_files(sid, details)
                     subject = self.store.get_subject(sid)
                 else:
@@ -761,6 +773,10 @@ class StudioServer:
                 pass
             state = ((subject or {}).get("refmod") or {}).get("status", "error")
             LOGGER.info("[refmod] [%s] %s -> %s%s", pid[:8], sid, state, f" ({err})" if err else "")
+            if err or removed or (subject is not None and state != "ready"):
+                why = (err or ((subject or {}).get("refmod") or {}).get("error")
+                       or ("the subject or its RefMod was removed while it compiled" if removed else "the compile failed"))
+                await self._fail_refmod_dependents(job, str((subject or {}).get("handle") or sid), why)
             await self.broadcast({
                 "type": "cluster_update",
                 "subject": self.cluster.public(subject) if subject else None,
@@ -1507,7 +1523,7 @@ class StudioServer:
             mode, preset, len(attachments), len(explicit), duration, aspect_ratio, megapixels, steps, h3_snap,
             use_video_audio,
         )
-        llm_attachments = attachments + (plan.llm_attachments if plan else [])
+        llm_attachments = attachments  # subjects are known by name and notes, never by their media
         run_mode = mode
         reran = False
         pulled_before_rerun: list[str] = []
@@ -1547,8 +1563,8 @@ class StudioServer:
                         if s not in explicit and enabled_members(s)
                     ]
                 if pulled and not reran and parsed.get("guide") != "ref":
-                    # A Base-guide reply pulled saved subjects: read it again with their media
-                    # under the Ref guide, so the prompt is written against the real references.
+                    # A Base-guide reply pulled saved subjects: write it again under the Ref guide
+                    # (subject_definitions etc.), since the render uses their RefMods as references.
                     reran = True
                     try:
                         new_plan = plan_references(attachments, explicit + pulled, soundtrack_count=soundtracks)
@@ -1559,23 +1575,23 @@ class StudioServer:
                         pulled_before_rerun = [str(s.get("handle")) for s in pulled]
                         plan = new_plan
                         run_mode = "REF2VA"
-                        llm_attachments = attachments + plan.llm_attachments
                         subject_text = self._subject_prompt_text(plan, all_subjects, explicit)
                         user_msg = self.store.update_message(user_msg["id"], h3_meta=self._subject_turn_meta(plan)) or user_msg
                         names = ", ".join(f"@{s.get('handle')}" for s in pulled)
-                        LOGGER.info("[llm] Reply pulled %s from the Reference Cluster; re-reading with their references", names)
+                        LOGGER.info("[llm] Reply pulled %s from the Reference Cluster; rewriting for their RefMods", names)
                         if not await send_sse({
                             "type": "restart",
-                            "message": f"Pulling {names} from the Reference Cluster; re-reading with their references...",
+                            "message": f"Pulling {names} from the Reference Cluster; rewriting the prompt for their RefMods...",
                             "user_message": user_msg,
                         }):
                             cancel_ev.set()
                             break
                         continue
                 if plan is not None or pulled:
+                    # The chat prompt keeps @handles; /api/generate binds them to RefMod labels.
                     fin = finalize_prompt(
                         parsed.get("enhanced_prompt") or "", attachments, explicit, pulled,
-                        soundtrack_count=soundtracks, previous=plan.summaries() if plan else None,
+                        soundtrack_count=soundtracks, expand=False,
                     )
                     parsed["enhanced_prompt"] = fin.text
                     if fin.plan.subjects:
@@ -1649,14 +1665,10 @@ class StudioServer:
 
     @staticmethod
     def _subject_turn_meta(plan: Any) -> dict[str, Any] | None:
-        """User-message meta for a turn with subjects: what the LLM was shown (history replays it)."""
+        """User-message meta for a turn with subjects (shown as chips on the message)."""
         if plan is None or not plan.subjects:
             return None
-        return {
-            "subjects": plan.summaries(),
-            "subject_ids": plan.subject_ids(),
-            "subject_media": plan.llm_attachments,
-        }
+        return {"subjects": plan.summaries(), "subject_ids": plan.subject_ids()}
 
     def _request_from_body(self, body: dict[str, Any]) -> tuple[H3GenerationRequest, list[dict[str, Any]]]:
         cfg = self.pipeline.config
@@ -1678,8 +1690,10 @@ class StudioServer:
         ref_videos = [a["path"] for a in attachments if a.get("kind") == "video"]
         ref_audios = [a["path"] for a in attachments if a.get("kind") == "audio"]
 
-        # Reference Cluster subjects: the reply's subjects (ids + the labels its prompt was
-        # written against) and any @handle in the prompt. Raises ClusterError past the H3 limits.
+        # Reference Cluster subjects: the reply's subjects and any @handle in the prompt. They
+        # render from their RefMods (handle_generate compiles missing or stale ones first);
+        # @handles become the RefMods' reference labels here. Older replies stored labels in the
+        # prompt: ``previous`` remaps those. Raises ClusterError past the H3 limits.
         prompt_text = str(body.get("prompt") or "").strip()
         subjects_in = [x for x in (body.get("subjects") or []) if isinstance(x, dict)]
         sub_ids = [str(x) for x in body.get("subject_ids") or []] or [str(x["id"]) for x in subjects_in if x.get("id")]
@@ -1696,9 +1710,6 @@ class StudioServer:
                 )
                 prompt_text = fin.text
                 subject_plan = fin.plan
-                ref_images += subject_plan.extra_images
-                ref_videos += subject_plan.extra_videos
-                ref_audios += subject_plan.extra_audios
 
         has_refs = bool(ref_images or ref_videos or ref_audios or (subject_plan and subject_plan.refmods))
         effective_mode = requested_mode or ("REF2VA" if has_refs else "T2VA")
@@ -1738,8 +1749,6 @@ class StudioServer:
                         continue
                     if we > max(0.0, ws):
                         video_trims[str(a["path"])] = [max(0.0, ws), we]
-        if subject_plan is not None:
-            video_trims.update(subject_plan.video_trims)
         req = H3GenerationRequest(
             prompt=prompt_text,
             mode=effective_mode,
@@ -2300,6 +2309,11 @@ class StudioServer:
                 },
                 status=400,
             )
+        # Subjects render only from their RefMods: compile missing or stale ones first.
+        try:
+            refmod_waits = await self._ensure_subject_refmods([str(x.get("id")) for x in req.subjects or []])
+        except RefModCompileError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
         batch_count = max(1, min(4, int(body.get("batch_count") or 1)))
         cid = str(body.get("conversation_id") or "")
         mid = str(body.get("message_id") or "")
@@ -2338,7 +2352,12 @@ class StudioServer:
         for idx in range(1, batch_count + 1):
             run_req = H3GenerationRequest(**{**req.__dict__, "seed": req.seed if (idx == 1 and req.seed >= 0) else -1})
             result = await self.pipeline.create_video(run_req, stage_paths=True)
+            for cpid, _ in refmod_waits:
+                if cpid in self._refmod_jobs:
+                    self._refmod_jobs[cpid].setdefault("dependents", []).append(str(result["prompt_id"]))
             m = result["meta"]
+            if refmod_waits:
+                m["refmod_wait"] = list(dict.fromkeys(h for _, h in refmod_waits))
             short_unet = Path(str(m.get("unet", ""))).stem
             LOGGER.info(
                 "[comfy] Queued %s | %s %.2fs (%df) %s | %s | %s | %s fp16_accum=%s | LoRAs=%d",
@@ -2370,8 +2389,14 @@ class StudioServer:
             )
             created_jobs.append(job)
             await self.broadcast({"type": "job_queued", "job": job})
+        if refmod_waits:
+            LOGGER.info("[refmod] Render waits for the RefMod compile of %s",
+                        ", ".join(f"@{h}" for h in dict.fromkeys(h for _, h in refmod_waits)))
 
-        return web.json_response({"jobs": created_jobs, "conversation_id": cid, "message": created_message})
+        return web.json_response({
+            "jobs": created_jobs, "conversation_id": cid, "message": created_message,
+            "refmod_compiles": list(dict.fromkeys(h for _, h in refmod_waits)),
+        })
 
     async def _reconcile_cancelled_jobs(self, running_pids: list[str]) -> None:
         if not running_pids:
@@ -3385,6 +3410,98 @@ class StudioServer:
             str(comps.get("audio_vae") or cfg.comfy.default_audio_vae or ""),
         )
 
+    async def _queue_refmod_compile(self, subject: dict[str, Any], settings: Any = None) -> tuple[str, dict[str, Any]]:
+        """Queue Keystone Create RefMod for a subject's enabled media on ComfyUI.
+
+        Returns (compile prompt id, updated subject). Raises RefModCompileError."""
+        sid = str(subject["id"])
+        counts = {k: len(enabled_members(subject, (k,))) for k in H3_LIMITS}
+        if not any(counts.values()):
+            raise RefModCompileError("Enable at least one image, clip or audio file first.")
+        over = [f"{counts[k]} {k} (max {H3_LIMITS[k]})" for k in H3_LIMITS if counts[k] > H3_LIMITS[k]]
+        if over:
+            raise RefModCompileError("Too many enabled files: " + ", ".join(over))
+        video_vae, audio_vae = self._video_vae_names()
+        need = []
+        if (counts["image"] or counts["video"]) and not video_vae:
+            need.append("Video VAE")
+        if counts["audio"] and not audio_vae:
+            need.append("Audio VAE")
+        if need:
+            raise RefModCompileError(f"The MiniMax H3 Video stack has no {' or '.join(need)}. Open Models to select one.")
+        try:
+            result = await self.pipeline.create_refmod(subject, video_vae=video_vae, audio_vae=audio_vae, settings=settings)
+        except (ValueError, FileNotFoundError) as exc:
+            raise RefModCompileError(str(exc)) from None
+        except Exception as exc:
+            LOGGER.exception("RefMod compile submit failed")
+            raise RefModCompileError(f"Could not queue the compile on ComfyUI: {exc}", status=502) from None
+        pid = str(result["prompt_id"])
+        self._refmod_jobs[pid] = {
+            "subject_id": sid,
+            "create_node_id": str(result["meta"]["create_node_id"]),
+            "details": None,
+            "workflow": result["workflow"],
+            "dependents": [],  # render prompt ids queued behind this compile
+        }
+        subject = self.cluster.mark_compiling(sid, pid, result["meta"]["settings"])
+        LOGGER.info("[refmod] [%s] Queued RefMod compile for @%s (%s)", pid[:8], subject.get("handle"),
+                    ", ".join(f"{v} {k}" for k, v in result["meta"]["counts"].items() if v))
+        await self.broadcast({"type": "cluster_update", "subject": self.cluster.public(subject), "subject_id": sid})
+        return pid, subject
+
+    async def _ensure_subject_refmods(self, subject_ids: list[str]) -> list[tuple[str, str]]:
+        """Compile, ahead of a render, every subject RefMod that is missing, stale or failed.
+
+        Returns (compile prompt id, handle) pairs the render must follow. ComfyUI runs
+        prompts in order, so a render queued after them loads the freshly saved files
+        (the RefMod loader's cache key is the file's mtime). A subject that is already
+        compiling is followed, not compiled twice. Raises RefModCompileError."""
+        waits: list[tuple[str, str]] = []
+        for sid in dict.fromkeys(str(x) for x in subject_ids):
+            subject = self.store.get_subject(sid)
+            if not subject or refmod_ready(subject):
+                continue
+            rm = subject.get("refmod") or {}
+            handle = str(subject.get("handle") or sid)
+            running = str(rm.get("prompt_id") or "")
+            if rm.get("status") == "compiling" and running in self._refmod_jobs:
+                waits.append((running, handle))
+                continue
+            self._drop_superseded_refmod(sid)
+            try:
+                pid, _ = await self._queue_refmod_compile(subject, rm.get("settings"))
+            except RefModCompileError as exc:
+                raise RefModCompileError(f"@{handle} has no up-to-date RefMod and it could not be compiled: {exc}",
+                                         status=exc.status) from None
+            waits.append((pid, handle))
+        return waits
+
+    def _drop_superseded_refmod(self, sid: str) -> None:
+        """Delete a stale or failed RefMod file before recompiling it, so a failed compile
+        cannot leave a render loading the old one, unless a queued render still uses it."""
+        name = refmod_name(sid)
+        if any(name in ((j.get("meta") or {}).get("refmods") or []) for j in self._active_comfy_jobs()):
+            return
+        try:
+            self.cluster.refmod_path(sid).unlink(missing_ok=True)
+        except (OSError, ValueError) as exc:
+            LOGGER.warning("[refmod] could not remove the old RefMod for %s: %s", sid, exc)
+
+    async def _fail_refmod_dependents(self, job: dict[str, Any], handle: str, err: str) -> None:
+        """A compile failed: renders queued behind it are taken off ComfyUI's queue and failed."""
+        for rpid in job.get("dependents") or []:
+            try:
+                await self.pipeline.comfy.delete_queue_item(rpid)
+            except Exception:
+                pass
+            try:
+                rjob = self.store.get_job_by_prompt_id(rpid)
+            except VaultLockedError:
+                rjob = None
+            if rjob and rjob.get("status") in ("queued", "running"):
+                await self._fail_comfy_job(rpid, f"The RefMod for @{handle} could not be compiled: {err}")
+
     async def handle_cluster_compile(self, request: web.Request) -> web.Response:
         """Compile a subject's enabled media into a RefMod (Keystone Create RefMod on ComfyUI)."""
         if denied := self._check_stream_access(request):
@@ -3397,44 +3514,11 @@ class StudioServer:
         rm = subject.get("refmod") or {}
         if rm.get("status") == "compiling" and rm.get("prompt_id") in self._refmod_jobs:
             return web.json_response({"error": "This subject is already compiling."}, status=409)
-        counts = {k: len(enabled_members(subject, (k,))) for k in H3_LIMITS}
-        if not any(counts.values()):
-            return web.json_response({"error": "Enable at least one image, clip or audio file first."}, status=400)
-        over = [f"{counts[k]} {k} (max {H3_LIMITS[k]})" for k in H3_LIMITS if counts[k] > H3_LIMITS[k]]
-        if over:
-            return web.json_response({"error": "Too many enabled files: " + ", ".join(over)}, status=400)
-        video_vae, audio_vae = self._video_vae_names()
-        need = []
-        if (counts["image"] or counts["video"]) and not video_vae:
-            need.append("Video VAE")
-        if counts["audio"] and not audio_vae:
-            need.append("Audio VAE")
-        if need:
-            return web.json_response(
-                {"error": f"The MiniMax H3 Video stack has no {' or '.join(need)}. Open Models to select one."},
-                status=400,
-            )
-        settings = (body or {}).get("settings") or rm.get("settings")
         try:
-            result = await self.pipeline.create_refmod(subject, video_vae=video_vae, audio_vae=audio_vae, settings=settings)
-        except (ValueError, FileNotFoundError) as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-        except Exception as exc:
-            LOGGER.exception("RefMod compile submit failed")
-            return web.json_response({"error": f"Could not queue the compile on ComfyUI: {exc}"}, status=502)
-        pid = str(result["prompt_id"])
-        self._refmod_jobs[pid] = {
-            "subject_id": sid,
-            "create_node_id": str(result["meta"]["create_node_id"]),
-            "details": None,
-            "workflow": result["workflow"],
-        }
-        subject = self.cluster.mark_compiling(sid, pid, result["meta"]["settings"])
-        LOGGER.info("[refmod] [%s] Queued RefMod compile for @%s (%s)", pid[:8], subject.get("handle"),
-                    ", ".join(f"{v} {k}" for k, v in result["meta"]["counts"].items() if v))
-        public = self.cluster.public(subject)
-        await self.broadcast({"type": "cluster_update", "subject": public, "subject_id": sid})
-        return web.json_response({"subject": public, "prompt_id": pid})
+            pid, subject = await self._queue_refmod_compile(subject, (body or {}).get("settings") or rm.get("settings"))
+        except RefModCompileError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        return web.json_response({"subject": self.cluster.public(subject), "prompt_id": pid})
 
     async def handle_cluster_remove_refmod(self, request: web.Request) -> web.Response:
         if denied := self._check_stream_access(request):

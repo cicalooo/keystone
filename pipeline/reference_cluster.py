@@ -1,19 +1,23 @@
 """Reference Cluster: saved subjects (people, objects, concepts) for MiniMax H3 REF2VA.
 
-A subject is a named entry with reference media (images, clips, audio) and an
-optional compiled RefMod. Chat pulls subjects in two ways:
+A subject is a named entry whose reference media (images, clips, audio) is
+compiled into a RefMod: saved H3 reference latents plus the frames the text
+encoder is shown. A subject always renders from its RefMod; its media is only
+the compile input. Generation compiles a missing or stale RefMod first (the
+References page can compile one ahead of time).
 
-* explicitly: the user picks them or types ``@handle``; the LLM sees their media;
+Chat uses subjects in two ways:
+
+* explicitly: the user picks them or types ``@handle``;
 * from the catalog: the LLM writes ``@handle`` for a saved subject it was told about.
 
-The LLM never numbers subject references itself. This module assigns the final
-``<Picture N>`` / ``<Video N>`` / ``<Audio N>`` labels in the same order the
-render graph builds them (see ``keystone_nodes/reference.py::_build_refs``)
-and rewrites ``@handle`` mentions into those labels.
-
-Per kind, the render order is: attachments, then subjects rendered from their
-media (in subject order), then subjects rendered from a RefMod (in subject
-order, after all wired sockets of that kind).
+Either way the LLM knows a subject only by its name, category and notes. It
+never sees the media and never numbers a subject's references: it writes
+``@handle`` and the chat prompt keeps it. Only the render prompt binds each
+``@handle`` to the ``<Picture N>`` / ``<Video N>`` / ``<Audio N>`` labels the
+RefMod's stored references get in the render graph (see
+``keystone_nodes/reference.py::_append_refmods``): per kind, after the wired
+attachments, in subject order, then in the subject's member order.
 """
 from __future__ import annotations
 
@@ -114,11 +118,14 @@ def refmod_state(subject: dict[str, Any]) -> str:
     return status
 
 
-def render_route(subject: dict[str, Any]) -> str:
-    """'refmod' when a fresh compiled RefMod is used, else 'media'."""
-    if subject.get("use_refmod", True) and refmod_state(subject) == "ready" and (subject.get("refmod") or {}).get("name"):
-        return "refmod"
-    return "media"
+def refmod_name(subject_id: str) -> str:
+    """RefMod name (relative to Keystone's refmods folder) for a subject."""
+    return f"keystone/{subject_id}"
+
+
+def refmod_ready(subject: dict[str, Any]) -> bool:
+    """True when the subject's saved RefMod matches its current media (no compile needed)."""
+    return refmod_state(subject) == "ready" and bool((subject.get("refmod") or {}).get("name"))
 
 
 # ---------------------------------------------------------------- mentions
@@ -199,9 +206,7 @@ def label_mapping(previous: Iterable[dict[str, Any]] | None, plan: "ReferencePla
 @dataclass
 class SubjectPlan:
     subject: dict[str, Any]
-    route: str
     labels: dict[str, list[str]] = field(default_factory=lambda: {"visual": [], "audio": []})
-    members: list[dict[str, Any]] = field(default_factory=list)
 
     def summary(self) -> dict[str, Any]:
         s = self.subject
@@ -210,7 +215,7 @@ class SubjectPlan:
             "handle": s.get("handle"),
             "name": s.get("name"),
             "category": s.get("category"),
-            "route": self.route,
+            "route": "refmod",
             "labels": {k: list(v) for k, v in self.labels.items()},
         }
 
@@ -219,12 +224,7 @@ class SubjectPlan:
 class ReferencePlan:
     subjects: list[SubjectPlan]
     counts: dict[str, int]
-    extra_images: list[str]
-    extra_videos: list[str]
-    extra_audios: list[str]
-    video_trims: dict[str, list[float]]
     refmods: list[dict[str, Any]]
-    llm_attachments: list[dict[str, Any]]
 
     @property
     def labels_by_handle(self) -> dict[str, dict[str, list[str]]]:
@@ -248,8 +248,10 @@ def _attachment_counts(attachments: list[dict[str, Any]], soundtrack_count: int)
 
 def plan_references(attachments: list[dict[str, Any]] | None, subjects: list[dict[str, Any]] | None,
                     *, soundtrack_count: int = 0, enforce_limits: bool = True) -> ReferencePlan:
-    """Assign labels to subject references after the attachments, mirroring the render graph.
+    """Give each subject's RefMod references their render labels, mirroring the render graph.
 
+    Per kind the RefMod references follow the wired attachments, in subject order,
+    then in the subject's enabled-member order (the order its RefMod is compiled in).
     ``soundtrack_count`` is the number of attachment videos whose own audio is
     kept as a reference (each takes an <Audio> label before standalone audio).
     Subject clips are stored without sound, so they never add one.
@@ -257,46 +259,18 @@ def plan_references(attachments: list[dict[str, Any]] | None, subjects: list[dic
     attachments = list(attachments or [])
     counts = _attachment_counts(attachments, soundtrack_count)
     added = {k: 0 for k in KINDS}
-    plans = [SubjectPlan(subject=s, route=render_route(s)) for s in subjects or []]
-
-    def take(kind: str) -> str:
-        counts[kind] += 1
-        added[kind] += 1
-        return f"<{_LABEL_WORD[kind]} {counts[kind]}>"
-
-    extra = {"image": [], "video": [], "audio": []}
-    trims: dict[str, list[float]] = {}
-    refmods: list[dict[str, Any]] = []
-    llm_media: list[dict[str, Any]] = []
-    # Media-routed subjects go into the wired sockets right after the attachments...
+    plans = [SubjectPlan(subject=s) for s in subjects or []]
     for kind in KINDS:
         for plan in plans:
-            if plan.route != "media":
-                continue
-            for m in enabled_members(plan.subject, (kind,)):
-                label = take(kind)
-                plan.labels["audio" if kind == "audio" else "visual"].append(label)
-                plan.members.append(m)
-                extra[kind].append(str(m["path"]))
-                if kind == "video" and m.get("trim"):
-                    trims[str(m["path"])] = [float(m["trim"][0]), float(m["trim"][1])]
-                llm_media.append(_llm_attachment(plan.subject, m, label))
-        # ...RefMod-routed subjects follow all wired references of the same kind.
-        for plan in plans:
-            if plan.route != "refmod":
-                continue
-            for m in enabled_members(plan.subject, (kind,)):
-                label = take(kind)
-                plan.labels["audio" if kind == "audio" else "visual"].append(label)
-                plan.members.append(m)
-                llm_media.append(_llm_attachment(plan.subject, m, label))
-    for plan in plans:
-        if plan.route == "refmod":
-            refmods.append({
-                "name": str(plan.subject["refmod"]["name"]),
-                "strength": float(plan.subject.get("strength", 1.0) or 0.0),
-                "components": "All",
-            })
+            for _ in enabled_members(plan.subject, (kind,)):
+                counts[kind] += 1
+                added[kind] += 1
+                plan.labels["audio" if kind == "audio" else "visual"].append(f"<{_LABEL_WORD[kind]} {counts[kind]}>")
+    refmods = [{
+        "name": str((plan.subject.get("refmod") or {}).get("name") or refmod_name(str(plan.subject.get("id")))),
+        "strength": float(plan.subject.get("strength", 1.0) or 0.0),
+        "components": "All",
+    } for plan in plans]
     if enforce_limits:
         # Soundtracks of attachment videos ride on their video and do not use an audio slot.
         used = {"image": counts["image"], "video": counts["video"], "audio": counts["audio"] - soundtrack_count}
@@ -305,34 +279,7 @@ def plan_references(attachments: list[dict[str, Any]] | None, subjects: list[dic
         if over:
             raise ClusterError("Too many references for one MiniMax H3 render: " + ", ".join(over)
                                + ". Disable some subject media or remove attachments.")
-    return ReferencePlan(
-        subjects=plans,
-        counts=dict(counts),
-        extra_images=extra["image"],
-        extra_videos=extra["video"],
-        extra_audios=extra["audio"],
-        video_trims=trims,
-        refmods=refmods,
-        llm_attachments=llm_media,
-    )
-
-
-def _llm_attachment(subject: dict[str, Any], member: dict[str, Any], label: str) -> dict[str, Any]:
-    """A subject member shaped like a chat attachment, for the vision LLM."""
-    att = {
-        "id": member.get("id"),
-        "kind": member.get("kind"),
-        "path": member.get("path"),
-        "filename": member.get("filename") or "",
-        "duration_s": member.get("duration_s") or 0.0,
-        "subject_handle": subject.get("handle"),
-        "subject_name": subject.get("name"),
-        "subject_role": member.get("role") or "",
-        "subject_label": label,
-    }
-    if member.get("kind") == "video" and member.get("trim"):
-        att["trim_start"], att["trim_end"] = float(member["trim"][0]), float(member["trim"][1])
-    return att
+    return ReferencePlan(subjects=plans, counts=dict(counts), refmods=refmods)
 
 
 @dataclass
@@ -345,14 +292,15 @@ class FinalPrompt:
 
 def finalize_prompt(text: str, attachments: list[dict[str, Any]] | None, explicit: list[dict[str, Any]],
                     pulled: list[dict[str, Any]] | None = None, *, soundtrack_count: int = 0,
-                    previous: Iterable[dict[str, Any]] | None = None) -> FinalPrompt:
-    """Turn an LLM (or user-edited) prompt into its render form.
+                    previous: Iterable[dict[str, Any]] | None = None, expand: bool = True) -> FinalPrompt:
+    """Settle which subjects a prompt uses, and (``expand``) turn it into its render form.
 
     Pulled subjects are added in order while they fit the H3 limits; the rest are
-    skipped and their @handles become plain names. Labels of subjects in
-    ``previous`` (what the prompt was written against) are remapped to the final
-    plan, then every @handle is replaced with its labels. ``explicit`` must fit:
-    ClusterError propagates.
+    skipped and their @handles become plain names. With ``expand=False`` (the chat
+    prompt) every other @handle stays as written. With ``expand=True`` (the render
+    prompt) labels of subjects in ``previous`` are remapped to the final plan (older
+    replies stored labels) and every @handle is replaced with its RefMod's labels.
+    ``explicit`` must fit: ClusterError propagates.
     """
     chosen = list(explicit)
     plan = plan_references(attachments, chosen, soundtrack_count=soundtrack_count)
@@ -368,24 +316,20 @@ def finalize_prompt(text: str, attachments: list[dict[str, Any]] | None, explici
             continue
         chosen.append(subject)
         added.append(subject)
-    out = remap_labels(text, label_mapping(previous, plan))
     names = {str(s.get("handle")): str(s.get("name") or s.get("handle")) for s in skipped}
-    out = rewrite_mentions(out, plan.labels_by_handle, names)
+    if expand:
+        out = remap_labels(text, label_mapping(previous, plan))
+        out = rewrite_mentions(out, plan.labels_by_handle, names)
+    else:
+        out = rewrite_mentions(text, {}, names)
     return FinalPrompt(text=out, plan=plan, pulled=added, skipped=skipped)
 
 
 # ---------------------------------------------------------------- LLM text
 
-def _counts_text(subject: dict[str, Any]) -> str:
-    n = {k: len(enabled_members(subject, (k,))) for k in KINDS}
-    parts = []
-    if n["image"]:
-        parts.append(f"{n['image']} image{'s' if n['image'] != 1 else ''}")
-    if n["video"]:
-        parts.append(f"{n['video']} clip{'s' if n['video'] != 1 else ''}")
-    if n["audio"]:
-        parts.append(f"{n['audio']} audio")
-    return ", ".join(parts) or "no media"
+def _voice_text(subject: dict[str, Any]) -> str:
+    """Whether ``@handle:voice`` means anything for this subject (its RefMod holds audio)."""
+    return f"; voice/sound: @{subject.get('handle')}:voice" if enabled_members(subject, ("audio",)) else ""
 
 
 def _short(text: str, limit: int = CATALOG_DESC_CHARS) -> str:
@@ -393,22 +337,26 @@ def _short(text: str, limit: int = CATALOG_DESC_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+_SUBJECT_RULES = (
+    "Each subject renders from its compiled RefMod (the subject's saved references). You do not see "
+    "its media: know it by its name, category and notes. Write its @handle exactly where its reference "
+    "belongs: in subject_definitions: define it as e.g. `<Subject 1> is @alice, <look from the notes>` "
+    "and use `<Subject 1>` in the other sections; write `@handle:voice` only where a subject listed with "
+    "a voice is heard. Keystone binds each @handle to that subject's RefMod when it renders. Never write "
+    "<Picture>/<Video>/<Audio> labels for a subject and never count its references in the attached media."
+)
+
+
 def attached_subjects_text(plan: ReferencePlan) -> str:
-    """System-prompt lines for subjects whose media is attached to this turn."""
+    """System-prompt lines for the subjects attached to this turn (no media: name, category, notes)."""
     if not plan.subjects:
         return ""
-    lines = ["Attached Reference Cluster subjects (their media is shown with these labels; define each as a "
-             "<Subject N> in subject_definitions using the labels below):"]
+    lines = ["Attached Reference Cluster subjects. " + _SUBJECT_RULES]
     for p in plan.subjects:
         s = p.subject
-        labels = []
-        if p.labels["visual"]:
-            labels.append("visual " + join_labels(p.labels["visual"]))
-        if p.labels["audio"]:
-            labels.append("audio " + join_labels(p.labels["audio"]))
         desc = _short(s.get("description") or "")
-        lines.append(f"- @{s.get('handle')} = {s.get('name')} ({s.get('category')}): "
-                     f"{'; '.join(labels) or 'no enabled media'}." + (f" Notes: {desc}" if desc else ""))
+        lines.append(f"- @{s.get('handle')} = {s.get('name')} ({s.get('category')}{_voice_text(s)})"
+                     + (f". Notes: {desc}" if desc else "."))
     return "\n".join(lines)
 
 
@@ -419,18 +367,15 @@ def catalog_text(subjects: list[dict[str, Any]]) -> str:
         return ""
     shown = usable[:CATALOG_MAX]
     lines = [
-        "Reference Cluster catalog — saved subjects you may pull into this render. To use one, write its "
-        "@handle exactly where its reference label belongs, e.g. `<Subject 1> is the woman in @alice, with ...`; "
-        "write `@handle:voice` where its audio reference belongs. The studio attaches that subject's references "
-        "and replaces each @handle with the real <Picture N>/<Video N>/<Audio N> labels after your reply. "
-        "Pull a subject only when the request clearly refers to it (by name, handle, or an unambiguous "
-        "description); never invent handles. You cannot see these subjects: describe them from their notes.",
+        "Reference Cluster catalog — saved subjects you may pull into this render by writing their @handle. "
+        + _SUBJECT_RULES + " Pull a subject only when the request clearly refers to it (by name, handle, or "
+        "an unambiguous description); never invent handles.",
     ]
     for s in shown:
         desc = _short(s.get("description") or "")
         aliases = [a for a in (s.get("aliases") or []) if a]
         alias = f" (also: {', '.join(aliases[:4])})" if aliases else ""
-        lines.append(f"- @{s.get('handle')} — {s.get('name')}{alias}, {s.get('category')}, {_counts_text(s)}"
+        lines.append(f"- @{s.get('handle')} — {s.get('name')}{alias}, {s.get('category')}{_voice_text(s)}"
                      + (f": {desc}" if desc else ""))
     if len(usable) > len(shown):
         lines.append(f"(+{len(usable) - len(shown)} more saved subjects not listed; the user can attach them with @handle.)")
