@@ -210,6 +210,8 @@ export function createClusterUI(ctx) {
 
   function closeEditor() {
     cl.editingId = null;
+    const body = $("subject-modal-body");
+    if (body) body.dataset.sid = "";  // a later open starts clean (no stale error or scroll)
     $("subject-modal")?.classList.add("hidden");
   }
 
@@ -225,8 +227,10 @@ export function createClusterUI(ctx) {
   }
 
   function scheduleSave(sid, key, value) {
-    clearTimeout(saveTimers.get(key));
-    saveTimers.set(key, setTimeout(async () => {
+    const timerKey = `${sid}:${key}`;
+    clearTimeout(saveTimers.get(timerKey));
+    saveTimers.set(timerKey, setTimeout(async () => {
+      saveTimers.delete(timerKey);  // sent: the server echo now carries this value
       try {
         await patch(sid, { [key]: value });
         fieldError("");
@@ -242,6 +246,68 @@ export function createClusterUI(ctx) {
     }, key === "description" || key === "aliases" ? 600 : 250));
   }
 
+  // renderEditor rebuilds the form, and it runs again on every cluster_update, which
+  // includes the echo of each autosave. Keep what the user is in the middle of: the
+  // focused field (value, caret, selection), fields whose save has not been sent yet,
+  // the scroll position and any error shown. Only within the same subject.
+  const SAVE_FIELDS = {
+    name: ["subject-f-name"], handle: ["subject-f-handle"], category: ["subject-f-category"],
+    aliases: ["subject-f-aliases"], description: ["subject-f-description"],
+    use_refmod: ["subject-use-refmod"], strength: ["subject-strength"],
+    refmod_settings: ["subject-rm-mode", "subject-rm-image-size", "subject-rm-video-size", "subject-rm-video-max",
+      "subject-rm-audio-max", "subject-rm-grid", "subject-rm-refine"],
+  };
+  const fieldKey = (el) => el.id || el.dataset?.key || "";
+
+  function captureEditor(body) {
+    const sid = body.dataset.sid || "";
+    const snap = { sid, values: new Map(), focusKey: "", sel: null, scrollTop: body.scrollTop, error: "" };
+    if (!sid) return snap;
+    const keep = new Set();
+    for (const [key, ids] of Object.entries(SAVE_FIELDS)) {
+      if (saveTimers.has(`${sid}:${key}`)) ids.forEach((id) => keep.add(id));
+    }
+    const active = document.activeElement;
+    if (active && body.contains(active)) {
+      snap.focusKey = fieldKey(active);
+      if (snap.focusKey) keep.add(snap.focusKey);
+      if (typeof active.selectionStart === "number") {
+        snap.sel = [active.selectionStart, active.selectionEnd, active.selectionDirection];
+      }
+    }
+    for (const el of body.querySelectorAll("input, textarea, select")) {
+      const k = fieldKey(el);
+      if (k && keep.has(k) && el.type !== "file") snap.values.set(k, el.type === "checkbox" ? el.checked : el.value);
+    }
+    const err = $("subject-error");
+    if (err && !err.classList.contains("hidden")) snap.error = err.textContent;
+    return snap;
+  }
+
+  function restoreEditor(body, snap) {
+    if (!snap.sid || snap.sid !== body.dataset.sid) return;
+    const find = (k) => body.querySelector(`#${CSS.escape(k)}`) || body.querySelector(`[data-key="${CSS.escape(k)}"]`);
+    for (const [k, v] of snap.values) {
+      const el = find(k);
+      if (!el) continue;
+      if (el.type === "checkbox") el.checked = v;
+      else el.value = v;
+    }
+    const strength = $("subject-strength");
+    if (strength && $("subject-strength-val")) $("subject-strength-val").textContent = Number(strength.value).toFixed(2);
+    const mode = $("subject-rm-mode");
+    if (mode) body.querySelectorAll(".compressed-only").forEach((el) => el.classList.toggle("hidden", mode.value !== "compressed"));
+    if (snap.error) fieldError(snap.error);
+    body.scrollTop = snap.scrollTop;
+    const el = snap.focusKey && find(snap.focusKey);
+    if (el && !el.disabled) {
+      el.focus({ preventScroll: true });
+      if (snap.sel && typeof el.setSelectionRange === "function") {
+        try { el.setSelectionRange(...snap.sel); } catch {}
+      }
+    }
+  }
+
   function optionList(values, labels, current) {
     return values.map((v) => `<option value="${escapeHtml(v)}"${v === current ? " selected" : ""}>${escapeHtml(labels?.[v] || v)}</option>`).join("");
   }
@@ -250,6 +316,8 @@ export function createClusterUI(ctx) {
     const body = $("subject-modal-body");
     if (!body) return;
     const s = cl.editingId ? byId(cl.editingId) : null;
+    const snap = captureEditor(body);
+    body.dataset.sid = s ? s.id : "";
     const title = $("subject-modal-title");
     if (title) title.textContent = s ? `${s.name} · @${s.handle}` : "New subject";
     const foot = $("subject-modal-footer");
@@ -449,6 +517,7 @@ export function createClusterUI(ctx) {
       doUpload(e.dataTransfer?.files);
     });
     renderMembers(s);
+    restoreEditor(body, snap);
   }
 
   async function memberPatch(sid, mid, body) {
@@ -488,10 +557,10 @@ export function createClusterUI(ctx) {
             <span class="att-dim">${escapeHtml([dims, dur].filter(Boolean).join(" · "))}</span></div>
           ${m.note ? `<div class="muted subject-member-note">${escapeHtml(m.note)}</div>` : ""}
           <div class="subject-member-controls">
-            <label class="subject-toggle"><input type="checkbox" data-f="enabled"${m.enabled ? " checked" : ""} /> Use</label>
-            <select data-f="role" title="What this file shows about the subject">${optionList(cl.roles, ROLE_LABELS, m.role)}</select>
+            <label class="subject-toggle"><input type="checkbox" data-f="enabled" data-key="m:${escapeHtml(m.id)}:enabled"${m.enabled ? " checked" : ""} /> Use</label>
+            <select data-f="role" data-key="m:${escapeHtml(m.id)}:role" title="What this file shows about the subject">${optionList(cl.roles, ROLE_LABELS, m.role)}</select>
             ${m.kind === "video" && m.duration_s ? `
-              <label class="subject-trim">Trim <input type="number" data-f="trim0" min="0" step="0.1" value="${escapeHtml(trim[0] ?? 0)}" />–<input type="number" data-f="trim1" min="0" step="0.1" value="${escapeHtml(trim[1] ?? Number(m.duration_s).toFixed(1))}" />s</label>` : ""}
+              <label class="subject-trim">Trim <input type="number" data-f="trim0" data-key="m:${escapeHtml(m.id)}:trim0" min="0" step="0.1" value="${escapeHtml(trim[0] ?? 0)}" />–<input type="number" data-f="trim1" data-key="m:${escapeHtml(m.id)}:trim1" min="0" step="0.1" value="${escapeHtml(trim[1] ?? Number(m.duration_s).toFixed(1))}" />s</label>` : ""}
             ${m.kind !== "audio" ? `<button type="button" class="icon-btn" data-f="cover" title="Use as cover">★</button>` : ""}
             <a class="icon-btn" href="${escapeHtml(m.url)}" target="_blank" rel="noopener" title="Open file">↗</a>
             <button type="button" class="icon-btn" data-f="up" title="Move up"${idx === 0 ? " disabled" : ""}>↑</button>
