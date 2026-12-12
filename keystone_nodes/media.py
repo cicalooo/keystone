@@ -2390,6 +2390,25 @@ class KeystoneH3Frameset(io.ComfyNode):
 
 
 
+def _cf_center_crop_xy(old_w: int, old_h: int, width: int, height: int) -> tuple[int, int]:
+    """(x, y) trim per side of comfy.utils.common_upscale(crop='center') for old -> new size."""
+    old_aspect = old_w / old_h
+    new_aspect = width / height
+    x = y = 0
+    if old_aspect > new_aspect:
+        x = round((old_w - old_w * (new_aspect / old_aspect)) / 2)
+    elif old_aspect < new_aspect:
+        y = round((old_h - old_h * (old_aspect / new_aspect)) / 2)
+    return int(x), int(y)
+
+
+def _cf_lanczos(samples: torch.Tensor, width: int, height: int) -> torch.Tensor:
+    """Threaded lanczos on NCHW, pixel-identical to comfy.utils.lanczos (shared with reference.py)."""
+    from .reference import _lanczos
+
+    return _lanczos(samples, width, height)
+
+
 def _cf_effective_crop(old_w: int, old_h: int, width: int, height: int, crop: str) -> str:
     """'center' that crops nothing is the same pixels as 'disabled' (lets encode-cache keys match)."""
     if crop == "center" and _cf_center_crop_xy(old_w, old_h, width, height) == (0, 0):

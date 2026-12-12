@@ -321,7 +321,7 @@ async def inspect_repo_files(
         if owns_sess:
             await sess.close()
 
-    installed = _installed_lookup(discovered or {})
+    disc = discovered or {}
     files: list[dict[str, Any]] = []
     for entry in tree or []:
         if not isinstance(entry, dict) or entry.get("type") != "file":
@@ -344,7 +344,7 @@ async def inspect_repo_files(
             "size_gb": size_gib,
             "sha256": sha256,
             "url": build_hf_resolve_url(repo_id, rpath),
-            "installed": fname in installed.get(subdir, set()),
+            "installed": _match_installed_local(fname, subdir, disc) is not None,
             "highlighted": highlighted_file == rpath,
             "vram_fit": compute_vram_fit(size_gib * 1.2 if subdir == "diffusion_models" else size_gib, gpu_vram_gib),
         })

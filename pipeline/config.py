@@ -342,6 +342,7 @@ KV_BYTES_PER_ELEM: dict[str, float] = {
     "f32": 4.0,
     "f16": 2.0,
     "bf16": 2.0,
+    "f8_e4m3": 1.0,
     "q8_0": 34.0 / 32.0,
     "q5_1": 24.0 / 32.0,
     "q5_0": 22.0 / 32.0,
@@ -506,6 +507,7 @@ class VramBudget:
     headroom_gib: float
     fits: bool
     warnings: list[str] = field(default_factory=list)
+    draft_gib: float = 0.0
 
 
 def estimate_glimmer_vram_gib(
@@ -518,23 +520,43 @@ def estimate_glimmer_vram_gib(
     card_gib: float = CARD_GIB_3090,
     desktop_and_park_gib: float = 3.5,
     ubatch: int = 512,
+    draft_gib: float = 0.0,
+    *,
+    global_layers: int = 13,
+    swa_layers: int = 39,
+    head_count_kv: int = 2,
+    head_dim: int = 128,
+    swa_window: int = 2048,
+    token_embd_gib: float | None = None,
 ) -> VramBudget:
     """Estimate LLM peak VRAM on RTX 3090."""
-    embed_table_gib = 1.33 if cpu_embed else 0.0
+    if not cpu_embed:
+        embed_table_gib = 0.0
+    elif token_embd_gib is not None and token_embd_gib > 0:
+        embed_table_gib = float(token_embd_gib)
+    else:
+        embed_table_gib = min(1.33, weights_gib * 0.055)
     gpu_weights = max(1.0, weights_gib - embed_table_gib)
     vision_gpu = 0.0 if cpu_mmproj else mmproj_gib
     vit_compute = 0.0 if cpu_mmproj else 0.40
+    draft_gpu = max(0.0, float(draft_gib or 0.0))
+    draft_overhead = 0.50 if draft_gpu > 0 else 0.0
 
     kv_width = KV_BYTES_PER_ELEM.get(kv_type, 2.0)
-    per_tok_bytes = 13 * 2 * 128 * (2.0 * kv_width)
+    g_layers = max(0, int(global_layers))
+    s_layers = max(0, int(swa_layers))
+    n_kv = max(1, int(head_count_kv or 2))
+    h_dim = max(64, int(head_dim or 128))
+    w_swa = max(0, int(swa_window))
+    per_tok_bytes = g_layers * n_kv * h_dim * (2.0 * kv_width)
     kv_global = (per_tok_bytes * context_len) / GIB
 
-    swa_ring = (39 * (2048 + ubatch) * 2 * 128 * 2 * 2.0) / GIB
+    swa_ring = (s_layers * (w_swa + ubatch) * n_kv * h_dim * 2 * 2.0) / GIB
     swa_eff = swa_ring * (kv_width / 2.0)
 
     compute = 0.80
     cuda_ctx = 0.35
-    peak_llm = gpu_weights + vision_gpu + vit_compute + kv_global + swa_eff + compute + cuda_ctx
+    peak_llm = gpu_weights + vision_gpu + vit_compute + draft_gpu + draft_overhead + kv_global + swa_eff + compute + cuda_ctx
     total_with_overhead = peak_llm + desktop_and_park_gib
     headroom = card_gib - peak_llm
 
@@ -566,6 +588,7 @@ def estimate_glimmer_vram_gib(
         headroom_gib=round(headroom, 2),
         fits=total_with_overhead <= card_gib,
         warnings=warnings,
+        draft_gib=round(draft_gpu, 2),
     )
 
 
@@ -635,6 +658,7 @@ class LLMConfig:
     model_alias: str = ""
     model_path: str = ""
     mmproj_path: str = ""
+    draft_model_path: str = ""
     slot_save_path: str = str(Path.home() / ".cache" / "berth" / "kv" / "keystone-llamacpp")
     context_length: int = 32768
     kv_cache_type: str = "q8_0"
@@ -648,10 +672,13 @@ class LLMConfig:
     temperature: float = 0.6
     top_p: float = 0.9
     max_tokens: int = 8192
-    # Speculative decoding: auto = the model's own MTP/NextN heads when the GGUF has
-    # them (filename '-mtp' fallback), off otherwise. mtp | ngram | off override it.
+    # Speculative decoding: auto = DFlash2 / MTP / companion draft / ngram-mod fallback.
     speculation: str = "auto"
     spec_draft_n_max: int = 0  # 0 = best for the detected heads
+    cache_reuse: int = 256  # --cache-reuse N (KV prompt-prefix shift reuse; 0 disables)
+    batch_size: int = 2048  # -b N
+    ubatch_size: int = 512  # -ub N
+    cache_ram_mib: int = 8192  # --cache-ram N
 
     # ---- NInfer (second engine; backend = "ninfer") ----
     ninfer_serve_bin: str = "ninfer-serve"
@@ -664,20 +691,23 @@ class LLMConfig:
     # auto | bf16 | int8 | fp8 | rk8v4 | rk4v4 | rk4v4-e8 | k8v4 | nvfp4 ...
     ninfer_kv_dtype: str = "int8"
     ninfer_vision: bool = True
-    ninfer_vision_residency: str = "overlay"  # resident | overlay | cpu
+    ninfer_vision_residency: str = "auto"  # auto | resident | overlay | cpu
     ninfer_vision_max_merged: int = 4096
     ninfer_kv_headroom_mib: int = 1024
     # MoE experts: auto = on the GPU when the artifact fits the card with room for the
     # desktop, else pinned host RAM with a GPU expert cache. device | host force it.
     ninfer_expert_residency: str = "auto"
-    ninfer_host_cache_mib: int = 4096
-    # Speculation: auto | mtp | adaptive-mtp | dflash | dflash2 | dspark | dspine | off
+    ninfer_host_cache_mib: int = 8192
+    # Speculation: auto | dflash2 | mtp | adaptive-mtp | dflash | dspark | dspine | lookup | off
     ninfer_spec: str = "auto"
     ninfer_draft_tokens: int = 0  # 0 = best for the artifact
     ninfer_ngram_draft_tokens: int = -1  # -1 = engine default (15 with --spec)
     ninfer_lookup_ngram: int = -1  # -1 = engine default
     ninfer_draft_model: str = ""  # dspine drafter artifact
-    ninfer_prefill_chunk: int = 0  # 0 = engine default; 4096 suits long prompts and video
+    ninfer_prefill_chunk: int = 0  # 0 = auto (2048 with --prefill-cublas, else engine default)
+    ninfer_fast_prefill: bool = True  # --fast-prefill-kernel for int8/fp8/rk* KV
+    ninfer_prefill_cublas: bool = True  # --prefill-cublas for fast prompt/video prefill
+    ninfer_mlp_a8_decode: bool = False  # --mlp-a8-decode
     # Persist the host prefix-cache tier across restarts (system prompt + guide stay warm).
     ninfer_prefix_cache_file: str = str(Path.home() / ".cache" / "keystone" / "ninfer-prefix.cache")
     # Suspend to host RAM instead of being stopped when ComfyUI needs the GPU.
@@ -1326,12 +1356,49 @@ def discover_local_models(
     krea2_style_loras = [l for l in raw_loras if _is_krea2_style_lora(l)]
     loras = h3_loras + [l for l in raw_loras if not _is_h3_lora(l)]
 
-    # Scan LLM directories recursively for .gguf and mmproj
+    # Scan LLM directories recursively (models/subdir layout), preserving logical paths.
     llm_gguf_items: list[dict[str, Any]] = []
     mmproj_items: list[dict[str, Any]] = []
+    draft_gguf_items: list[dict[str, Any]] = []
     ninfer_items: list[dict[str, Any]] = []
     ninfer_tables: list[dict[str, Any]] = []
+    ninfer_drafters: list[dict[str, Any]] = []
     seen_abs: set[str] = set()
+    shard_groups: dict[tuple[str, str], list[tuple[int, str, int]]] = {}
+
+    from .gguf_meta import (
+        _SPLIT_SHARD_RE,
+        find_best_draft,
+        inspect_gguf_model,
+        supported_llamacpp_spec_modes,
+    )
+    from .ninfer_meta import find_ngram_table, inspect_ninfer, supported_ninfer_spec_modes
+
+    llama_bin = resolve_binary(
+        llm_config.llama_server_bin if llm_config else "llama-server",
+        (str(Path.home() / ".local" / "bin" / "llama-server"), "llama-server"),
+    )
+    ninfer_bin = resolve_binary(
+        llm_config.ninfer_serve_bin if llm_config else "ninfer-serve",
+        ("ninfer-serve", "/opt/ninfer/ninfer-serve", "/usr/local/bin/ninfer-serve"),
+    )
+    try:
+        from .berth import probe_llamacpp_capabilities, probe_ninfer_capabilities
+
+        lc_caps = probe_llamacpp_capabilities(llama_bin) if llama_bin else {}
+        ni_caps = probe_ninfer_capabilities(ninfer_bin) if ninfer_bin else {}
+    except Exception:
+        lc_caps, ni_caps = {}, {}
+    lc_spec_types = set(lc_caps["supported_spec_types"]) if lc_caps.get("supported_spec_types") else None
+    ni_spec_types = set(ni_caps["supported_spec_types"]) if ni_caps.get("supported_spec_types") else None
+
+    def _subdir_group(rel_path: Path) -> tuple[str, str]:
+        parts = rel_path.parent.parts
+        if not parts:
+            return ".", "Root"
+        subdir = "/".join(parts)
+        group = subdir if (parts[0] == "ninfer" and len(parts) > 1) else parts[0]
+        return subdir, group
 
     for root in llm_roots:
         if not root.is_dir():
@@ -1339,68 +1406,212 @@ def discover_local_models(
         for p in sorted(root.rglob("*")):
             if not p.is_file() or p.name.endswith((".part", ".tmp")):
                 continue
+            try:
+                rel_p = p.relative_to(root)
+            except ValueError:
+                continue
+            if any(part.startswith(".") for part in rel_p.parts):
+                continue
             suf = p.suffix.lower()
+            abs_p = os.path.abspath(str(p))
+            if abs_p in seen_abs:
+                continue
+            subdir, group = _subdir_group(rel_p)
+            rel = str(rel_p)
+
             if suf == ".ninfer":
                 try:
-                    abs_p = str(p.resolve())
-                    if abs_p in seen_abs:
-                        continue
                     seen_abs.add(abs_p)
-                    from .ninfer_meta import inspect_ninfer
-
                     art = inspect_ninfer(abs_p)
-                    n_item = {
-                        "path": abs_p, "name": p.name, "rel": str(p.relative_to(root)), "dir": str(root),
-                        "size_gib": round(p.stat().st_size / GIB, 2), "kind": "ninfer",
-                        "components": list(art.components), "family": art.family,
-                        "badges": art.badges(), "source": art.source,
+                    n_item: dict[str, Any] = {
+                        "path": abs_p,
+                        "name": p.name,
+                        "rel": rel,
+                        "dir": str(root),
+                        "logical_dir": str(p.parent),
+                        "subdir": subdir,
+                        "group": group,
+                        "size_gib": round(p.stat().st_size / GIB, 2),
+                        "kind": "ninfer",
+                        "components": list(art.components),
+                        "family": art.family,
+                        "moe": art.moe,
+                        "context_length": art.context_length,
+                        "is_drafter": art.is_drafter,
+                        "badges": art.badges(),
+                        "source": art.source,
                     }
                 except Exception:  # discovery is advisory
                     continue
-                (ninfer_tables if art.is_ngram_table else ninfer_items).append(n_item)
+                if art.is_ngram_table:
+                    ninfer_tables.append(n_item)
+                elif art.is_drafter:
+                    ninfer_drafters.append(n_item)
+                else:
+                    ninfer_items.append(n_item)
                 continue
+
             if suf != ".gguf":
                 continue
             try:
-                abs_p = str(p.resolve())
-                size_gib = round(p.stat().st_size / GIB, 2)
+                size_bytes = p.stat().st_size
+                size_gib = round(size_bytes / GIB, 2)
             except OSError:
                 continue
-            if abs_p in seen_abs:
-                continue
             seen_abs.add(abs_p)
-            rel = str(p.relative_to(root))
-            item = {
+            minfo = inspect_gguf_model(abs_p)
+            item: dict[str, Any] = {
                 "path": abs_p,
                 "name": p.name,
                 "rel": rel,
                 "dir": str(root),
+                "logical_dir": str(p.parent),
+                "subdir": subdir,
+                "group": group,
                 "size_gib": size_gib,
+                "_size_bytes": size_bytes,
             }
-            if "mmproj" in p.name.lower():
+            if minfo.is_mmproj:
                 item["kind"] = "mmproj"
+                item["projector_type"] = minfo.mmproj_projector_type
+                item["quant_label"] = minfo.quant_label
                 mmproj_items.append(item)
+            elif minfo.is_draft and minfo.draft_info is not None:
+                dinfo = minfo.draft_info
+                item["kind"] = "draft_gguf"
+                item["spec_type"] = dinfo.spec_type
+                item["block_size"] = dinfo.block_size
+                item["default_n_max"] = dinfo.default_n_max
+                item["embedding_length"] = dinfo.embedding_length
+                item["target_family"] = dinfo.target_family
+                draft_gguf_items.append(item)
             else:
+                if minfo.split_count > 1:
+                    base_stem = _SPLIT_SHARD_RE.sub("", p.name)
+                    shard_groups.setdefault((str(p.parent), base_stem), []).append(
+                        (minfo.split_no, abs_p, size_bytes)
+                    )
+                    if minfo.split_no > 0:
+                        continue
                 item["kind"] = "gguf"
-                try:
-                    from .gguf_meta import detect_speculation
-
-                    spec = detect_speculation(abs_p)
-                    item["mtp"] = spec.has_mtp
-                    item["mtp_source"] = spec.source if spec.has_mtp else ""
-                except Exception:  # detection is advisory
-                    item["mtp"] = False
+                item["arch"] = minfo.arch
+                item["family"] = minfo.family
+                item["quant_label"] = minfo.quant_label
+                item["is_fp4_emulated"] = minfo.is_fp4_emulated
+                item["context_length"] = minfo.context_length
+                item["embedding_length"] = minfo.embedding_length
+                item["moe"] = minfo.moe
+                item["split_count"] = minfo.split_count
+                item["mtp"] = minfo.speculation.has_mtp
+                item["mtp_layers"] = minfo.speculation.mtp_layers
+                item["mtp_source"] = minfo.speculation.source if minfo.speculation.has_mtp else ""
                 llm_gguf_items.append(item)
 
-    llama_bin = resolve_binary(
-        llm_config.llama_server_bin if llm_config else "llama-server",
-        (str(Path.home() / ".local" / "bin" / "llama-server"), "llama-server"),
-    )
+    # Collapse split GGUF shards: sum total bytes onto shard 0
+    for item in llm_gguf_items:
+        base_stem = _SPLIT_SHARD_RE.sub("", item["name"])
+        grp = shard_groups.get((item["logical_dir"], base_stem))
+        if grp and len(grp) > 1:
+            grp_sorted = sorted(grp, key=lambda x: x[0])
+            total_b = sum(x[2] for x in grp_sorted)
+            item["size_gib"] = round(total_b / GIB, 2)
+            item["split_count"] = max(item.get("split_count", 1), len(grp_sorted))
+            item["split_paths"] = [x[1] for x in grp_sorted]
+        item.pop("_size_bytes", None)
+    for item in mmproj_items + draft_gguf_items:
+        item.pop("_size_bytes", None)
 
-    ninfer_bin = resolve_binary(
-        llm_config.ninfer_serve_bin if llm_config else "ninfer-serve",
-        ("ninfer-serve", "/opt/ninfer/ninfer-serve", "/usr/local/bin/ninfer-serve"),
-    )
+    draft_paths = [d["path"] for d in draft_gguf_items]
+
+    def _pick_companion_mmproj(model_item: dict[str, Any]) -> str:
+        mdir = Path(model_item["logical_dir"])
+        parent_dir = mdir.parent
+        mfam = model_item.get("family") or ""
+
+        def _rank(mm: dict[str, Any], tier: int) -> tuple[int, int, int, str]:
+            proj = mm.get("projector_type") or ""
+            fam_mismatch = 0 if (not mfam or not proj or proj == mfam) else 1
+            qlow = mm["name"].lower()
+            q_rank = 0 if "q8" in qlow else (1 if "q4" in qlow else (2 if "f16" in qlow or "bf16" in qlow else 1))
+            return (tier, fam_mismatch, q_rank, qlow)
+
+        cands: list[tuple[tuple[int, int, int, str], str]] = []
+        for mm in mmproj_items:
+            mm_dir = Path(mm["logical_dir"])
+            if mm_dir == mdir:
+                cands.append((_rank(mm, 0), mm["path"]))
+            elif mm_dir == parent_dir and str(mm_dir) != model_item["dir"]:
+                cands.append((_rank(mm, 1), mm["path"]))
+        if not cands:
+            return ""
+        cands.sort(key=lambda x: x[0])
+        return cands[0][1]
+
+    for item in llm_gguf_items:
+        comp_mm = _pick_companion_mmproj(item)
+        item["companion_mmproj"] = comp_mm
+        item["has_vision"] = bool(comp_mm)
+        best_draft, scope = find_best_draft(item["path"], candidate_drafts=draft_paths)
+        item["companion_draft"] = best_draft
+        item["draft_match_scope"] = scope
+        if best_draft:
+            d_match = next((d for d in draft_gguf_items if d["path"] == best_draft), None)
+            item["draft_spec_type"] = d_match["spec_type"] if d_match else ""
+            item["dflash"] = str(item["draft_spec_type"]).startswith("draft-dflash")
+        else:
+            item["draft_spec_type"] = ""
+            item["dflash"] = False
+
+        spec_info = supported_llamacpp_spec_modes(
+            item["path"],
+            candidate_drafts=draft_paths,
+            binary_spec_types=lc_spec_types,
+        )
+        eff = spec_info["effective_auto"]
+        item["supported_spec_modes"] = spec_info["supported"]
+        item["recommended_spec_mode"] = eff.get("type") or "none"
+        item["spec_summary"] = eff.get("detail") or eff.get("type") or "none"
+
+        badges: list[str] = []
+        if item["has_vision"]:
+            badges.append("vision")
+        if item["mtp"]:
+            badges.append("MTP")
+        if item["draft_spec_type"]:
+            dlabel = item["draft_spec_type"].replace("draft-", "")
+            dmap = {"dflash2": "DFlash2", "dflash": "DFlash", "dspark": "DSpark", "lilicorr": "LiLiCorr", "eagle3": "Eagle3"}
+            badges.append(dmap.get(dlabel, dlabel.upper()))
+        elif item["recommended_spec_mode"] == "ngram-mod":
+            badges.append("n-gram")
+        if item.get("split_count", 1) > 1:
+            badges.append(f"{item['split_count']} shards")
+        if item.get("is_fp4_emulated"):
+            badges.append("FP4 (emulated on 3090)")
+        item["badges"] = badges
+
+    llm_gguf_items.sort(key=lambda x: (x["group"].lower(), x["is_fp4_emulated"], x["name"].lower()))
+    mmproj_items.sort(key=lambda x: (x["group"].lower(), x["name"].lower()))
+    draft_gguf_items.sort(key=lambda x: (x["group"].lower(), x["name"].lower()))
+
+    table_paths = [t["path"] for t in ninfer_tables]
+    has_ni_drafters = bool(ninfer_drafters)
+    for n_item in ninfer_items:
+        art = inspect_ninfer(n_item["path"])
+        comp_table = find_ngram_table(n_item["path"], table_paths) if art.names_ngram_table else ""
+        n_item["companion_ngram_table"] = comp_table
+        res_guess = "host" if art.moe and n_item["size_gib"] >= 18.0 else ("device" if art.moe else "")
+        nspec = supported_ninfer_spec_modes(
+            art,
+            expert_residency=res_guess or "auto",
+            has_draft_model=has_ni_drafters,
+            binary_spec_types=ni_spec_types,
+        )
+        neff = nspec["effective_auto"]
+        n_item["supported_spec_modes"] = nspec["supported"]
+        n_item["recommended_spec_mode"] = neff.get("type") or "none"
+        n_item["spec_summary"] = neff.get("detail") or neff.get("type") or "none"
+
+    ninfer_items.sort(key=lambda x: (x["group"].lower(), x["name"].lower()))
 
     return {
         "h3_unets": h3_unets or video_unet_candidates,
@@ -1422,14 +1633,17 @@ def discover_local_models(
         "krea2_style_loras": krea2_style_loras,
         "llms_gguf": [i["rel"] for i in llm_gguf_items],
         "mmprojs": [i["rel"] for i in mmproj_items],
+        "draft_ggufs": [i["rel"] for i in draft_gguf_items],
         "llm_gguf_items": llm_gguf_items,
         "mmproj_items": mmproj_items,
+        "draft_gguf_items": draft_gguf_items,
         "corrupted_models": corrupted,
         "ninfer_items": ninfer_items,
         "ninfer_ngram_tables": ninfer_tables,
+        "ninfer_drafters": ninfer_drafters,
         "backends": {
-            "llamacpp": {"available": bool(llama_bin), "binary": llama_bin or ""},
-            "ninfer": {"available": bool(ninfer_bin), "binary": ninfer_bin or ""},
+            "llamacpp": {"available": bool(llama_bin), "binary": llama_bin or "", **lc_caps},
+            "ninfer": {"available": bool(ninfer_bin), "binary": ninfer_bin or "", **ni_caps},
         },
     }
 
@@ -1690,7 +1904,8 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
         cfg.live_preview.tae_decoder = cfg.comfy.default_tae_decoder
 
     # Auto-pick LLM GGUF / mmproj if configured path is empty or missing
-    cfg.llm.model_path = _pick_existing_path(cfg.llm.model_path, discovered["llm_gguf_items"])
+    native_ggufs = [it for it in discovered["llm_gguf_items"] if not it.get("is_fp4_emulated")]
+    cfg.llm.model_path = _pick_existing_path(cfg.llm.model_path, native_ggufs or discovered["llm_gguf_items"])
     if cfg.llm.ninfer_model_path and not Path(cfg.llm.ninfer_model_path).is_file():
         cfg.llm.ninfer_model_path = ""
     if not cfg.llm.ninfer_model_path and discovered.get("ninfer_items"):
@@ -1698,16 +1913,27 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
     if cfg.llm.is_ninfer() and not cfg.llm.ninfer_model_path:
         cfg.llm.backend = "llamacpp"
     if cfg.llm.model_path and not (cfg.llm.mmproj_path and Path(cfg.llm.mmproj_path).is_file()):
-        # Prefer mmproj in same directory as selected GGUF
-        m_dir = str(Path(cfg.llm.model_path).parent)
-        same_dir = [it for it in discovered["mmproj_items"] if str(Path(it["path"]).parent) == m_dir]
-        cfg.llm.mmproj_path = _pick_existing_path(cfg.llm.mmproj_path, same_dir or discovered["mmproj_items"])
+        # Prefer companion mmproj paired during discovery, else same-dir / any mmproj
+        matched_gguf = next(
+            (it for it in discovered["llm_gguf_items"] if it["path"] == os.path.abspath(cfg.llm.model_path)),
+            None,
+        )
+        if matched_gguf and matched_gguf.get("companion_mmproj"):
+            cfg.llm.mmproj_path = matched_gguf["companion_mmproj"]
+        else:
+            m_dir = str(Path(cfg.llm.model_path).parent)
+            same_dir = [it for it in discovered["mmproj_items"] if str(Path(it["path"]).parent) == m_dir]
+            cfg.llm.mmproj_path = _pick_existing_path(cfg.llm.mmproj_path, same_dir or discovered["mmproj_items"])
+
+    if cfg.llm.draft_model_path and not Path(cfg.llm.draft_model_path).is_file():
+        cfg.llm.draft_model_path = ""
 
     if cfg.llm.backend not in ("llamacpp", "ninfer"):
         cfg.llm.backend = "llamacpp"
 
+    raw_llm = raw.get("llm") if isinstance(raw.get("llm"), dict) else {}
     mmproj = Path(cfg.llm.mmproj_path) if cfg.llm.mmproj_path else Path("")
-    if cfg.llm.mmproj_path and mmproj.is_file() and mmproj.stat().st_size > 2.5 * GIB:
+    if "cpu_mmproj" not in raw_llm and cfg.llm.mmproj_path and mmproj.is_file() and mmproj.stat().st_size > 2.5 * GIB:
         cfg.llm.cpu_mmproj = True
 
     return cfg

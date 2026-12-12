@@ -144,8 +144,10 @@ def test_folder_browser_model_stores_and_llm_apply_endpoints(tmp_path):
         custom_llm.mkdir()
         gguf_file = custom_llm / "my_vision.gguf"
         mmproj_file = custom_llm / "my_vision.mmproj-Q8_0.gguf"
+        draft_file = custom_llm / "dflash-my_vision.gguf"
         gguf_file.write_bytes(b"GGUF" + b"\x00" * 2048)
         mmproj_file.write_bytes(b"GGUF" + b"\x00" * 512)
+        draft_file.write_bytes(b"GGUF" + b"\x00" * 512)
 
         st = StudioStore(tmp_path / "studio.db", vault=VaultManager(tmp_path / "vault.json", keyring=MemoryKeyring()))
         app = create_app(pipeline=pipe, store=st)
@@ -165,7 +167,7 @@ def test_folder_browser_model_stores_and_llm_apply_endpoints(tmp_path):
             bdata = await rb.json()
             by_name = {e["name"]: e for e in bdata["entries"]}
             assert by_name["my_comfy_models"]["comfy_hint"] is True
-            assert by_name["my_llms"]["gguf_count"] == 2
+            assert by_name["my_llms"]["gguf_count"] == 3
 
             # Update model stores -> rescans, writes extra_model_paths.yaml, hot-reloads ComfyUI
             rms = await client.post(
@@ -177,6 +179,10 @@ def test_folder_browser_model_stores_and_llm_apply_endpoints(tmp_path):
             ms_data = await rms.json()
             assert "h3_custom.safetensors" in ms_data["discovered_models"]["h3_unets"]
             assert any(i["path"] == str(gguf_file.resolve()) for i in ms_data["discovered_models"]["llm_gguf_items"])
+            assert any(i["path"] == str(draft_file.resolve()) for i in ms_data["discovered_models"]["draft_gguf_items"])
+            assert not any(i["path"] == str(draft_file.resolve()) for i in ms_data["discovered_models"]["llm_gguf_items"])
+            main_item = next(i for i in ms_data["discovered_models"]["llm_gguf_items"] if i["path"] == str(gguf_file.resolve()))
+            assert main_item["dflash"] is True
             pipe.comfy.reload_model_paths.assert_awaited_once()
 
             # NInfer without a .ninfer model, and unknown backends, are rejected cleanly
@@ -197,6 +203,9 @@ def test_folder_browser_model_stores_and_llm_apply_endpoints(tmp_path):
                     "backend": "llamacpp",
                     "model_path": str(gguf_file),
                     "mmproj_path": str(mmproj_file),
+                    "draft_model_path": str(draft_file),
+                    "speculation": "dflash",
+                    "cache_reuse": 512,
                     "context_length": 16384,
                     "reasoning_strength": "high",
                 },
@@ -206,6 +215,62 @@ def test_folder_browser_model_stores_and_llm_apply_endpoints(tmp_path):
             assert ldata["config"]["llm"]["backend"] == "llamacpp"
             assert ldata["config"]["llm"]["context_length"] == 16384
             assert ldata["config"]["llm"]["model_alias"] == "my_vision"
+            assert ldata["config"]["llm"]["draft_model_path"] == str(draft_file)
+            assert ldata["config"]["llm"]["speculation"] == "dflash"
+            assert ldata["config"]["llm"]["cache_reuse"] == 512
+            assert ldata["speculation"]["type"] == "draft-dflash"
             pipe.berth.reload_llm_engine.assert_awaited_once()
 
     asyncio.run(_run())
+
+
+def test_subdir_discovery_collapses_split_shards_and_preserves_symlinks(tmp_path):
+    import struct
+
+    def _s(text: str) -> bytes:
+        b = text.encode()
+        return struct.pack("<Q", len(b)) + b
+
+    def _write_gguf(path: Path, kv: dict) -> Path:
+        out = bytearray(b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 0) + struct.pack("<Q", len(kv)))
+        for key, val in kv.items():
+            out += _s(key)
+            if isinstance(val, str):
+                out += struct.pack("<I", 8) + _s(val)
+            else:
+                out += struct.pack("<I", 4) + struct.pack("<I", int(val))
+        path.write_bytes(bytes(out))
+        return path
+
+    llm_dir = tmp_path / "llm"
+    repo_dir = llm_dir / "Qwen4-Unbound"
+    quant_dir = repo_dir / "IQ3_S"
+    quant_dir.mkdir(parents=True)
+    _write_gguf(
+        quant_dir / "Qwen4-IQ3_S-00001-of-00002.gguf",
+        {"general.architecture": "qwen4exp", "qwen4exp.nextn_predict_layers": 1, "split.no": 0, "split.count": 2},
+    )
+    _write_gguf(quant_dir / "Qwen4-IQ3_S-00002-of-00002.gguf", {"split.no": 1, "split.count": 2})
+    mm = _write_gguf(repo_dir / "mmproj-BF16.gguf", {"general.architecture": "clip", "clip.projector_type": "qwen4exp"})
+
+    sym_dir = llm_dir / "RVN-vision"
+    sym_dir.mkdir()
+    real_mm = tmp_path / "external_mmproj.gguf"
+    _write_gguf(real_mm, {"general.architecture": "clip"})
+    (sym_dir / "RVN-mmproj.gguf").symlink_to(real_mm)
+    _write_gguf(sym_dir / "RVN-IQ4_XS-mtp.gguf", {"general.architecture": "qwen35", "qwen35.nextn_predict_layers": 1})
+
+    disc = discover_local_models(tmp_path / "no_comfy", model_stores=ModelStoreConfig(comfy_model_dirs=[], llm_model_dirs=[str(llm_dir)]))
+    names = [i["name"] for i in disc["llm_gguf_items"]]
+    assert "Qwen4-IQ3_S-00001-of-00002.gguf" in names
+    assert "Qwen4-IQ3_S-00002-of-00002.gguf" not in names
+    q4_item = next(i for i in disc["llm_gguf_items"] if i["name"] == "Qwen4-IQ3_S-00001-of-00002.gguf")
+    assert q4_item["split_count"] == 2
+    assert q4_item["subdir"] == "Qwen4-Unbound/IQ3_S"
+    assert q4_item["group"] == "Qwen4-Unbound"
+    assert q4_item["companion_mmproj"] == str(mm)
+    assert q4_item["has_vision"] is True
+
+    rvn_item = next(i for i in disc["llm_gguf_items"] if i["name"] == "RVN-IQ4_XS-mtp.gguf")
+    assert rvn_item["has_vision"] is True
+    assert rvn_item["companion_mmproj"].endswith("RVN-vision/RVN-mmproj.gguf")

@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import dataclasses
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
+import threading
 import sys
 import time
 from pathlib import Path
@@ -16,8 +19,19 @@ from typing import Any
 
 import aiohttp
 
-from .gguf_meta import speculation_args
-from .ninfer_meta import NINFER_SPEC_MODES, find_ngram_table, inspect_ninfer, ninfer_speculation_args
+from .gguf_meta import (
+    _SPLIT_SHARD_RE,
+    inspect_gguf_model,
+    speculation_args,
+    supported_llamacpp_spec_modes,
+)
+from .ninfer_meta import (
+    NINFER_SPEC_MODES,
+    find_ngram_table,
+    inspect_ninfer,
+    ninfer_speculation_args,
+    supported_ninfer_spec_modes,
+)
 from .config import (
     BerthConfig,
     GIB,
@@ -33,12 +47,41 @@ from .config import (
 LOGGER = logging.getLogger("keystone.berth")
 
 
+_NVML_LOCK = threading.Lock()
+_NVML_READY = False
+
+
+def _nvml():
+    """pynvml, initialised once per process. nvmlInit + nvmlShutdown around every read cost
+    ~15 ms on the event loop, several times per 1.5 s telemetry tick; the queries alone ~2 ms."""
+    global _NVML_READY
+    import pynvml
+
+    with _NVML_LOCK:
+        if not _NVML_READY:
+            pynvml.nvmlInit()
+            _NVML_READY = True
+    return pynvml
+
+
+def _nvml_reset() -> None:
+    """Drop the NVML session after an error so the next read re-initialises (driver reload)."""
+    global _NVML_READY
+    with _NVML_LOCK:
+        if _NVML_READY:
+            _NVML_READY = False
+            try:
+                import pynvml
+
+                pynvml.nvmlShutdown()
+            except Exception:
+                pass
+
+
 def read_gpu_telemetry(device_index: int = 0, default_vram_gib: float = 24.0) -> dict[str, Any]:
     """Read GPU VRAM usage and active GPU processes via NVML."""
     try:
-        import pynvml
-
-        pynvml.nvmlInit()
+        pynvml = _nvml()
         try:
             handle = pynvml.nvmlDeviceGetHandleByIndex(device_index)
             mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
@@ -79,8 +122,9 @@ def read_gpu_telemetry(device_index: int = 0, default_vram_gib: float = 24.0) ->
                 "total_bytes": int(mem.total),
                 "processes": procs,
             }
-        finally:
-            pynvml.nvmlShutdown()
+        except Exception:
+            _nvml_reset()
+            raise
     except Exception as exc:
         fb_gib = round(float(default_vram_gib or 24.0), 2)
         return {
@@ -102,24 +146,69 @@ _LLM_GPU_MARKERS = ("llama-server", "ninfer")
 LLM_RESIDUAL_MIB = 512
 
 
-def gpu_other_apps_mib(device_index: int = 0) -> tuple[int, list[str]]:
-    """VRAM held right now by processes that are not part of the Keystone stack (browser,
-    chat apps, compositor), measured with NVML, and their names. (0, []) when unknown."""
-    gpu = read_gpu_telemetry(device_index)
+# Device memory NVML charges to no process (driver reservations, clients whose usage it
+# cannot read, e.g. some Wayland GPU processes). ~0.9 GiB on a 3090 desktop: it is as
+# unavailable to Keystone as a browser's VRAM, so it counts as "other apps".
+_UNATTRIBUTED_MIN_MIB = 64
+
+# Other apps' VRAM moves (tabs, video calls, games). Launch plans use the highest
+# reading of the last OTHER_APPS_PEAK_WINDOW_S, so a plan made in a quiet second does not
+# overcommit the card when the apps grow back a moment later.
+OTHER_APPS_PEAK_WINDOW_S = 120.0
+_OTHER_APPS_HISTORY: deque[tuple[float, int]] = deque(maxlen=512)
+
+
+def reset_other_apps_history() -> None:
+    _OTHER_APPS_HISTORY.clear()
+
+
+def _record_other_apps(mib: int, now: float | None = None) -> None:
+    _OTHER_APPS_HISTORY.append((time.monotonic() if now is None else now, int(mib)))
+
+
+def recent_other_apps_peak_mib(window_s: float | None = None, now: float | None = None) -> int:
+    """Highest other-apps VRAM measured within the window (0 when nothing was measured)."""
+    now = time.monotonic() if now is None else now
+    window = OTHER_APPS_PEAK_WINDOW_S if window_s is None else float(window_s)
+    return max((m for t, m in _OTHER_APPS_HISTORY if now - t <= window), default=0)
+
+
+def gpu_other_apps_mib(device_index: int = 0, gpu: dict[str, Any] | None = None) -> tuple[int, list[str]]:
+    """VRAM held right now by everything that is not the Keystone stack: other processes
+    (browser, chat apps, compositor) plus device memory NVML charges to no process, and
+    their names. (0, []) when unknown.
+    Pass ``gpu`` (a read_gpu_telemetry() result) to reuse a reading taken this tick."""
+    if gpu is None:
+        gpu = read_gpu_telemetry(device_index)
     total = 0.0
+    all_procs = 0.0
     names: list[str] = []
     for p in gpu.get("processes") or []:
+        mb = max(0.0, float(p.get("vram_mb") or 0))
+        all_procs += mb
         try:
             cmd = Path(f"/proc/{p['pid']}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
         except OSError:
             cmd = str(p.get("name") or "")
         if any(m in cmd for m in _KEYSTONE_GPU_MARKERS):
             continue
-        mb = float(p.get("vram_mb") or 0)
         if mb > 0:
             total += mb
             names.append(f"{p.get('name') or p['pid']} {mb:.0f} MiB")
+    used_mib = float(gpu.get("used_bytes") or 0) / (1024 ** 2)
+    if gpu.get("available") and used_mib > 0:
+        unattributed = used_mib - all_procs
+        if unattributed >= _UNATTRIBUTED_MIN_MIB:
+            total += unattributed
+            names.append(f"driver/unattributed {unattributed:.0f} MiB")
+        _record_other_apps(int(total))
     return int(total), names
+
+
+def planning_other_apps_mib(device_index: int = 0) -> int:
+    """Other apps' VRAM to plan an LLM launch against: now, or their recent peak if higher."""
+    now_mib, _ = gpu_other_apps_mib(device_index)
+    return max(int(now_mib), recent_other_apps_peak_mib())
 
 
 def gpu_llm_vram_mib(device_index: int = 0) -> tuple[int, list[str]]:
@@ -177,6 +266,7 @@ def _toml_str_list(items: list[str]) -> str:
 
 
 _HELP_CACHE: dict[tuple[str, float], str] = {}
+_VERSION_CACHE: dict[tuple[str, float], str] = {}
 
 
 def llama_server_supports(llama_bin: str, token: str) -> bool:
@@ -184,13 +274,12 @@ def llama_server_supports(llama_bin: str, token: str) -> bool:
     return binary_supports(llama_bin, token)
 
 
-def binary_supports(binary: str, token: str) -> bool:
-    """True when ``<binary> --help`` mentions ``token`` (cached per resolved binary + mtime)."""
+def _binary_help_text(binary: str) -> str:
     path = shutil.which(binary) or binary
     try:
         key = (str(Path(path).resolve()), Path(path).stat().st_mtime)
     except OSError:
-        return False
+        return ""
     text = _HELP_CACHE.get(key)
     if text is None:
         try:
@@ -199,15 +288,236 @@ def binary_supports(binary: str, token: str) -> bool:
         except (OSError, subprocess.SubprocessError):
             text = ""
         _HELP_CACHE[key] = text
-    return token in text
+    return text
 
 
-def build_llama_server_command(llm: LLMConfig) -> list[str]:
-    llama_bin = (
+def _binary_version_text(binary: str) -> str:
+    path = shutil.which(binary) or binary
+    try:
+        key = (str(Path(path).resolve()), Path(path).stat().st_mtime)
+    except OSError:
+        return ""
+    ver = _VERSION_CACHE.get(key)
+    if ver is None:
+        try:
+            res = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=10)
+            raw = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            ver = raw.splitlines()[0].strip() if raw else ""
+        except (OSError, subprocess.SubprocessError):
+            ver = ""
+        _VERSION_CACHE[key] = ver
+    return ver
+
+
+def binary_supports(binary: str, token: str) -> bool:
+    """True when ``<binary> --help`` mentions ``token`` (cached per resolved binary + mtime)."""
+    return token in _binary_help_text(binary)
+
+
+def probe_llamacpp_capabilities(llama_bin: str) -> dict[str, Any]:
+    """Parse supported speculation types and performance flags from ``llama-server --help``."""
+    text = _binary_help_text(llama_bin)
+    m = re.search(r"--spec-type\s+([a-z0-9_,-]+)", text)
+    spec_types = [s.strip() for s in m.group(1).split(",") if s.strip() and s.strip() != "none"] if m else []
+    return {
+        "version": _binary_version_text(llama_bin),
+        "supported_spec_types": spec_types,
+        "cache_reuse": "--cache-reuse" in text,
+        "cache_ram": "--cache-ram" in text,
+        "draft_kv_quant": "-ctkd" in text,
+        "draft_ngl": "-ngld" in text or "--spec-draft-ngl" in text,
+        "draft_ubatch": "--spec-draft-n-ubatch" in text,
+        "fit_target": "--fit-target" in text,
+        "mtmd_batch": "--mtmd-batch-max-tokens" in text,
+        "ngram_mod_params": "--spec-ngram-mod-n-match" in text,
+    }
+
+
+def probe_ninfer_capabilities(ninfer_bin: str) -> dict[str, Any]:
+    """Parse supported speculation modes and kernel flags from ``ninfer-serve --help``."""
+    text = _binary_help_text(ninfer_bin)
+    spec_types: list[str] = []
+    for m in re.finditer(r"--spec\s+([a-z0-9_|,-]+)", text):
+        raw = m.group(1)
+        if "|" in raw:
+            spec_types = [s.strip() for s in raw.split("|") if s.strip() and s.strip() != "none"]
+            break
+    return {
+        "version": _binary_version_text(ninfer_bin),
+        "supported_spec_types": spec_types,
+        "adaptive_mtp": "--adaptive-mtp" in text,
+        "fast_prefill": "--fast-prefill-kernel" in text,
+        "prefill_cublas": "--prefill-cublas" in text,
+        "mlp_a8_decode": "--mlp-a8-decode" in text,
+        "model_suspend": "--model-suspend" in text,
+        "prefix_cache": "--prefix-cache-file" in text,
+        "expert_residency": "--expert-residency" in text,
+        "video_fps": "--video-fps" in text,
+        "ngram_table": "--ngram-table" in text,
+        "lookup_ngram": "--lookup-ngram" in text,
+        "ngram_draft_tokens": "--ngram-draft-tokens" in text,
+    }
+
+
+def _resolve_llama_bin(llm: LLMConfig) -> str:
+    return (
         resolve_binary(llm.llama_server_bin, (str(Path.home() / ".local" / "bin" / "llama-server"), "llama-server"))
         or llm.llama_server_bin
         or "llama-server"
     )
+
+
+def llamacpp_speculation(
+    llm: LLMConfig,
+    *,
+    candidate_drafts: list[str] | None = None,
+    warn: bool = False,
+) -> tuple[list[str], dict[str, Any]]:
+    """The speculation llama-server will actually run: the configured mode filtered by what
+    this binary supports. Launch, VRAM budget, prefetch and the status report all use it, so
+    they agree on the drafter (a cross-folder drafter the budget missed could OOM a
+    full-offload launch)."""
+    llama_bin = _resolve_llama_bin(llm)
+    caps = probe_llamacpp_capabilities(llama_bin)
+    bin_specs = set(caps.get("supported_spec_types") or [])
+    spec_args, spec_report = speculation_args(
+        llm.model_path,
+        getattr(llm, "speculation", "auto"),
+        int(getattr(llm, "spec_draft_n_max", 0) or 0),
+        getattr(llm, "draft_model_path", ""),
+        candidate_drafts=candidate_drafts,
+        binary_spec_types=bin_specs or None,
+    )
+    spec_t = str(spec_report.get("type") or "")
+    if spec_args and spec_t and spec_t != "none" and not llama_server_supports(llama_bin, spec_t):
+        if warn:
+            LOGGER.warning("llama-server at %s has no --spec-type %s; speculation off (update llama.cpp)",
+                           llama_bin, spec_t)
+        return [], {"mode": spec_report.get("mode", "auto"), "type": "none",
+                    "detail": f"llama-server lacks --spec-type {spec_t}"}
+    return spec_args, spec_report
+
+
+class GpuMemoryShortError(RuntimeError):
+    """An LLM launch could not get the VRAM it planned for (other apps hold it)."""
+
+
+# Below this much free VRAM no LLM engine can start (dense weights, CUDA context, KV).
+LLM_START_FLOOR_GIB = 2.0
+
+
+# ---------- GPU-memory fallback ladder ----------
+# Other apps' VRAM moves while Keystone runs, so a launch planned a minute ago can find
+# less free memory than planned. A launch that runs out of GPU memory is retried one rung
+# lower instead of failing the turn:
+#   llama.cpp  1: projector on CPU, +1 GiB --fit slack
+#              2: + no draft model, +2 GiB slack
+#   NInfer     1: MoE experts in host memory, Vision overlay, +1 GiB KV headroom
+#              2: + Vision on CPU, no speculation, embedding in host memory, +2 GiB
+# A rung holds for FIT_LEVEL_TTL_S; the next cold start after that tries the full plan
+# again. Applying LLM settings resets it.
+MAX_FIT_LEVEL = 2
+FIT_LEVEL_TTL_S = 900.0
+_FIT_LEVELS: dict[str, tuple[int, float]] = {}
+
+
+def current_fit_level(backend: str) -> int:
+    return _FIT_LEVELS.get(backend, (0, 0.0))[0]
+
+
+def fit_level_age_s(backend: str) -> float:
+    entry = _FIT_LEVELS.get(backend)
+    return time.monotonic() - entry[1] if entry else 0.0
+
+
+def set_fit_level(backend: str, level: int) -> None:
+    level = max(0, min(MAX_FIT_LEVEL, int(level)))
+    if level:
+        _FIT_LEVELS[backend] = (level, time.monotonic())
+    else:
+        _FIT_LEVELS.pop(backend, None)
+
+
+def reset_fit_levels() -> None:
+    _FIT_LEVELS.clear()
+
+
+def _resolve_fit_level(backend: str, level: int | None) -> int:
+    return current_fit_level(backend) if level is None else max(0, min(MAX_FIT_LEVEL, int(level)))
+
+
+def describe_fit_level(backend: str, level: int) -> str:
+    if level <= 0:
+        return "full GPU plan"
+    if backend == "ninfer":
+        if level == 1:
+            return "MoE experts in host memory, Vision overlay, +1 GiB headroom"
+        return "Vision on CPU, no speculation, embedding in host memory, +2 GiB headroom"
+    if level == 1:
+        return "vision projector on CPU, +1 GiB fit slack"
+    return "vision projector on CPU, no draft model, +2 GiB fit slack"
+
+
+_GPU_OOM_MARKERS = (
+    "out of memory", "out of gpu memory", "outofmemory", "cudaerrormemoryallocation",
+    "cuda_error_out_of_memory", "cudamalloc failed", "allocation on device",
+)
+
+
+def is_gpu_oom_error(text: str) -> bool:
+    """True for a CUDA / engine out-of-GPU-memory message (not host RAM exhaustion)."""
+    low = str(text or "").lower()
+    if not any(m in low for m in _GPU_OOM_MARKERS):
+        return False
+    gpu_words = ("gpu", "cuda", "device", "vram", "cudamalloc")
+    return not ("host memory" in low and not any(w in low for w in gpu_words))
+
+
+_EMBED_FIT_NOTE_LOGGED = False
+
+
+def build_llama_server_command(
+    llm: LLMConfig,
+    vram_gib: float = 24.0,
+    *,
+    candidate_drafts: list[str] | None = None,
+    level: int | None = None,
+) -> list[str]:
+    global _EMBED_FIT_NOTE_LOGGED
+    level = _resolve_fit_level("llamacpp", level)
+    llama_bin = _resolve_llama_bin(llm)
+    spec_args, spec_report = llamacpp_speculation(llm, candidate_drafts=candidate_drafts, warn=True)
+    if level >= 2 and "-md" in spec_args:
+        # The drafter's weights and KV go; n-gram drafting needs no VRAM, so it stays.
+        spec_args, spec_report = llamacpp_speculation(dataclasses.replace(llm, speculation="ngram-mod"), candidate_drafts=[])
+        if "-md" in spec_args:
+            spec_args, spec_report = [], {**spec_report, "type": "none"}
+        spec_report = {**spec_report, "draft_model": "", "detail": "draft model off (GPU memory fallback)"}
+        LOGGER.warning("llama-server GPU fallback level %d: draft model off to free VRAM (%s)", level,
+                       spec_report.get("type") or "no speculation")
+
+    # One NVML read for every fit decision below (each read is an NVML round trip).
+    other_apps_mib = planning_other_apps_mib()
+    use_cpu_mmproj = level >= 1 or llamacpp_effective_cpu_mmproj(
+        llm, vram_gib, other_apps_mib, candidate_drafts=candidate_drafts
+    )
+    usable_mib = llamacpp_usable_mib(vram_gib, other_apps_mib)
+    if use_cpu_mmproj and not llm.cpu_mmproj:
+        LOGGER.info(
+            "llama-server: offloading mmproj to CPU (--no-mmproj-offload) so main model + drafter stay on GPU within %d MiB usable VRAM",
+            usable_mib,
+        )
+    need_mib = llamacpp_needs_mib(llm, vram_gib, cpu_mmproj_override=use_cpu_mmproj, candidate_drafts=candidate_drafts)
+    fit_gpu = need_mib <= usable_mib
+    # '-ngl auto' lets llama.cpp's --fit place layers against the VRAM that is free when it
+    # actually starts (other apps move between this plan and the launch); when everything
+    # fits it changes nothing. Builds without --fit only take a layer count.
+    can_fit = llama_server_supports(llama_bin, "--fit")
+    ngl = "auto" if can_fit else "99"
+
+    batch_sz = max(256, min(8192, int(getattr(llm, "batch_size", 2048) or 2048)))
+    ubatch_sz = max(128, min(2048, int(getattr(llm, "ubatch_size", 512) or 512)))
+
     cmd = [
         llama_bin,
         "-m",
@@ -216,10 +526,14 @@ def build_llama_server_command(llm: LLMConfig) -> list[str]:
         llm.effective_llamacpp_alias(),
         "-c",
         str(int(llm.context_length)),
+        "-b",
+        str(batch_sz),
+        "-ub",
+        str(ubatch_sz),
         "-np",
         "1",
         "-ngl",
-        "99",
+        ngl,
         "-fa",
         "on",
         "-ctk",
@@ -234,21 +548,52 @@ def build_llama_server_command(llm: LLMConfig) -> list[str]:
         "--port",
         str(_port_from_url(llm.direct_url, 8081)),
     ]
+    cache_reuse = int(getattr(llm, "cache_reuse", 256) or 0)
+    if cache_reuse > 0 and llama_server_supports(llama_bin, "--cache-reuse"):
+        cmd += ["--cache-reuse", str(cache_reuse)]
+    cache_ram_mib = int(getattr(llm, "cache_ram_mib", 8192))
+    if cache_ram_mib >= 0 and llama_server_supports(llama_bin, "--cache-ram"):
+        cmd += ["--cache-ram", str(cache_ram_mib)]
     if llm.mmproj_path and Path(llm.mmproj_path).is_file():
         cmd += ["--mmproj", llm.mmproj_path]
-        if llm.cpu_mmproj:
+        if use_cpu_mmproj:
             cmd += ["--no-mmproj-offload"]
+        elif llama_server_supports(llama_bin, "--mtmd-batch-max-tokens"):
+            mtmd_toks = 2048 if (usable_mib - need_mib) >= 2560 else 1024
+            cmd += ["--mtmd-batch-max-tokens", str(mtmd_toks)]
     if llm.cpu_embed:
-        cmd += ["-ot", r"token_embd\.weight=CPU"]
-    spec_args, spec_report = speculation_args(
-        llm.model_path, getattr(llm, "speculation", "auto"), int(getattr(llm, "spec_draft_n_max", 0) or 0))
-    if spec_args and spec_report.get("type", "").startswith("draft-") and not llama_server_supports(llama_bin, spec_report["type"]):
-        LOGGER.warning("llama-server at %s has no --spec-type %s; speculation off (update llama.cpp)",
-                       llama_bin, spec_report["type"])
-        spec_args = []
+        if not can_fit:
+            cmd += ["-ot", r"token_embd\.weight=CPU"]
+        elif not _EMBED_FIT_NOTE_LOGGED:
+            # llama.cpp keeps the input embedding in host memory already, and any -ot
+            # override makes --fit abort ("tensor_buft_overrides already set by user"),
+            # which would pin every layer on the GPU however little VRAM is free.
+            _EMBED_FIT_NOTE_LOGGED = True
+            LOGGER.info("llama-server: cpu_embed needs no -ot override with --fit (input embedding stays in host memory)")
     if spec_args:
         LOGGER.info("llama-server speculation: %s (%s)", " ".join(spec_args), spec_report.get("detail", spec_report.get("mode")))
-    cmd += spec_args
+        cmd += spec_args
+        if spec_report.get("type") == "ngram-mod" and llama_server_supports(llama_bin, "--spec-ngram-mod-n-match"):
+            cmd += ["--spec-ngram-mod-n-match", "12", "--spec-ngram-mod-n-min", "4", "--spec-ngram-mod-n-max", "16"]
+        if "-md" in spec_args:
+            if fit_gpu and llama_server_supports(llama_bin, "-ngld"):
+                cmd += ["-ngld", "99"]
+            if llama_server_supports(llama_bin, "-ctkd"):
+                cmd += ["-ctkd", llm.kv_cache_type, "-ctvd", llm.kv_cache_type]
+            if llama_server_supports(llama_bin, "--spec-draft-n-ubatch"):
+                cmd += ["--spec-draft-n-ubatch", "256"]
+    if can_fit and llama_server_supports(llama_bin, "--fit-target"):
+        fit_target = LLAMACPP_FIT_MARGIN_MIB  # llama.cpp's own default margin
+        if not fit_gpu and "-md" in spec_args:
+            draft_p = str(spec_report.get("draft_model") or "")
+            try:
+                draft_mib = int((Path(draft_p).stat().st_size / (1024 ** 2)) + 512) if draft_p and Path(draft_p).is_file() else 2048
+            except OSError:
+                draft_mib = 2048
+            fit_target += draft_mib
+        fit_target += 1024 * level  # fallback rungs leave room for apps that grew mid-launch
+        if fit_target != LLAMACPP_FIT_MARGIN_MIB:
+            cmd += ["--fit-target", str(fit_target)]
     if llm.slot_save_path:
         Path(llm.slot_save_path).mkdir(parents=True, exist_ok=True)
         try:
@@ -284,14 +629,44 @@ def ninfer_can_suspend(llm: LLMConfig) -> bool:
     return inspect_ninfer(llm.ninfer_model_path).family == "qwen3"
 
 
-def build_ninfer_serve_command(llm: LLMConfig, vram_gib: float = 24.0) -> list[str]:
+def ninfer_effective_vision_residency(
+    llm: LLMConfig,
+    vram_gib: float = 24.0,
+    expert_residency: str | None = None,
+    *,
+    level: int | None = None,
+) -> str:
+    level = _resolve_fit_level("ninfer", level)
+    res = (llm.ninfer_vision_residency or "auto").strip().lower()
+    if level >= 2:
+        return "cpu"
+    if level >= 1 and res != "cpu":
+        return "overlay"
+    if res in ("resident", "overlay", "cpu"):
+        return res
+    exp_res = expert_residency if expert_residency is not None else ninfer_expert_residency(llm, vram_gib, level=level)
+    if exp_res in ("host", "disk"):
+        return "overlay"
+    fits_vis = _ninfer_weights_mib(llm) + NINFER_RUNTIME_OVERHEAD_MIB + 2048 <= ninfer_usable_mib(vram_gib)
+    return "resident" if fits_vis else "overlay"
+
+
+def _ninfer_spec_mode(llm: LLMConfig, level: int) -> str:
+    """Speculation mode for a launch: drafters hold device memory, so rung 2 drops them."""
+    return "off" if level >= 2 else llm.ninfer_spec
+
+
+def build_ninfer_serve_command(llm: LLMConfig, vram_gib: float = 24.0, *, level: int | None = None) -> list[str]:
     """ninfer-serve command line. Never passes --request-log-jsonl (prompts stay private).
 
     Every optional flag is checked against this binary's --help, so an older build keeps
-    starting (it just lacks the feature)."""
+    starting (it just lacks the feature). ``level`` is the GPU-memory fallback rung
+    (None: the current one)."""
+    level = _resolve_fit_level("ninfer", level)
     nbin = resolve_ninfer_bin(llm) or llm.ninfer_serve_bin or "ninfer-serve"
     has = lambda flag: binary_supports(nbin, flag)  # noqa: E731
     art = inspect_ninfer(llm.ninfer_model_path)
+    residency = ninfer_expert_residency(llm, vram_gib, level=level)
     cmd = [
         nbin,
         llm.ninfer_model_path,
@@ -300,10 +675,9 @@ def build_ninfer_serve_command(llm: LLMConfig, vram_gib: float = 24.0) -> list[s
         "--max-context", str(max(2048, int(llm.ninfer_context_length))),
         "--max-concurrency", "1",
         "--model-id", llm.effective_ninfer_model_id(),
-        "--kv-headroom-mib", str(max(256, int(llm.ninfer_kv_headroom_mib))),
+        "--kv-headroom-mib", str(max(256, int(llm.ninfer_kv_headroom_mib)) + 1024 * level),
         "--host-cache-mib", str(max(0, int(llm.ninfer_host_cache_mib))),
     ]
-    residency = ninfer_expert_residency(llm, vram_gib)
     if residency and has("--expert-residency"):
         cmd += ["--expert-residency", residency]
     kv_dt = (llm.ninfer_kv_dtype or "auto").strip().lower()
@@ -311,8 +685,8 @@ def build_ninfer_serve_command(llm: LLMConfig, vram_gib: float = 24.0) -> list[s
         cmd += ["--kv-dtype", kv_dt]
     if llm.ninfer_vision and (art.has("vision") or not art.readable):
         cmd.append("--vision")
-        res = (llm.ninfer_vision_residency or "overlay").strip().lower()
-        cmd += ["--vision-residency", res if res in ("resident", "overlay", "cpu") else "overlay"]
+        res = ninfer_effective_vision_residency(llm, vram_gib, expert_residency=residency, level=level)
+        cmd += ["--vision-residency", res]
         if int(llm.ninfer_vision_max_merged) >= 64:
             cmd += ["--vision-max-merged", str(min(16384, int(llm.ninfer_vision_max_merged)))]
         fps = float(llm.video_fps or 0)
@@ -321,14 +695,36 @@ def build_ninfer_serve_command(llm: LLMConfig, vram_gib: float = 24.0) -> list[s
     table = ninfer_ngram_table(llm)
     if table and has("--ngram-table"):
         cmd += ["--ngram-table", table]
+    caps = probe_ninfer_capabilities(nbin)
+    ni_specs = set(caps["supported_spec_types"]) if caps.get("supported_spec_types") else None
     spec_args, _ = ninfer_speculation_args(
-        art, llm.ninfer_spec, int(llm.ninfer_draft_tokens or 0), int(llm.ninfer_ngram_draft_tokens),
-        int(llm.ninfer_lookup_ngram), llm.ninfer_draft_model)
+        art,
+        _ninfer_spec_mode(llm, level),
+        int(llm.ninfer_draft_tokens or 0),
+        int(llm.ninfer_ngram_draft_tokens),
+        int(llm.ninfer_lookup_ngram),
+        llm.ninfer_draft_model,
+        expert_residency=residency,
+        binary_spec_types=ni_specs,
+    )
     if "--adaptive-mtp" in spec_args and not has("--adaptive-mtp"):
         spec_args = [a for a in spec_args if a != "--adaptive-mtp"]
     cmd += spec_args
-    if int(llm.ninfer_prefill_chunk or 0) > 0:
-        cmd += ["--prefill-chunk", str(int(llm.ninfer_prefill_chunk))]
+    if level >= 2 and has("--embedding-residency"):
+        cmd += ["--embedding-residency", "host"]
+    fast_prefill_kv = kv_dt in ("auto", "int8", "fp8", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8")
+    if getattr(llm, "ninfer_fast_prefill", True) and fast_prefill_kv and has("--fast-prefill-kernel"):
+        cmd.append("--fast-prefill-kernel")
+    use_cublas = bool(getattr(llm, "ninfer_prefill_cublas", True)) and has("--prefill-cublas")
+    if use_cublas:
+        cmd.append("--prefill-cublas")
+    if getattr(llm, "ninfer_mlp_a8_decode", False) and has("--mlp-a8-decode"):
+        cmd.append("--mlp-a8-decode")
+    pchunk = int(llm.ninfer_prefill_chunk or 0)
+    if pchunk > 0:
+        cmd += ["--prefill-chunk", str(pchunk)]
+    elif use_cublas and residency != "host" and has("--prefill-chunk"):
+        cmd += ["--prefill-chunk", "2048"]
     if llm.ninfer_prefix_cache_file and has("--prefix-cache-file"):
         pc = Path(llm.ninfer_prefix_cache_file).expanduser()
         pc.parent.mkdir(parents=True, exist_ok=True)
@@ -346,6 +742,7 @@ NINFER_LAUNCH_KEYS = (
     "ninfer_kv_dtype", "ninfer_vision", "ninfer_vision_residency", "ninfer_vision_max_merged",
     "ninfer_kv_headroom_mib", "ninfer_host_cache_mib", "ninfer_expert_residency", "ninfer_spec", "ninfer_draft_tokens",
     "ninfer_ngram_draft_tokens", "ninfer_lookup_ngram", "ninfer_draft_model", "ninfer_prefill_chunk",
+    "ninfer_fast_prefill", "ninfer_prefill_cublas", "ninfer_mlp_a8_decode",
     "ninfer_suspend", "ninfer_stats_port",
 )
 _NINFER_KV_DTYPES = ("auto", "bf16", "int8", "fp8", "rk8v4", "rk4v4", "rk4v4-e8", "k8v4", "nvfp4")
@@ -376,8 +773,11 @@ def apply_ninfer_settings(llm: LLMConfig, body: dict[str, Any]) -> None:
         llm.ninfer_expert_residency = r if r in ("auto", "device", "host", "disk") else "auto"
     if body.get("ninfer_vision_residency") is not None:
         r = str(body["ninfer_vision_residency"]).strip().lower()
-        llm.ninfer_vision_residency = r if r in ("resident", "overlay", "cpu") else "overlay"
-    for key in ("ninfer_vision", "ninfer_suspend", "ninfer_native_video"):
+        llm.ninfer_vision_residency = r if r in ("auto", "resident", "overlay", "cpu") else "auto"
+    for key in (
+        "ninfer_vision", "ninfer_suspend", "ninfer_native_video",
+        "ninfer_fast_prefill", "ninfer_prefill_cublas", "ninfer_mlp_a8_decode",
+    ):
         if body.get(key) is not None:
             setattr(llm, key, bool(body[key]))
     _int("ninfer_context_length", 2048, 262144)
@@ -390,14 +790,77 @@ def apply_ninfer_settings(llm: LLMConfig, body: dict[str, Any]) -> None:
     _int("ninfer_vision_max_merged", 0, 16384)
 
 
-def ninfer_speculation_report(llm: LLMConfig) -> dict[str, Any]:
+def ninfer_speculation_report(llm: LLMConfig, vram_gib: float = 24.0) -> dict[str, Any]:
     art = inspect_ninfer(llm.ninfer_model_path)
+    level = current_fit_level("ninfer")
+    residency = ninfer_expert_residency(llm, vram_gib, level=level)
+    nbin = resolve_ninfer_bin(llm)
+    caps = probe_ninfer_capabilities(nbin) if nbin else {}
+    ni_specs = set(caps["supported_spec_types"]) if caps.get("supported_spec_types") else None
     _, report = ninfer_speculation_args(
-        art, llm.ninfer_spec, int(llm.ninfer_draft_tokens or 0), int(llm.ninfer_ngram_draft_tokens),
-        int(llm.ninfer_lookup_ngram), llm.ninfer_draft_model)
-    report.update(components=list(art.components), source=art.source, engine="ninfer",
-                  expert_residency=ninfer_expert_residency(llm),
-                  ngram_table=ninfer_ngram_table(llm), suspend=ninfer_can_suspend(llm))
+        art,
+        _ninfer_spec_mode(llm, level),
+        int(llm.ninfer_draft_tokens or 0),
+        int(llm.ninfer_ngram_draft_tokens),
+        int(llm.ninfer_lookup_ngram),
+        llm.ninfer_draft_model,
+        expert_residency=residency,
+        binary_spec_types=ni_specs,
+    )
+    sup = supported_ninfer_spec_modes(
+        art,
+        expert_residency=residency,
+        binary_spec_types=ni_specs,
+        draft_model=llm.ninfer_draft_model or "",
+    )
+    report.update(
+        components=list(art.components),
+        source=art.source,
+        engine="ninfer",
+        expert_residency=residency,
+        vision_residency=ninfer_effective_vision_residency(llm, vram_gib, expert_residency=residency, level=level),
+        fit_level=level,
+        fit_fallback=describe_fit_level("ninfer", level) if level else "",
+        ngram_table=ninfer_ngram_table(llm),
+        suspend=ninfer_can_suspend(llm),
+        supported_modes=sup["supported"],
+        fast_prefill=bool(getattr(llm, "ninfer_fast_prefill", True)),
+        prefill_cublas=bool(getattr(llm, "ninfer_prefill_cublas", True)),
+    )
+    return report
+
+
+def llamacpp_speculation_report(
+    llm: LLMConfig,
+    vram_gib: float = 24.0,
+    *,
+    candidate_drafts: list[str] | None = None,
+    other_apps_mib: int | None = None,
+) -> dict[str, Any]:
+    llama_bin = _resolve_llama_bin(llm)
+    caps = probe_llamacpp_capabilities(llama_bin)
+    bin_specs = set(caps["supported_spec_types"]) if caps.get("supported_spec_types") else None
+    _, report = llamacpp_speculation(llm, candidate_drafts=candidate_drafts)
+    level = current_fit_level("llamacpp")
+    if level >= 2 and report.get("draft_model"):
+        _, report = llamacpp_speculation(dataclasses.replace(llm, speculation="ngram-mod"), candidate_drafts=[])
+        report = {**report, "draft_model": "", "detail": "draft model off (GPU memory fallback)"}
+    sup = supported_llamacpp_spec_modes(
+        llm.model_path,
+        draft_model_path=getattr(llm, "draft_model_path", ""),
+        candidate_drafts=candidate_drafts,
+        binary_spec_types=bin_specs,
+    )
+    report.update(
+        engine="llamacpp",
+        supported_modes=sup["supported"],
+        cpu_mmproj=level >= 1 or llamacpp_effective_cpu_mmproj(
+            llm, vram_gib, other_apps_mib, candidate_drafts=candidate_drafts
+        ),
+        cache_reuse=int(getattr(llm, "cache_reuse", 256) or 0),
+        fit_level=level,
+        fit_fallback=describe_fit_level("llamacpp", level) if level else "",
+    )
     return report
 
 
@@ -419,19 +882,26 @@ def _ninfer_weights_mib(llm: LLMConfig) -> float:
 
 
 def ninfer_usable_mib(vram_gib: float = 24.0, other_apps_mib: int | None = None) -> int:
-    """VRAM ninfer can really have: the card less what other apps hold now (measured)."""
+    """VRAM ninfer can really have: the card less what other apps hold (measured now, or
+    their recent peak if higher)."""
     if other_apps_mib is None:
-        other_apps_mib, _ = gpu_other_apps_mib()
+        other_apps_mib = planning_other_apps_mib()
     return int(vram_gib * 1024 - max(0, other_apps_mib) - NINFER_FIT_MARGIN_MIB)
 
 
-def ninfer_expert_residency(llm: LLMConfig, vram_gib: float = 24.0) -> str:
-    """'device' or 'host' for MoE artifacts, '' for dense ones (flag not passed)."""
+def ninfer_expert_residency(llm: LLMConfig, vram_gib: float = 24.0, *, level: int | None = None) -> str:
+    """'device' or 'host' for MoE artifacts, '' for dense ones (flag not passed).
+    A GPU-memory fallback rung moves device experts to host memory, where ninfer sizes its
+    GPU expert cache to the VRAM that is free when it starts."""
     art = inspect_ninfer(llm.ninfer_model_path)
     if not art.moe:
         return ""
     mode = (llm.ninfer_expert_residency or "auto").strip().lower()
-    if mode in ("device", "host", "disk"):
+    if mode == "disk":
+        return mode
+    if _resolve_fit_level("ninfer", level) >= 1:
+        return "host"
+    if mode in ("device", "host"):
         return mode
     fits = _ninfer_weights_mib(llm) + NINFER_RUNTIME_OVERHEAD_MIB <= ninfer_usable_mib(vram_gib)
     return "device" if fits else "host"
@@ -444,34 +914,122 @@ def fit_lease_mib(want_mib: int, vram_gib: float = 24.0, other_apps_mib: int | N
     return int(max(2048, min(int(want_mib), ninfer_usable_mib(vram_gib, other_apps_mib))))
 
 
-def ninfer_needs_mib(llm: LLMConfig, vram_gib: float = 24.0) -> int:
+def ninfer_needs_mib(llm: LLMConfig, vram_gib: float = 24.0, *, level: int | None = None) -> int:
     """Berth's needs_mib for ninfer: what the engine really needs, no arbitrary cap.
     Device experts: weights + KV/workspace (auto only picks device when that fits beside the
     apps measured on the card). Host/disk experts: a floor; ninfer sizes its GPU expert
     cache to the VRAM that is actually free."""
-    if ninfer_expert_residency(llm, vram_gib) in ("host", "disk"):
+    if ninfer_expert_residency(llm, vram_gib, level=level) in ("host", "disk"):
         return NINFER_HOST_EXPERTS_LEASE_MIB
     return int(max(2048, _ninfer_weights_mib(llm) + NINFER_RUNTIME_OVERHEAD_MIB))
 
 
-def llamacpp_needs_mib(llm: LLMConfig, vram_gib: float = 24.0) -> int:
-    """Estimate llama.cpp VRAM lease in MiB using the glimmer budget model."""
+def _llamacpp_shard_paths(model_path: str) -> list[Path]:
+    if not model_path:
+        return []
+    p = Path(model_path)
+    if not p.is_file():
+        return []
+    minfo = inspect_gguf_model(p)
+    if minfo.split_count <= 1 or not _SPLIT_SHARD_RE.search(p.name):
+        return [p]
+    base_stem = _SPLIT_SHARD_RE.sub("", p.name)
+    shards = [
+        cand for cand in sorted(p.parent.iterdir())
+        if cand.is_file() and cand.suffix.lower() == ".gguf" and _SPLIT_SHARD_RE.sub("", cand.name) == base_stem
+    ]
+    return shards or [p]
+
+
+def _llamacpp_weights_gib(model_path: str) -> float:
+    shards = _llamacpp_shard_paths(model_path)
+    if not shards:
+        return 12.0
     try:
-        w_gib = (Path(llm.model_path).stat().st_size / GIB) if (llm.model_path and Path(llm.model_path).is_file()) else 12.0
+        return sum(s.stat().st_size for s in shards) / GIB
     except OSError:
-        w_gib = 12.0
+        return 12.0
+
+
+def _active_llamacpp_draft_path(llm: LLMConfig, candidate_drafts: list[str] | None = None) -> str:
+    if llm.is_ninfer() or current_fit_level("llamacpp") >= 2:  # rung 2 launches without a drafter
+        return ""
+    _, spec_report = llamacpp_speculation(llm, candidate_drafts=candidate_drafts)
+    d_path = str(spec_report.get("draft_model") or "")
+    return d_path if d_path and Path(d_path).is_file() else ""
+
+
+LLAMACPP_FIT_MARGIN_MIB = 1024
+
+
+def llamacpp_usable_mib(vram_gib: float = 24.0, other_apps_mib: int | None = None) -> int:
+    """VRAM llama.cpp can safely allocate: card minus other apps (now, or their recent peak)
+    and driver/CUDA margin."""
+    if other_apps_mib is None:
+        other_apps_mib = planning_other_apps_mib()
+    return int(vram_gib * 1024 - max(0, other_apps_mib) - LLAMACPP_FIT_MARGIN_MIB)
+
+
+def llamacpp_effective_cpu_mmproj(
+    llm: LLMConfig,
+    vram_gib: float = 24.0,
+    other_apps_mib: int | None = None,
+    *,
+    candidate_drafts: list[str] | None = None,
+) -> bool:
+    """True when mmproj should stay on CPU (explicitly requested, or GPU mmproj exceeds usable VRAM)."""
+    if llm.cpu_mmproj:
+        return True
+    if not (llm.mmproj_path and Path(llm.mmproj_path).is_file()):
+        return False
+    need_gpu = llamacpp_needs_mib(llm, vram_gib, cpu_mmproj_override=False, candidate_drafts=candidate_drafts)
+    return need_gpu > llamacpp_usable_mib(vram_gib, other_apps_mib)
+
+
+def llamacpp_needs_mib(
+    llm: LLMConfig,
+    vram_gib: float = 24.0,
+    *,
+    cpu_mmproj_override: bool | None = None,
+    candidate_drafts: list[str] | None = None,
+) -> int:
+    """Estimate llama.cpp VRAM lease in MiB using GGUF header geometry + glimmer budget."""
+    w_gib = _llamacpp_weights_gib(llm.model_path)
     try:
         m_gib = (Path(llm.mmproj_path).stat().st_size / GIB) if (llm.mmproj_path and Path(llm.mmproj_path).is_file()) else 0.0
     except OSError:
         m_gib = 0.0
+    try:
+        draft_p = _active_llamacpp_draft_path(llm, candidate_drafts=candidate_drafts)
+        d_gib = (Path(draft_p).stat().st_size / GIB) if draft_p else 0.0
+    except OSError:
+        d_gib = 0.0
+    eff_cpu_mmproj = (
+        llamacpp_effective_cpu_mmproj(llm, vram_gib, candidate_drafts=candidate_drafts)
+        if cpu_mmproj_override is None else bool(cpu_mmproj_override)
+    )
+    minfo = inspect_gguf_model(llm.model_path) if (llm.model_path and Path(llm.model_path).is_file()) else None
+    extra_kw: dict[str, Any] = {}
+    if minfo and minfo.readable and minfo.block_count > 0:
+        extra_kw = {
+            "global_layers": minfo.global_layer_count,
+            "swa_layers": minfo.swa_layer_count,
+            "head_count_kv": minfo.head_count_kv or 2,
+            "head_dim": minfo.key_length or 128,
+            "swa_window": minfo.sliding_window,
+            "token_embd_gib": minfo.token_embd_gib if minfo.token_embd_gib > 0 else None,
+        }
     budget = estimate_glimmer_vram_gib(
         weights_gib=w_gib,
         mmproj_gib=m_gib,
         context_len=int(llm.context_length or 32768),
         kv_type=str(llm.kv_cache_type or "q8_0"),
         cpu_embed=bool(llm.cpu_embed),
-        cpu_mmproj=bool(llm.cpu_mmproj),
+        cpu_mmproj=eff_cpu_mmproj,
         card_gib=float(vram_gib or 24.0),
+        ubatch=int(getattr(llm, "ubatch_size", 512) or 512),
+        draft_gib=d_gib,
+        **extra_kw,
     )
     return int(max(2048, round(budget.peak_llm_gib * 1024)))
 
@@ -685,11 +1243,15 @@ def generate_berth_toml(config: PipelineConfig) -> str:
 
     # 1. llama.cpp engine (when a valid GGUF is configured)
     llama_bin = resolve_binary(llm.llama_server_bin, (str(Path.home() / ".local" / "bin" / "llama-server"), "llama-server"))
+    candidate_drafts = [d["path"] for d in (config.discovered_models.get("draft_gguf_items") or []) if d.get("path")]
     if llama_bin and llm.model_path and Path(llm.model_path).is_file():
-        cmd = build_llama_server_command(llm)
-        alias = llm.effective_llamacpp_alias()
         card_gib = float(config.hardware.vram_gib or 24.0)
-        w_mib = llamacpp_needs_mib(llm, card_gib)
+        cmd = build_llama_server_command(llm, card_gib, candidate_drafts=candidate_drafts)
+        alias = llm.effective_llamacpp_alias()
+        w_mib = llamacpp_needs_mib(
+            llm, card_gib, candidate_drafts=candidate_drafts,
+            cpu_mmproj_override=True if current_fit_level("llamacpp") >= 1 else None,
+        )
         lines += [
             "[[engine]]",
             f"name = {_toml_str(berth.llamacpp_engine_name)}",
@@ -700,11 +1262,13 @@ def generate_berth_toml(config: PipelineConfig) -> str:
             'priority = "foreground"',
             f"needs_mib = {fit_lease_mib(w_mib, card_gib)}",
         ]
-        # Prefetch exactly this model (+ projector), not its whole folder: a shared llm/
-        # directory full of GGUFs would otherwise evict the ComfyUI stack from page cache.
-        prefetch = [str(Path(llm.model_path))]
+        # Prefetch exactly this model (+ shards + projector + drafter), not its whole folder:
+        # a shared llm/ directory full of GGUFs would otherwise evict ComfyUI from page cache.
+        prefetch = [str(sp) for sp in _llamacpp_shard_paths(llm.model_path)] or [str(Path(llm.model_path))]
         if llm.mmproj_path and Path(llm.mmproj_path).is_file():
             prefetch.append(str(Path(llm.mmproj_path)))
+        if draft_path := _active_llamacpp_draft_path(llm, candidate_drafts=candidate_drafts):
+            prefetch.append(str(Path(draft_path)))
         lines.append(f"prefetch = [{', '.join(_toml_str(x) for x in prefetch)}]")
         if llm.slot_save_path:
             lines += [
@@ -1005,6 +1569,27 @@ class BerthClient:
             return None
         return None
 
+    # The speculation report probes the engine binary and scans model folders for drafters;
+    # the 1.5 s telemetry tick reuses it until the LLM settings or drafter list change.
+    SPEC_REPORT_TTL_S = 10.0
+
+    def _speculation_report(self, card_gib: float, candidate_drafts: list[str], other_apps_mib: int) -> dict[str, Any]:
+        llm = self.llm_config
+        key = (repr(sorted(vars(llm).items())), round(float(card_gib), 2), tuple(candidate_drafts),
+               current_fit_level("ninfer" if llm.is_ninfer() else "llamacpp"))
+        now = time.monotonic()
+        hit = getattr(self, "_spec_report_cache", None)
+        if hit is not None and hit[0] == key and now - hit[1] < self.SPEC_REPORT_TTL_S:
+            return hit[2]
+        report = (
+            ninfer_speculation_report(llm, card_gib)
+            if llm.is_ninfer()
+            else llamacpp_speculation_report(llm, card_gib, candidate_drafts=candidate_drafts,
+                                             other_apps_mib=other_apps_mib)
+        )
+        self._spec_report_cache = (key, now, report)
+        return report
+
     async def get_status(self) -> dict[str, Any]:
         hw = self.pipeline_config.hardware
         gpu = read_gpu_telemetry(default_vram_gib=float(hw.vram_gib))
@@ -1035,23 +1620,63 @@ class BerthClient:
         active_path = Path(self.llm_config.active_model_path()) if self.llm_config.active_model_path() else Path("")
         mmproj_path = (Path(self.llm_config.mmproj_path)
                        if self.llm_config.mmproj_path and not self.llm_config.is_ninfer() else Path(""))
-        w_gib = (active_path.stat().st_size / GIB) if (str(active_path) and active_path.is_file()) else 11.94
+        w_gib = (
+            _llamacpp_weights_gib(str(active_path))
+            if (str(active_path) and active_path.is_file() and not self.llm_config.is_ninfer())
+            else ((active_path.stat().st_size / GIB) if (str(active_path) and active_path.is_file()) else 11.94)
+        )
         m_gib = (mmproj_path.stat().st_size / GIB) if (str(mmproj_path) and mmproj_path.is_file()) else 0.0
         eff_card_gib = (
             float(gpu["total_gb"])
             if hw.profile == "auto" and gpu.get("available") and float(gpu.get("total_gb") or 0) > 0
             else float(hw.vram_gib)
         )
-        other_apps_mib, other_apps = gpu_other_apps_mib()
-        usable_lease_mib = ninfer_usable_mib(eff_card_gib, other_apps_mib)
+        other_apps_mib, other_apps = gpu_other_apps_mib(gpu=gpu)
+        usable_lease_mib = (
+            ninfer_usable_mib(eff_card_gib, other_apps_mib)
+            if self.llm_config.is_ninfer()
+            else llamacpp_usable_mib(eff_card_gib, other_apps_mib)
+        )
+        candidate_drafts = [
+            d["path"] for d in (self.pipeline_config.discovered_models.get("draft_gguf_items") or []) if d.get("path")
+        ]
+        spec_report = self._speculation_report(eff_card_gib, candidate_drafts, other_apps_mib)
+        draft_path = "" if self.llm_config.is_ninfer() else str(spec_report.get("draft_model") or "")
+        try:
+            d_gib = (Path(draft_path).stat().st_size / GIB) if draft_path else 0.0
+        except OSError:
+            d_gib = 0.0
+        eff_cpu_mmproj = (
+            bool(spec_report.get("cpu_mmproj", self.llm_config.cpu_mmproj))
+            if not self.llm_config.is_ninfer()
+            else self.llm_config.cpu_mmproj
+        )
+        minfo = (
+            inspect_gguf_model(active_path)
+            if (str(active_path) and active_path.is_file() and not self.llm_config.is_ninfer())
+            else None
+        )
+        extra_kw: dict[str, Any] = {}
+        if minfo and minfo.readable and minfo.block_count > 0:
+            extra_kw = {
+                "global_layers": minfo.global_layer_count,
+                "swa_layers": minfo.swa_layer_count,
+                "head_count_kv": minfo.head_count_kv or 2,
+                "head_dim": minfo.key_length or 128,
+                "swa_window": minfo.sliding_window,
+                "token_embd_gib": minfo.token_embd_gib if minfo.token_embd_gib > 0 else None,
+            }
         budget = estimate_glimmer_vram_gib(
             weights_gib=w_gib,
             mmproj_gib=m_gib,
             context_len=self.llm_config.active_context_length(),
             kv_type=self.llm_config.kv_cache_type,
             cpu_embed=self.llm_config.cpu_embed,
-            cpu_mmproj=self.llm_config.cpu_mmproj,
+            cpu_mmproj=eff_cpu_mmproj,
             card_gib=eff_card_gib,
+            ubatch=int(getattr(self.llm_config, "ubatch_size", 512) or 512),
+            draft_gib=d_gib,
+            **extra_kw,
         )
 
         return {
@@ -1061,6 +1686,7 @@ class BerthClient:
             "active_backend": self.llm_config.backend,
             "active_llm_engine": self.active_llm_engine_name(),
             "active_model": self.llm_config.active_model_id(),
+            "speculation": spec_report,
             "holder": holder,
             "leases": leases,
             "waiters": waiters,
@@ -1144,12 +1770,23 @@ class BerthClient:
             await asyncio.sleep(0.25)
 
     def build_llama_server_command(self) -> list[str]:
-        return build_llama_server_command(self.llm_config)
+        candidate_drafts = [
+            d["path"] for d in (self.pipeline_config.discovered_models.get("draft_gguf_items") or []) if d.get("path")
+        ]
+        return build_llama_server_command(
+            self.llm_config,
+            float(self.pipeline_config.hardware.vram_gib or 24.0),
+            candidate_drafts=candidate_drafts,
+        )
 
     def build_active_llm_command(self) -> list[str]:
+        vram = float(self.pipeline_config.hardware.vram_gib or 24.0)
         if self.llm_config.is_ninfer():
-            return build_ninfer_serve_command(self.llm_config, float(self.pipeline_config.hardware.vram_gib or 24.0))
-        return build_llama_server_command(self.llm_config)
+            return build_ninfer_serve_command(self.llm_config, vram)
+        candidate_drafts = [
+            d["path"] for d in (self.pipeline_config.discovered_models.get("draft_gguf_items") or []) if d.get("path")
+        ]
+        return build_llama_server_command(self.llm_config, vram, candidate_drafts=candidate_drafts)
 
     async def _is_direct_llm_healthy(self, url: str | None = None) -> bool:
         base = (url or self.llm_config.active_direct_url()).rstrip("/")
@@ -1263,13 +1900,17 @@ class BerthClient:
             LOGGER.warning("berth %s restart failed: %s", name, exc)
             return None
 
-    async def reload_llm_engine(self) -> dict[str, Any]:
+    async def reload_llm_engine(self, *, reset_fit: bool = True) -> dict[str, Any]:
         """Stop existing LLM engines, write updated berth.toml, and recycle daemon + gateway.
 
         The daemon caches engine definitions at boot, so a gateway-only restart leaves the
         old model wired up and the new one can never serve (chat spins forever). Restarting
         the daemon too makes the switch take effect live; `berth run` engines re-attach.
+        New settings start from the full GPU plan (``reset_fit``); a GPU-memory fallback
+        reloads with its rung kept.
         """
+        if reset_fit:
+            reset_fit_levels()
         await self.stop_llm()
         toml_path = write_berth_toml(self.pipeline_config)
         ok, msg = validate_berth_toml(self.config.berth_bin, toml_path)
@@ -1389,6 +2030,48 @@ class BerthClient:
             except (asyncio.CancelledError, Exception):
                 pass
 
+    async def degrade_llm_fit(self, reason: str) -> dict[str, Any] | None:
+        """The active LLM engine ran out of GPU memory: move its next launch one fallback
+        rung down and reload berth on that plan. None when already on the last rung."""
+        backend = "ninfer" if self.llm_config.is_ninfer() else "llamacpp"
+        level = current_fit_level(backend)
+        if level >= MAX_FIT_LEVEL:
+            return None
+        new_level = level + 1
+        set_fit_level(backend, new_level)
+        summary = describe_fit_level(backend, new_level)
+        LOGGER.warning(
+            "%s ran out of GPU memory (%s); relaunching on fallback level %d: %s",
+            backend, " ".join(str(reason).split())[:300], new_level, summary,
+        )
+        reload_res = await self.reload_llm_engine(reset_fit=False)
+        return {"backend": backend, "level": new_level, "summary": summary, "reload": reload_res}
+
+    async def _engine_lease_state(self, engine_name: str) -> str:
+        """The engine's Berth lease state ('active', 'parked', ...), '' when it has none (cold)."""
+        cli_status = await self.query_berth_cli_status(max_age_s=0.5)
+        if not isinstance(cli_status, dict):
+            return ""
+        for lease in cli_status.get("leases") or []:
+            eng = lease.get("engine") or lease.get("as") or lease.get("name") or ""
+            if eng == engine_name:
+                return str(lease.get("state") or "unknown")
+        return ""
+
+    async def _maybe_restore_full_fit(self, backend: str, engine_name: str, *, gateway: bool) -> None:
+        """After FIT_LEVEL_TTL_S on a fallback rung, a cold start tries the full plan again
+        (a warm or parked engine keeps the plan it is running with)."""
+        if not current_fit_level(backend) or fit_level_age_s(backend) < FIT_LEVEL_TTL_S:
+            return
+        if gateway:
+            if await self._engine_lease_state(engine_name):
+                return
+            set_fit_level(backend, 0)
+            LOGGER.info("%s: retrying the full GPU plan on this cold start", backend)
+            await self.reload_llm_engine(reset_fit=False)
+        else:
+            set_fit_level(backend, 0)
+
     async def _engine_holds_active_lease(self, engine_name: str) -> bool:
         cli_status = await self.query_berth_cli_status(max_age_s=0.5)
         if not isinstance(cli_status, dict):
@@ -1407,6 +2090,7 @@ class BerthClient:
             backend = "ninfer" if self.llm_config.is_ninfer() else "llamacpp"
 
             if await self.is_gateway_reachable():
+                await self._maybe_restore_full_fit(backend, engine_name, gateway=True)
                 if not await self._engine_holds_active_lease(engine_name):
                     self.invalidate_status_cache()
                     sess = await self._get_session()
@@ -1436,22 +2120,39 @@ class BerthClient:
             await self.park_comfyui()
             direct_url = self.llm_config.active_direct_url()
             if not await self._is_direct_llm_healthy(direct_url):
+                await self._maybe_restore_full_fit(backend, engine_name, gateway=False)
                 model_path = self.llm_config.active_model_path()
                 if not model_path or not Path(model_path).is_file():
                     raise RuntimeError(
                         f"Selected {backend} model file does not exist: {model_path!r}. "
                         "Open Folders / Model Stores to pick a valid model."
                     )
-                min_free = (
-                    min(self.config.min_free_gib_for_llm,
-                        ninfer_needs_mib(self.llm_config, float(self.pipeline_config.hardware.vram_gib or 24.0)) / 1024.0)
-                    if backend == "ninfer" else self.config.min_free_gib_for_llm
-                )
+                card_gib = float(self.pipeline_config.hardware.vram_gib or 24.0)
+                if backend == "ninfer":
+                    want_mib = ninfer_needs_mib(self.llm_config, card_gib)
+                else:
+                    want_mib = llamacpp_needs_mib(
+                        self.llm_config, card_gib,
+                        candidate_drafts=[
+                            d["path"] for d in (self.pipeline_config.discovered_models.get("draft_gguf_items") or [])
+                            if d.get("path")
+                        ],
+                        cpu_mmproj_override=True if current_fit_level(backend) >= 1 else None,
+                    )
+                min_free = min(self.config.min_free_gib_for_llm, want_mib / 1024.0)
                 vram_check = await self.wait_vram_free(min_free)
                 if not vram_check["ok"]:
-                    raise RuntimeError(
-                        f"Insufficient free VRAM for {backend}: "
-                        f"{vram_check['free_gb']:.2f} GiB free < {min_free:.2f} GiB required."
+                    # Keystone's turn takes priority over apps that grew meanwhile: start on
+                    # what is free (llama.cpp --fit and ninfer's host experts / KV pool fit
+                    # themselves; a launch that still runs short retries one rung lower).
+                    if vram_check["free_gb"] < LLM_START_FLOOR_GIB:
+                        raise GpuMemoryShortError(
+                            f"Only {vram_check['free_gb']:.2f} GiB of VRAM is free for {backend} "
+                            f"(other apps hold the rest; it needs at least {LLM_START_FLOOR_GIB:.0f} GiB)."
+                        )
+                    LOGGER.warning(
+                        "Starting %s with %.2f GiB free (planned %.2f GiB); it fits itself to what is free",
+                        backend, vram_check["free_gb"], min_free,
                     )
                 cmd = self.build_active_llm_command()
                 LOGGER.info("Starting fallback %s server: %s", backend, " ".join(cmd))

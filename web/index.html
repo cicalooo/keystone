@@ -562,6 +562,10 @@
                 <label class="field-label field-span-2">Vision Projector (mmproj GGUF)
                   <select id="sel-mmproj-model"></select>
                 </label>
+                <label class="field-label field-span-2">Draft Model (DFlash / DFlash2 / Eagle3 GGUF)
+                  <select id="sel-draft-model"></select>
+                </label>
+                <div class="field-span-2 muted" id="llamacpp-model-badges"></div>
                 <label class="field-label">Context Length
                   <input type="number" step="4096" min="4096" max="131072" id="llm-ctx-lc" />
                 </label>
@@ -570,6 +574,7 @@
                     <option value="q8_0">q8_0</option>
                     <option value="f16">f16</option>
                     <option value="q4_0">q4_0</option>
+                    <option value="iq4_nl">iq4_nl</option>
                   </select>
                 </label>
                 <label class="field-label">Thinking Strength
@@ -581,12 +586,23 @@
                   </select>
                 </label>
                 <label class="field-label">Speculative Decoding
-                  <select id="llm-spec-lc" title="auto: use the model's own MTP heads when the GGUF has them (or the filename says -mtp), otherwise off. ngram: prompt-lookup drafting, helps when the LLM rewrites a prompt it already wrote.">
-                    <option value="auto">auto (MTP when the model has it)</option>
-                    <option value="mtp">MTP (force)</option>
-                    <option value="ngram">n-gram lookup</option>
+                  <select id="llm-spec-lc" title="auto: DFlash2 / MTP / companion draft / lossless ngram-mod fallback.">
+                    <option value="auto">auto (best supported)</option>
+                    <option value="dflash2">DFlash2 (sidecar)</option>
+                    <option value="dflash">DFlash (sidecar)</option>
+                    <option value="mtp">MTP (built-in head)</option>
+                    <option value="dspark">DSpark (sidecar)</option>
+                    <option value="lilicorr">LiLiCorr (sidecar)</option>
+                    <option value="eagle3">Eagle3 (sidecar)</option>
+                    <option value="ngram-mod">n-gram lookup</option>
                     <option value="off">off</option>
                   </select>
+                </label>
+                <label class="field-label">Draft Max Tokens (0 = auto)
+                  <input type="number" min="0" max="32" step="1" id="llm-draft-max-lc" />
+                </label>
+                <label class="field-label">Prompt Cache Reuse (0 = off)
+                  <input type="number" min="0" max="4096" step="64" id="llm-cache-reuse-lc" />
                 </label>
                 <label class="field-label checkbox-row">
                   <input type="checkbox" id="llm-cpu-embed-lc" />
@@ -630,14 +646,15 @@
                   </select>
                 </label>
                 <label class="field-label">Speculative Decoding
-                  <select id="llm-spec-ni" title="auto: Qwen4 gets NInfer's own MTP + context lookup; other MTP models get adaptive MTP; DFlash2-only models get DFlash2. Modes the model lacks fall back to off.">
+                  <select id="llm-spec-ni" title="auto: Qwen4 host picks DFlash2, device picks MTP + context lookup; other models pick adaptive MTP / DFlash2 / DSpark.">
                     <option value="auto">auto (best for the model)</option>
-                    <option value="mtp">MTP</option>
-                    <option value="adaptive-mtp">adaptive MTP</option>
                     <option value="dflash2">DFlash2</option>
+                    <option value="adaptive-mtp">adaptive MTP</option>
+                    <option value="mtp">MTP</option>
                     <option value="dflash">DFlash</option>
                     <option value="dspark">DSpark</option>
                     <option value="dspine">DSpine (drafter model)</option>
+                    <option value="lookup">context lookup</option>
                     <option value="off">off</option>
                   </select>
                 </label>
@@ -647,6 +664,14 @@
                     <option value="device">GPU (device)</option>
                     <option value="host">host RAM + GPU cache</option>
                     <option value="disk">disk + GPU cache</option>
+                  </select>
+                </label>
+                <label class="field-label">Vision Residency
+                  <select id="llm-vis-res-ni" title="auto: resident when the model fits VRAM with headroom, otherwise overlay in host RAM.">
+                    <option value="auto">auto (resident if fits)</option>
+                    <option value="resident">resident (GPU)</option>
+                    <option value="overlay">overlay (host RAM)</option>
+                    <option value="cpu">cpu</option>
                   </select>
                 </label>
                 <label class="field-label">Draft Tokens (0 = auto)
@@ -665,6 +690,14 @@
                 <label class="field-label checkbox-row">
                   <input type="checkbox" id="llm-native-video-ni" />
                   Native video (NInfer decodes + samples)
+                </label>
+                <label class="field-label checkbox-row">
+                  <input type="checkbox" id="llm-fast-prefill-ni" />
+                  Fast prefill kernel (--fast-prefill-kernel)
+                </label>
+                <label class="field-label checkbox-row">
+                  <input type="checkbox" id="llm-prefill-cublas-ni" />
+                  cuBLAS wide prefill (--prefill-cublas)
                 </label>
                 <label class="field-label checkbox-row" title="Qwen3.5-family models only: a render suspends the model to RAM instead of stopping it; the next chat wakes it in ~2 s.">
                   <input type="checkbox" id="llm-suspend-ni" />

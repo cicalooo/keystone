@@ -134,6 +134,31 @@ def test_server_endpoints_and_path_traversal_blocked(tmp_path):
             )
             assert cross.status == 403
 
+            # DNS rebinding: a rebound attacker domain is same-origin to itself, so it must be
+            # stopped by Host before GET / can hand it a session token.
+            rebound = {"Host": f"evil.example:{client.port}", "Origin": f"http://evil.example:{client.port}",
+                       "Sec-Fetch-Site": "same-origin"}
+            assert (await client.get("/", headers=rebound)).status == 421
+            assert (await client.get("/api/conversations", headers={**hdrs, **rebound})).status == 421
+            r_local = await client.get("/", headers={"Host": f"localhost:{client.port}"})
+            assert r_local.status == 200
+            hdrs = {STREAM_TOKEN_HEADER: _extract_stream_token(await r_local.text())}  # new session cookie
+
+            # Launch-critical settings are never taken from a settings payload.
+            pipe.config.llm.ninfer_serve_bin = "ninfer-serve"
+            rp = await client.post("/api/settings", headers=hdrs, json={
+                "llm": {"ninfer_serve_bin": "/bin/sh", "llama_server_bin": "/bin/sh",
+                        "ninfer_model_path": "/tmp/x", "direct_url": "http://evil.example", "max_tokens": 4096},
+                "comfy": {"comfy_root": "/tmp", "extra_model_paths_file": "/tmp/x.yaml"},
+            })
+            assert rp.status == 200
+            assert pipe.config.llm.ninfer_serve_bin == "ninfer-serve"
+            assert pipe.config.llm.llama_server_bin == "llama-server"
+            assert pipe.config.llm.ninfer_model_path != "/tmp/x"
+            assert pipe.config.llm.direct_url != "http://evil.example"
+            assert pipe.config.comfy.comfy_root != "/tmp"
+            assert pipe.config.llm.max_tokens == 4096
+
             r = await client.get("/api/bootstrap", headers=hdrs)
             assert r.status == 200
             boot = await r.json()
@@ -401,6 +426,9 @@ def test_llm_switch_restarts_daemon_not_just_gateway(tmp_path):
         cfg.berth.berth_bin = str(fake)
         cfg.berth.config_file = str(tmp_path / "berth.toml")
         cfg.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        # A closed port: never reach (and send stop requests to) a live local Berth gateway.
+        cfg.berth.gateway_url = "http://127.0.0.1:9"
+        cfg.berth.comfyui_proxy_url = "http://127.0.0.1:9"
         client = BerthClient(cfg)
 
         for _ in range(25):
@@ -509,6 +537,9 @@ def test_reload_llm_engine_revives_missing_daemon_when_gateway_managed(tmp_path)
         cfg.berth.berth_bin = str(fake)
         cfg.berth.config_file = str(tmp_path / "berth.toml")
         cfg.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        # A closed port: never reach (and send stop requests to) a live local Berth gateway.
+        cfg.berth.gateway_url = "http://127.0.0.1:9"
+        cfg.berth.comfyui_proxy_url = "http://127.0.0.1:9"
         client = BerthClient(cfg)
 
         async def _run():
@@ -775,7 +806,7 @@ def test_berth_status_prefers_active_lease_over_parked_and_includes_desktop_apps
 
     client = BerthClient(cfg)
     orig_other = berth_mod.gpu_other_apps_mib
-    berth_mod.gpu_other_apps_mib = lambda device_index=0: (900, ["Discord 900 MiB"])
+    berth_mod.gpu_other_apps_mib = lambda device_index=0, gpu=None: (900, ["Discord 900 MiB"])
     try:
         client.is_gateway_reachable = AsyncMock(return_value=True)
         client.query_berth_cli_status = AsyncMock(

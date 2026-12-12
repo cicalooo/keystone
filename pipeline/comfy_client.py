@@ -257,10 +257,20 @@ class ComfyAPIClient:
             shutil.copy2(src, dest)
         return str(dest.relative_to(self.comfy_root / "input"))
 
-    async def submit_workflow(self, graph: dict[str, dict[str, Any]], submit_url: str | None = None) -> str:
+    async def submit_workflow(
+        self,
+        graph: dict[str, dict[str, Any]],
+        submit_url: str | None = None,
+        *,
+        prompt_id: str | None = None,
+    ) -> str:
+        """Queue a graph. ``prompt_id`` requeues under an existing id (a canonical UUID ComfyUI
+        minted), so the job, its UI card and live previews keep tracking it."""
         sess = await self._get_session()
         target = (submit_url or self.base_url).rstrip("/")
-        payload = {"prompt": graph, "client_id": self.client_id}
+        payload: dict[str, Any] = {"prompt": graph, "client_id": self.client_id}
+        if prompt_id:
+            payload["prompt_id"] = str(prompt_id)
         async with sess.post(f"{target}/prompt", json=payload, timeout=aiohttp.ClientTimeout(total=30)) as resp:
             data = await resp.json()
             if resp.status != 200 or "prompt_id" not in data:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -44,11 +45,13 @@ from pipeline.schemas import apply_config_patch
 from pipeline.berth import (
     NINFER_LAUNCH_KEYS,
     apply_ninfer_settings,
+    is_gpu_oom_error,
+    llamacpp_speculation_report,
     ninfer_speculation_report,
     resolve_comfy_launch_flags,
     write_berth_toml,
 )
-from pipeline.gguf_meta import speculation_args
+from pipeline.gguf_meta import LLAMACPP_SPEC_MODES, speculation_args
 from pipeline.hf_hub import inspect_repo_files, load_curated_recipes, search_models
 from pipeline.krea2_workflow import KREA2_EDIT_PROFILES, MissingEditLoraError
 from pipeline.stacks import (
@@ -269,6 +272,9 @@ class StudioServer:
         self._watchdog_task: asyncio.Task[None] | None = None
         self._comfy_unreachable_since: float | None = None
         self._job_missing_since: dict[str, float] = {}
+        # prompt_id -> GPU out-of-memory requeues so far; ids waiting to be requeued
+        self._comfy_oom_retries: dict[str, int] = {}
+        self._comfy_requeue_pending: set[str] = set()
         self._unlock_failures: dict[str, list[float]] = {}
         self.downloads = DownloadManager(
             pipeline=pipeline,
@@ -596,6 +602,7 @@ class StudioServer:
 
         elif ev_type == "execution_success":
             pid = str(data.get("prompt_id") or prompt_id or "")
+            self._comfy_oom_retries.pop(pid, None)
             if pid:
                 try:
                     job = self.store.get_job_by_prompt_id(pid)
@@ -631,6 +638,29 @@ class StudioServer:
             is_cancel = ev_type == "execution_interrupted"
             err = "Stopped by user" if is_cancel else str(data.get("exception_message") or ev_type)
             status = "cancelled" if is_cancel else "error"
+            if pid and not is_cancel and self._is_comfy_gpu_oom(data):
+                attempt = self._comfy_oom_retries.get(pid, 0) + 1
+                if attempt <= self.COMFY_OOM_RETRIES:
+                    self._comfy_oom_retries[pid] = attempt
+                    self._comfy_requeue_pending.add(pid)
+                    LOGGER.warning(
+                        "[comfy] [%s] Out of GPU memory; queueing it again (%d/%d) once other apps' VRAM settles",
+                        pid[:8], attempt, self.COMFY_OOM_RETRIES,
+                    )
+                    self._job_timing.pop(pid, None)
+                    self._job_missing_since.pop(pid, None)
+                    # Back to "queued" now, so a Stop pressed during the wait cancels it.
+                    try:
+                        job = self.store.update_job_by_prompt_id(pid, status="queued", step=0)
+                    except VaultLockedError:
+                        job = None
+                    if job:
+                        await self.broadcast({"type": "job_progress", "prompt_id": pid, "job": job})
+                    t = asyncio.create_task(self._requeue_comfy_after_oom(pid, attempt))
+                    self._bg_tasks.add(t)
+                    t.add_done_callback(self._bg_tasks.discard)
+                    return
+            self._comfy_oom_retries.pop(pid, None)
             if pid:
                 self._job_timing.pop(pid, None)
                 LOGGER.warning("[comfy] [%s] %s", pid[:8], status.upper())
@@ -641,6 +671,48 @@ class StudioServer:
                 await self.pipeline.comfy.delete_history(pid)
                 out_type = "job_cancelled" if is_cancel else "job_error"
                 await self.broadcast({"type": out_type, "prompt_id": pid, "job": job, "error": err})
+
+    # A render that runs out of GPU memory (other apps grew mid-render) is queued again
+    # under the same prompt id: ComfyUI already unloaded its models, reuses the outputs of
+    # the nodes that finished, and DynamicVRAM re-plans against what is free now.
+    COMFY_OOM_RETRIES = 2
+    COMFY_OOM_RETRY_DELAY_S = 3.0
+
+    @staticmethod
+    def _is_comfy_gpu_oom(data: dict[str, Any]) -> bool:
+        if "outofmemory" in str(data.get("exception_type") or "").lower().replace("_", ""):
+            return True
+        return is_gpu_oom_error(str(data.get("exception_message") or ""))
+
+    async def _requeue_comfy_after_oom(self, pid: str, attempt: int) -> None:
+        try:
+            await self.pipeline.comfy.delete_history(pid)
+            await asyncio.sleep(self.COMFY_OOM_RETRY_DELAY_S * attempt)
+            try:
+                job = self.store.get_job_by_prompt_id(pid)
+            except VaultLockedError:
+                job = None
+            if not job or job.get("status") != "queued":  # stopped by the user meanwhile
+                self._comfy_oom_retries.pop(pid, None)
+                return
+            graph = job.get("workflow")
+            if not isinstance(graph, dict) or not graph:
+                raise RuntimeError("the job has no stored workflow")
+            await self.pipeline.requeue_workflow(graph, prompt_id=pid)
+            self._job_missing_since.pop(pid, None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._comfy_oom_retries.pop(pid, None)
+            err = f"Out of GPU memory, and queueing the render again failed: {exc}"
+            LOGGER.warning("[comfy] [%s] %s", pid[:8], err)
+            try:
+                job = self.store.update_job_by_prompt_id(pid, status="error", error=err, finished_at=time.time())
+            except VaultLockedError:
+                job = None
+            await self.broadcast({"type": "job_error", "prompt_id": pid, "job": job, "error": err})
+        finally:
+            self._comfy_requeue_pending.discard(pid)
 
     def _after_render_prefetch(self) -> None:
         """A finished render is usually followed by a chat turn: warm the GGUF now."""
@@ -751,7 +823,7 @@ class StudioServer:
                     in_queue.add(str(item[1]))
         for job in active:
             pid = str(job["prompt_id"])
-            if pid in in_queue:
+            if pid in in_queue or pid in self._comfy_requeue_pending:
                 self._job_missing_since.pop(pid, None)
                 timing = self._job_timing.get(pid)
                 if job.get("status") == "running" and timing:
@@ -2253,7 +2325,7 @@ class StudioServer:
         if deny := self._check_stream_access(request, require_unlocked=False):
             return deny
         cfg = self.pipeline.config
-        discovered = self.pipeline.refresh_models()
+        discovered = await asyncio.to_thread(self.pipeline.refresh_models)
         cfg.comfy.default_unet = _pick_existing(
             cfg.comfy.default_unet, discovered["all_unets"] or discovered["h3_unets"], "h3"
         )
@@ -2904,7 +2976,7 @@ class StudioServer:
                 if str(d).strip() and Path(str(d)).expanduser().is_dir()
             ]
 
-        discovered = self.pipeline.refresh_models()
+        discovered = await asyncio.to_thread(self.pipeline.refresh_models)
         yaml_path = self.pipeline.sync_extra_model_paths()
         self.pipeline.save_config()
 
@@ -2945,8 +3017,9 @@ class StudioServer:
                 return web.json_response({"error": "Pick a .ninfer model for the NInfer engine."}, status=400)
         # Settings that only shape the chat request (applied per message) vs. settings baked
         # into the engine command line (need the engine restarted).
-        launch_keys = ("backend", "model_path", "mmproj_path", "model_alias", "kv_cache_type", "context_length",
+        launch_keys = ("backend", "model_path", "mmproj_path", "draft_model_path", "model_alias", "kv_cache_type", "context_length",
                        "cpu_embed", "cpu_mmproj", "video_fps", "speculation", "spec_draft_n_max",
+                       "cache_reuse", "batch_size", "ubatch_size", "cache_ram_mib",
                        *NINFER_LAUNCH_KEYS)
         before = {k: getattr(llm, k, None) for k in launch_keys}
         llm.backend = backend
@@ -2955,6 +3028,7 @@ class StudioServer:
         for key in (
             "model_path",
             "mmproj_path",
+            "draft_model_path",
             "model_alias",
             "kv_cache_type",
             "reasoning_strength",
@@ -2964,6 +3038,14 @@ class StudioServer:
         for key in ("context_length", "max_tokens"):
             if key in body and body[key] is not None:
                 setattr(llm, key, int(body[key]))
+        for key, lo, hi in (
+            ("cache_reuse", 0, 4096),
+            ("batch_size", 256, 8192),
+            ("ubatch_size", 128, 2048),
+            ("cache_ram_mib", -1, 32768),
+        ):
+            if key in body and body[key] is not None:
+                setattr(llm, key, max(lo, min(hi, int(body[key]))))
         for key in ("cpu_embed", "cpu_mmproj"):
             if key in body and body[key] is not None:
                 setattr(llm, key, bool(body[key]))
@@ -2971,14 +3053,14 @@ class StudioServer:
             llm.video_fps = float(body["video_fps"])
         if body.get("speculation") is not None:
             spec = str(body["speculation"]).strip().lower()
-            llm.speculation = spec if spec in ("auto", "mtp", "ngram", "off") else "auto"
+            llm.speculation = spec if spec in LLAMACPP_SPEC_MODES else "auto"
         if body.get("spec_draft_n_max") is not None:
-            llm.spec_draft_n_max = max(0, min(8, int(body["spec_draft_n_max"])))
+            llm.spec_draft_n_max = max(0, min(32, int(body["spec_draft_n_max"])))
 
         if body.get("model_path") and not body.get("model_alias"):
             llm.model_alias = Path(llm.model_path).stem.lower().replace(" ", "-")
 
-        self.pipeline.refresh_models()
+        await asyncio.to_thread(self.pipeline.refresh_models)
         self.pipeline.save_config()
         berth = self.pipeline.berth
         changed = sorted(k for k in launch_keys if getattr(llm, k, None) != before[k])
@@ -3014,6 +3096,10 @@ class StudioServer:
                     "start_stack.sh, then chat. No background load was started."
                 )
         LOGGER.info("[llm] Settings applied (%s)", ", ".join(changed) if changed else "per-request only")
+        candidate_drafts = [
+            d["path"] for d in (self.pipeline.config.discovered_models.get("draft_gguf_items") or []) if d.get("path")
+        ]
+        card_gib = float(self.pipeline.config.hardware.vram_gib or 24.0)
         return web.json_response(
             {
                 "ok": ok,
@@ -3021,8 +3107,8 @@ class StudioServer:
                 "model_ready": model_ready,
                 "note": note,
                 "speculation": (
-                    ninfer_speculation_report(llm) if llm.is_ninfer()
-                    else speculation_args(llm.model_path, llm.speculation, int(llm.spec_draft_n_max or 0))[1]
+                    ninfer_speculation_report(llm, card_gib) if llm.is_ninfer()
+                    else llamacpp_speculation_report(llm, card_gib, candidate_drafts=candidate_drafts)
                 ),
                 "config": self.pipeline.config.to_dict(),
                 "discovered_models": self.pipeline.config.discovered_models,
@@ -3050,6 +3136,45 @@ class StudioServer:
         return ws
 
 
+_LOOPBACK_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
+
+
+def _split_host_header(host: str) -> str:
+    """Hostname part of a Host header (port and IPv6 brackets removed), lowercased."""
+    raw = (host or "").strip().lower()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end > 0 else raw
+    if raw.count(":") == 1:
+        raw = raw.rsplit(":", 1)[0]
+    return raw.rstrip(".")
+
+
+def host_header_allowed(host: str | None, configured_host: str = "127.0.0.1") -> bool:
+    """DNS-rebinding guard. A page on attacker.example whose DNS is re-pointed at 127.0.0.1
+    is same-origin to itself, so Origin / Sec-Fetch-Site checks pass and GET / would hand it
+    a session token; its Host header still names the attacker's domain. Accept loopback
+    names, IP literals (cannot be rebound), the configured bind host, and any extra names in
+    KEYSTONE_ALLOWED_HOSTS (comma separated). No Host header = not a browser: allowed."""
+    if host is None:
+        return True
+    name = _split_host_header(host)
+    if not name:
+        return False
+    if name in _LOOPBACK_HOSTNAMES:
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    allowed = {_split_host_header(configured_host)}
+    allowed.update(
+        _split_host_header(h) for h in os.environ.get("KEYSTONE_ALLOWED_HOSTS", "").split(",") if h.strip()
+    )
+    return name in allowed
+
+
 def create_app(
     pipeline: KeystonePipeline | None = None,
     store: StudioStore | None = None,
@@ -3060,7 +3185,15 @@ def create_app(
     srv = StudioServer(pipe, st)
     pipe.subscribe_events(srv.on_comfy_event)
 
-    app = web.Application(client_max_size=512 * 1024 * 1024)
+    @web.middleware
+    async def host_guard(request: web.Request, handler):
+        if not host_header_allowed(request.headers.get("Host"), str(pipe.config.host or "127.0.0.1")):
+            LOGGER.warning("[security] Rejected request with Host %r (DNS-rebinding guard; "
+                           "add trusted names to KEYSTONE_ALLOWED_HOSTS)", request.headers.get("Host"))
+            return web.json_response({"error": "Host not allowed"}, status=421)
+        return await handler(request)
+
+    app = web.Application(client_max_size=512 * 1024 * 1024, middlewares=[host_guard])
     app["studio_server"] = srv
     app["pipeline"] = pipe
     app["store"] = st

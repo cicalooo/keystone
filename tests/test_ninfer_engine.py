@@ -22,13 +22,15 @@ from pipeline.ninfer_meta import (  # noqa: E402
     find_ngram_table,
     inspect_ninfer,
     ninfer_speculation_args,
+    supported_ninfer_spec_modes,
 )
 from pipeline.vision_llm import VisionLLMClient, conversation_cache_key  # noqa: E402
 
 _ALL_FLAGS = (
-    "--spec --draft-tokens --adaptive-mtp --ngram-draft-tokens --lookup-ngram --draft-min-p --lm-head-draft "
-    "--ngram-table --vision --vision-residency --vision-max-merged --video-fps --prefix-cache-file "
-    "--model-suspend --prefill-chunk --stats-port --kv-dtype --host-cache-mib"
+    "--spec none|mtp|dflash|dflash2|dspark|dspine --draft-tokens --adaptive-mtp --ngram-draft-tokens --lookup-ngram "
+    "--draft-min-p --lm-head-draft --ngram-table --vision --vision-residency --vision-max-merged --video-fps "
+    "--prefix-cache-file --model-suspend --prefill-chunk --stats-port --kv-dtype --host-cache-mib "
+    "--fast-prefill-kernel --prefill-cublas --mlp-a8-decode"
 )
 
 
@@ -97,10 +99,18 @@ def test_ninfer_speculation_modes(tmp_path):
     assert ninfer_speculation_args(q4, "dflash2")[0] == ["--spec", "dflash2", "--draft-tokens", "4", "--draft-min-p", "0.7"]
     assert "--ngram-draft-tokens" not in ninfer_speculation_args(q4, "dflash2", ngram_draft_tokens=8)[0]
     assert ninfer_speculation_args(q4, "auto", concurrency=4)[0][:2] == ["--spec", "mtp"]
+    assert ninfer_speculation_args(q4, "auto", expert_residency="host")[1]["type"] == "auto (DFlash2 ×4)"
+    assert ninfer_speculation_args(q4, "lookup")[0] == ["--lookup-ngram", "8"]
     assert ninfer_speculation_args(q4, "off")[0] == ["--spec", "none"]
     args, rep = ninfer_speculation_args(q4, "dspark")
     assert args == [] and "no dspark" in rep["detail"]
     assert ninfer_speculation_args(q4, "dspine")[0] == []  # no drafter given
+
+    sup = supported_ninfer_spec_modes(q4, expert_residency="host")
+    by_m = {m["mode"]: m for m in sup["supported"]}
+    assert by_m["dflash2"]["available"] and by_m["dflash2"]["recommended"]
+    assert by_m["mtp"]["available"] and not by_m["dspark"]["available"]
+    assert by_m["auto"]["label"] == "auto (DFlash2 ×4)"
 
     args, _ = ninfer_speculation_args(q35, "auto")
     assert args[:4] == ["--spec", "mtp", "--draft-tokens", "4"] and "--adaptive-mtp" in args
@@ -109,6 +119,17 @@ def test_ninfer_speculation_modes(tmp_path):
 
 
 def test_ninfer_command_flag_detection_and_berth_toml(tmp_path):
+    # Residency/lease decisions read live NVML; pin a typical desktop so the test does not
+    # depend on what else holds VRAM on the machine running it.
+    orig_other = berth_mod.gpu_other_apps_mib
+    berth_mod.gpu_other_apps_mib = lambda device_index=0, gpu=None: (900, ["Discord 900 MiB"])
+    try:
+        _ninfer_command_flag_detection_and_berth_toml(tmp_path)
+    finally:
+        berth_mod.gpu_other_apps_mib = orig_other
+
+
+def _ninfer_command_flag_detection_and_berth_toml(tmp_path):
     model, table = _qwen4_model(tmp_path), _qwen4_table(tmp_path)
     llm = LLMConfig(backend="ninfer", ninfer_serve_bin=str(_fake_serve(tmp_path)), ninfer_model_path=str(model),
                     ninfer_prefix_cache_file=str(tmp_path / "cache" / "prefix.cache"), video_fps=3.0)
@@ -122,18 +143,21 @@ def test_ninfer_command_flag_detection_and_berth_toml(tmp_path):
     assert "--request-log-jsonl" not in cmd
     assert (tmp_path / "cache").is_dir()
 
-    # Qwen3.5-family: adaptive MTP + suspend; an old binary without the flags drops them.
+    # Qwen3.5-family: adaptive MTP + suspend + speed kernels; an old binary without the flags drops them.
     llm.ninfer_model_path = str(_qwen35_model(tmp_path))
     llm.ninfer_model_id = ""
     cmd = build_ninfer_serve_command(llm)
     assert "--model-suspend" in cmd and "--adaptive-mtp" in cmd
+    assert "--fast-prefill-kernel" in cmd and "--prefill-cublas" in cmd
+    assert cmd[cmd.index("--vision-residency") + 1] == "resident"
+    assert cmd[cmd.index("--prefill-chunk") + 1] == "2048"
     old_dir = tmp_path / "old"
     old_dir.mkdir()
     berth_mod._HELP_CACHE.clear()
     llm.ninfer_serve_bin = str(_fake_serve(old_dir, "--spec --draft-tokens --vision"))
     cmd = build_ninfer_serve_command(llm)
     assert "--model-suspend" not in cmd and "--adaptive-mtp" not in cmd and "--video-fps" not in cmd
-    assert "--prefix-cache-file" not in cmd
+    assert "--prefix-cache-file" not in cmd and "--fast-prefill-kernel" not in cmd and "--prefill-cublas" not in cmd
 
     # Berth entry: ninfer type, park hook = suspend/resume for suspendable models.
     berth_mod._HELP_CACHE.clear()
@@ -248,7 +272,7 @@ def test_ninfer_expert_residency_and_lease_fit_the_card(tmp_path):
     from pipeline.berth import ninfer_expert_residency, ninfer_needs_mib, ninfer_usable_mib
 
     orig_other = berth_mod.gpu_other_apps_mib
-    berth_mod.gpu_other_apps_mib = lambda device_index=0: (1707, ["Discord 791 MiB"])  # measured desktop
+    berth_mod.gpu_other_apps_mib = lambda device_index=0, gpu=None: (1707, ["Discord 791 MiB"])  # measured desktop
     try:
         _residency_checks(tmp_path, ninfer_expert_residency, ninfer_needs_mib, ninfer_usable_mib)
     finally:

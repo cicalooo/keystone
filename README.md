@@ -72,7 +72,7 @@ cd keystone
 <details>
 <summary>Optional build overrides &amp; manual <code>config.json</code> setup</summary>
 
-`scripts/setup_venv.sh` picks CUDA 13.0 (`https://download.pytorch.org/whl/cu130`) on NVIDIA driver R580+ (required for Comfy Kitchen sparse/INT8 kernels) and CUDA 12.8 otherwise and pinned ComfyUI commit `7c78b5641`. Override `TORCH_INDEX_URL`, `COMFYUI_REF`, `PYTHON_BIN`, or pass `--skip-torch` / `--skip-comfyui`:
+`scripts/setup_venv.sh` picks CUDA 13.0 (`https://download.pytorch.org/whl/cu130`) on NVIDIA driver R580+ (required for Comfy Kitchen sparse/INT8 kernels) and CUDA 12.8 otherwise and pinned ComfyUI commit `9e5ee7619` (v0.48.0+, includes the P-H3 Image text-encoder fix that the v0.48.0–v0.48.2 tags lack). Override `TORCH_INDEX_URL`, `COMFYUI_REF`, `PYTHON_BIN`, or pass `--skip-torch` / `--skip-comfyui`:
 
 ```bash
 TORCH_INDEX_URL=https://download.pytorch.org/whl/cu130 ./scripts/setup_venv.sh
@@ -166,6 +166,8 @@ curl -fsSL https://github.com/cicalooo/ninfer-linux/releases/latest/download/ins
 - **No live previews**: Enable **Settings → Live Preview → Enable KeystoneLivePreview** with a decoder in `vae_approx/` for MiniMax H3, or **Krea 2 ComfyUI Native Live Preview** (`--preview-method`) + ComfyUI restart for Krea 2.
 - **LLM is slow or ignores MTP**: The apply status shows the speculation mode in use. For llama.cpp, `--spec-type draft-mtp` needs a recent build (`./scripts/update_llama_cpp.sh`); for NInfer, modes the artifact lacks fall back to off.
 - **NInfer will not start**: Check `ninfer-serve --version`, that the Qwen4 n-gram table is next to the model, and the Keystone log. A cold load of a 20+ GiB artifact takes a minute or more; chat waits for it.
+- **Other apps using VRAM (browser, Discord, games)**: Keystone plans LLM launches against the most VRAM those apps used in the last 2 minutes (NVML), including memory the driver charges to no process. llama.cpp starts with `-ngl auto`, so `--fit` places layers against the VRAM that is free at the moment it starts. If a launch still runs out of GPU memory, Keystone relaunches one fallback level lower instead of failing the chat: level 1 moves the llama.cpp vision projector, or NInfer's MoE experts and Vision tower, off the GPU; level 2 also drops the draft model (NInfer: speculation and Vision on CPU). The Berth tab shows **GPU Memory Fallback** while a level is active. A cold start 15 minutes later tries the full plan again, and so does applying LLM settings. A render that runs out of GPU memory is queued again automatically (up to 2 times). ComfyUI reuses the finished nodes and its DynamicVRAM re-plans against the free VRAM.
+- **`Host not allowed` (HTTP 421)**: The Studio answers only to `localhost` and IP addresses (DNS-rebinding guard). To open it through a hostname (for example on your LAN), start it with `KEYSTONE_ALLOWED_HOSTS=studio.lan` (comma-separated).
 - **High System RAM on H3 ↔ Krea 2 switches**: Check **Settings → ComfyUI & Memory → RAM Safety Profile** (`conservative` uses `--cache-none`).
 
 </details>

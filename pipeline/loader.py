@@ -95,9 +95,22 @@ class KeystonePipeline:
 
     def llm_weight_files(self) -> list[Path]:
         out: list[Path] = []
-        for raw in (self.config.llm.active_model_path(), self.config.llm.mmproj_path):
+        candidates: list[str] = [self.config.llm.active_model_path(), self.config.llm.mmproj_path]
+        if not self.config.llm.is_ninfer():
+            from .berth import _active_llamacpp_draft_path, _llamacpp_shard_paths
+
+            candidates = [str(sp) for sp in _llamacpp_shard_paths(self.config.llm.model_path)] + candidates
+            draft_pool = [
+                d["path"] for d in (self.config.discovered_models.get("draft_gguf_items") or []) if d.get("path")
+            ]
+            # Warm exactly the drafter llama-server will load (none when this build can't run it).
+            if draft := _active_llamacpp_draft_path(self.config.llm, candidate_drafts=draft_pool):
+                candidates.append(draft)
+        for raw in candidates:
             if raw and Path(raw).is_file():
-                out.append(Path(raw))
+                p = Path(raw)
+                if p not in out:
+                    out.append(p)
         return out
 
     def _prefetch(self, paths: list[Path], label: str) -> None:
@@ -306,6 +319,15 @@ class KeystonePipeline:
         stack = get_stack(self.stacks, stack_id) or get_active_stack(self.config, self.stacks, modality="image")
         return build_h3_image_workflow(req, self.config, stack=stack)
 
+    async def requeue_workflow(self, graph: dict[str, dict[str, Any]], *, prompt_id: str) -> str:
+        """Queue an already-built graph again under its prompt id (after a GPU out-of-memory
+        error). ComfyUI reuses the cached outputs of the nodes that had finished."""
+        turn = await self.berth.acquire_comfy_turn()
+        if not self.comfy._ws_connected:
+            await self.comfy.ensure_ws_connected(timeout_s=3.0)
+        submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
+        return await self.comfy.submit_workflow(graph, submit_url=submit_url, prompt_id=prompt_id)
+
     async def create_h3_image(
         self,
         req: H3ImageGenerationRequest,
@@ -391,6 +413,13 @@ class KeystonePipeline:
                 "other_apps": berth_status.get("other_apps", []),
                 "usable_lease_mib": berth_status.get("usable_lease_mib", 0),
                 "glimmer_budget": berth_status["glimmer_budget"],
+                # The Berth tab shows the active speculation type; send the summary, not the
+                # per-mode table (this payload is broadcast every 1.5 s).
+                "speculation": {
+                    k: (berth_status.get("speculation") or {}).get(k)
+                    for k in ("mode", "type", "detail", "draft_model", "draft_n_max", "fit_level", "fit_fallback")
+                    if (berth_status.get("speculation") or {}).get(k) is not None
+                },
             },
             "comfy": {
                 "ws_connected": self.comfy._ws_connected,

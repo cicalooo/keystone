@@ -4492,7 +4492,10 @@ async function renderBerthTab() {
       <h4>LLM VRAM Headroom</h4>
       <div class="kv-row"><span>Quant File Size</span><strong>${g.quant_gib ?? "--"} GiB</strong></div>
       <div class="kv-row"><span>GPU Weights (CPU embed)</span><strong>${g.gpu_weights_gib ?? "--"} GiB</strong></div>
-      <div class="kv-row"><span>Vision Tower (mmproj Q8_0)</span><strong>${g.mmproj_gib ?? "--"} GiB</strong></div>
+      <div class="kv-row"><span>Vision Tower (mmproj)</span><strong>${g.mmproj_gib ?? "--"} GiB</strong></div>
+      ${g.draft_gib ? `<div class="kv-row"><span>Draft Model (Speculative)</span><strong>${g.draft_gib} GiB</strong></div>` : ""}
+      ${b.speculation?.type && b.speculation.type !== "none" ? `<div class="kv-row"><span>Active Speculation</span><strong>${escapeHtml(b.speculation.type)}</strong></div>` : ""}
+      ${b.speculation?.fit_level ? `<div class="kv-row" title="The last launch ran out of GPU memory (other apps held VRAM), so it relaunched with less on the GPU. The full plan returns on a cold start 15 minutes later, or when LLM settings are applied."><span>GPU Memory Fallback</span><strong style="color:var(--amber)">Level ${Number(b.speculation.fit_level)}: ${escapeHtml(b.speculation.fit_fallback || "")}</strong></div>` : ""}
       <div class="kv-row"><span>${Math.round(ctxLen / 1024)}K ${escapeHtml(kvType)} KV + SWA + Compute</span><strong>${((g.kv_global_gib || 0) + (g.swa_ring_gib || 0) + (g.compute_gib || 0)).toFixed(2)} GiB</strong></div>
       <div class="kv-row"><span>Peak LLM VRAM</span><strong>${g.peak_llm_gib ?? "--"} / ${g.card_gib ?? getEffectiveVramGib()} GiB</strong></div>
       <div class="kv-row"><span>Berth Handoff Headroom</span><strong style="color:var(--green)">${g.headroom_gib ?? "--"} GiB free</strong></div>
@@ -5980,6 +5983,28 @@ function renderDirList(elId, dirs, kind) {
   });
 }
 
+function _appendGroupedOptions(sel, items, makeLabel) {
+  const list = items || [];
+  const groups = new Map();
+  list.forEach((it) => {
+    const g = it.group || "Root";
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(it);
+  });
+  const useGroups = groups.size > 1 || (groups.size === 1 && !groups.has("Root"));
+  for (const [gname, entries] of groups.entries()) {
+    const parent = useGroups ? document.createElement("optgroup") : sel;
+    if (useGroups) parent.label = gname;
+    entries.forEach((it) => {
+      const opt = document.createElement("option");
+      opt.value = it.path;
+      opt.textContent = makeLabel(it);
+      parent.appendChild(opt);
+    });
+    if (useGroups) sel.appendChild(parent);
+  }
+}
+
 function fillSelectWithItems(selId, items, currentPath, allowNoneLabel = "") {
   const sel = $(selId);
   if (!sel) return;
@@ -5990,13 +6015,11 @@ function fillSelectWithItems(selId, items, currentPath, allowNoneLabel = "") {
     opt.textContent = allowNoneLabel;
     sel.appendChild(opt);
   }
-  (items || []).forEach((it) => {
-    const opt = document.createElement("option");
-    opt.value = it.path;
-    const vis = it.has_vision ? " · vision" : "";
-    const mtp = it.mtp ? " · MTP" : "";
-    opt.textContent = `${it.name} (${it.size_gib} GiB${vis}${mtp})`;
-    sel.appendChild(opt);
+  _appendGroupedOptions(sel, items, (it) => {
+    const tags = Array.isArray(it.badges) && it.badges.length
+      ? ` · ${it.badges.join(" · ")}`
+      : `${it.has_vision ? " · vision" : ""}${it.mtp ? " · MTP" : ""}${it.dflash ? " · DFlash" : ""}${it.spec_type ? ` · ${it.spec_type.replace(/^draft-/, "").toUpperCase()}` : ""}`;
+    return `${it.name} (${it.size_gib} GiB${tags})`;
   });
   if (currentPath && ![...sel.options].some((o) => o.value === currentPath)) {
     const opt = document.createElement("option");
@@ -6034,12 +6057,9 @@ function fillNinferSelect(selId, items, currentPath, noneLabel = "") {
     o.textContent = noneLabel;
     sel.appendChild(o);
   }
-  (items || []).forEach((it) => {
-    const o = document.createElement("option");
-    o.value = it.path;
+  _appendGroupedOptions(sel, items, (it) => {
     const tags = (it.badges || []).length ? ` · ${it.badges.join(" · ")}` : "";
-    o.textContent = `${it.name} (${it.size_gib} GiB${tags})`;
-    sel.appendChild(o);
+    return `${it.name} (${it.size_gib} GiB${tags})`;
   });
   if (currentPath && ![...sel.options].some((o) => o.value === currentPath)) {
     const o = document.createElement("option");
@@ -6050,17 +6070,62 @@ function fillNinferSelect(selId, items, currentPath, noneLabel = "") {
   sel.value = currentPath || (sel.options[0]?.value || "");
 }
 
+function syncSpecSelectOptions(selId, supportedModes) {
+  const sel = $(selId);
+  if (!sel || !Array.isArray(supportedModes) || !supportedModes.length) return;
+  const byMode = new Map(supportedModes.map((m) => [m.mode, m]));
+  [...sel.options].forEach((opt) => {
+    if (!opt.dataset.baseLabel) opt.dataset.baseLabel = opt.textContent;
+    const info = byMode.get(opt.value);
+    if (!info) return;
+    if (opt.value === "auto") {
+      opt.textContent = info.label || opt.dataset.baseLabel;
+      opt.disabled = false;
+      opt.title = info.reason || "";
+      return;
+    }
+    const alwaysOn = opt.value === "off" || opt.value === "ngram-mod" || opt.value === "lookup";
+    opt.disabled = !alwaysOn && !info.available;
+    opt.title = info.reason || "";
+    opt.textContent = opt.disabled
+      ? `${opt.dataset.baseLabel} (unavailable)`
+      : (info.recommended ? `${opt.dataset.baseLabel} ★` : opt.dataset.baseLabel);
+  });
+}
+
+function updateLlamacppBadges() {
+  const el = $("llamacpp-model-badges");
+  const items = state.bootstrap?.config?.discovered_models?.llm_gguf_items || [];
+  const it = items.find((x) => x.path === $("sel-gguf-model")?.value);
+  if (!it) {
+    if (el) el.textContent = items.length ? "" : "No .gguf models found in the LLM folders.";
+    return;
+  }
+  syncSpecSelectOptions("llm-spec-lc", it.supported_spec_modes || []);
+  if (!el) return;
+  const parts = [];
+  if (it.arch) parts.push(`arch: ${it.arch}`);
+  if (it.quant_label) parts.push(`quant: ${it.quant_label}`);
+  if (it.context_length) parts.push(`max ctx: ${Math.round(it.context_length / 1024)}K`);
+  if (it.companion_mmproj) parts.push(`vision: ${shortLlmName(it.companion_mmproj)}`);
+  if (it.spec_summary) parts.push(`spec: ${it.spec_summary}`);
+  if (it.is_fp4_emulated) parts.push("⚠ FP4 runs emulated on RTX 3090 (slow)");
+  el.textContent = parts.join(" · ");
+}
+
 function updateNinferBadges() {
   const el = $("ninfer-model-badges");
-  if (!el) return;
   const items = state.bootstrap?.config?.discovered_models?.ninfer_items || [];
   const it = items.find((x) => x.path === $("sel-ninfer-model")?.value);
   if (!it) {
-    el.textContent = items.length ? "" : "No .ninfer models found in the LLM folders.";
+    if (el) el.textContent = items.length ? "" : "No .ninfer models found in the LLM folders.";
     return;
   }
+  syncSpecSelectOptions("llm-spec-ni", it.supported_spec_modes || []);
+  if (!el) return;
   const comps = (it.components || []).join(", ");
-  el.textContent = `Components: ${comps || "unknown"}${it.source === "filename" ? " (from filename)" : ""}`;
+  const specStr = it.spec_summary ? ` · spec: ${it.spec_summary}` : "";
+  el.textContent = `Components: ${comps || "unknown"}${specStr}${it.source === "filename" ? " (from filename)" : ""}`;
 }
 
 function renderModelStoresModal() {
@@ -6089,29 +6154,38 @@ function renderModelStoresModal() {
   }
   fillNinferSelect("sel-ninfer-model", disc.ninfer_items || [], llm.ninfer_model_path || "");
   fillNinferSelect("sel-ninfer-ngram", disc.ninfer_ngram_tables || [], llm.ninfer_ngram_table || "", "auto (beside the model)");
-  fillNinferSelect("sel-ninfer-drafter", disc.ninfer_items || [], llm.ninfer_draft_model || "", "None");
+  const drafterPool = (disc.ninfer_drafters && disc.ninfer_drafters.length) ? disc.ninfer_drafters : (disc.ninfer_items || []);
+  fillNinferSelect("sel-ninfer-drafter", drafterPool, llm.ninfer_draft_model || "", "None");
   if ($("llm-ctx-ni")) $("llm-ctx-ni").value = llm.ninfer_context_length ?? 32768;
   if ($("llm-kv-ni")) $("llm-kv-ni").value = llm.ninfer_kv_dtype || "int8";
   if ($("llm-think-ni")) $("llm-think-ni").value = llm.reasoning_strength || "high";
   if ($("llm-spec-ni")) $("llm-spec-ni").value = llm.ninfer_spec || "auto";
   if ($("llm-experts-ni")) $("llm-experts-ni").value = llm.ninfer_expert_residency || "auto";
+  if ($("llm-vis-res-ni")) $("llm-vis-res-ni").value = llm.ninfer_vision_residency || "auto";
   if ($("llm-draft-ni")) $("llm-draft-ni").value = llm.ninfer_draft_tokens ?? 0;
   if ($("llm-ngram-draft-ni")) $("llm-ngram-draft-ni").value = llm.ninfer_ngram_draft_tokens ?? -1;
   if ($("llm-vision-ni")) $("llm-vision-ni").checked = llm.ninfer_vision !== false;
   if ($("llm-native-video-ni")) $("llm-native-video-ni").checked = llm.ninfer_native_video !== false;
+  if ($("llm-fast-prefill-ni")) $("llm-fast-prefill-ni").checked = llm.ninfer_fast_prefill !== false;
+  if ($("llm-prefill-cublas-ni")) $("llm-prefill-cublas-ni").checked = llm.ninfer_prefill_cublas !== false;
   if ($("llm-suspend-ni")) $("llm-suspend-ni").checked = llm.ninfer_suspend !== false;
   setLlmBackendPane(_llmPaneBackend || llm.backend || "llamacpp");
   updateNinferBadges();
 
   fillSelectWithItems("sel-gguf-model", disc.llm_gguf_items || [], llm.model_path || "");
   fillSelectWithItems("sel-mmproj-model", disc.mmproj_items || [], llm.mmproj_path || "", "None (text-only)");
+  fillSelectWithItems("sel-draft-model", disc.draft_gguf_items || [], llm.draft_model_path || "", "auto (beside / compatible model, or none)");
 
   if ($("llm-ctx-lc")) $("llm-ctx-lc").value = llm.context_length ?? 32768;
   if ($("llm-kv-lc")) $("llm-kv-lc").value = llm.kv_cache_type || "q8_0";
   if ($("llm-think-lc")) $("llm-think-lc").value = llm.reasoning_strength || "high";
-  if ($("llm-spec-lc")) $("llm-spec-lc").value = llm.speculation || "auto";
+  // Older configs say "ngram" (no <option> for it): show it as the ngram-mod it runs as.
+  if ($("llm-spec-lc")) $("llm-spec-lc").value = (llm.speculation === "ngram" ? "ngram-mod" : llm.speculation) || "auto";
+  if ($("llm-draft-max-lc")) $("llm-draft-max-lc").value = llm.spec_draft_n_max ?? 0;
+  if ($("llm-cache-reuse-lc")) $("llm-cache-reuse-lc").value = llm.cache_reuse ?? 256;
   if ($("llm-cpu-embed-lc")) $("llm-cpu-embed-lc").checked = Boolean(llm.cpu_embed);
   if ($("llm-cpu-mmproj-lc")) $("llm-cpu-mmproj-lc").checked = Boolean(llm.cpu_mmproj);
+  updateLlamacppBadges();
 
   updateSidebarLlmBadge();
 }
@@ -6187,7 +6261,25 @@ function bindKeystoneStoresUI() {
 
   $("btn-backend-llamacpp")?.addEventListener("click", () => setLlmBackendPane("llamacpp"));
   $("btn-backend-ninfer")?.addEventListener("click", () => setLlmBackendPane("ninfer"));
-  $("sel-ninfer-model")?.addEventListener("change", updateNinferBadges);
+  $("sel-gguf-model")?.addEventListener("change", () => {
+    const items = state.bootstrap?.config?.discovered_models?.llm_gguf_items || [];
+    const it = items.find((x) => x.path === $("sel-gguf-model")?.value);
+    if (it && $("sel-mmproj-model")) {
+      $("sel-mmproj-model").value = it.companion_mmproj || "";
+    }
+    if ($("sel-draft-model")) {
+      $("sel-draft-model").value = "";
+    }
+    updateLlamacppBadges();
+  });
+  $("sel-ninfer-model")?.addEventListener("change", () => {
+    const items = state.bootstrap?.config?.discovered_models?.ninfer_items || [];
+    const it = items.find((x) => x.path === $("sel-ninfer-model")?.value);
+    if (it && $("sel-ninfer-ngram")) {
+      $("sel-ninfer-ngram").value = it.companion_ngram_table || "";
+    }
+    updateNinferBadges();
+  });
   $("llm-spec-ni")?.addEventListener("change", () => setLlmBackendPane(_llmPaneBackend));
 
   $("btn-apply-llm")?.addEventListener("click", async () => {
@@ -6211,23 +6303,29 @@ function bindKeystoneStoresUI() {
             video_fps: videoFps,
             ninfer_spec: $("llm-spec-ni").value || "auto",
             ninfer_expert_residency: $("llm-experts-ni").value || "auto",
+            ninfer_vision_residency: $("llm-vis-res-ni")?.value || "auto",
             ninfer_draft_tokens: parseInt($("llm-draft-ni").value || "0", 10),
             ninfer_ngram_draft_tokens: parseInt($("llm-ngram-draft-ni").value || "-1", 10),
             ninfer_draft_model: $("sel-ninfer-drafter").value,
             ninfer_vision: $("llm-vision-ni").checked,
             ninfer_native_video: $("llm-native-video-ni").checked,
+            ninfer_fast_prefill: $("llm-fast-prefill-ni")?.checked ?? true,
+            ninfer_prefill_cublas: $("llm-prefill-cublas-ni")?.checked ?? true,
             ninfer_suspend: $("llm-suspend-ni").checked,
           }
         : {
             backend: "llamacpp",
             model_path: $("sel-gguf-model").value,
             mmproj_path: $("sel-mmproj-model").value,
+            draft_model_path: $("sel-draft-model")?.value || "",
             context_length: parseInt($("llm-ctx-lc").value || "32768", 10),
             kv_cache_type: $("llm-kv-lc").value,
             reasoning_strength: $("llm-think-lc").value,
             max_tokens: maxTokens,
             video_fps: videoFps,
             speculation: $("llm-spec-lc")?.value || "auto",
+            spec_draft_n_max: parseInt($("llm-draft-max-lc")?.value || "0", 10),
+            cache_reuse: parseInt($("llm-cache-reuse-lc")?.value || "256", 10),
             cpu_embed: $("llm-cpu-embed-lc").checked,
             cpu_mmproj: $("llm-cpu-mmproj-lc").checked,
           };
@@ -6237,8 +6335,18 @@ function bindKeystoneStoresUI() {
       renderModelStoresModal();
       if (statusEl) {
         const sp = res.speculation || {};
+        const fmtSpec = (s) => {
+          const t = s.type || "";
+          const n = s.draft_n_max ? ` ×${s.draft_n_max}` : "";
+          if (t === "draft-mtp") return `MTP${n}`;
+          if (t === "draft-dflash") return `DFlash${n}`;
+          if (t === "draft-dflash2") return `DFlash2${n}`;
+          if (t === "draft-dspark") return `DSpark${n}`;
+          if (t === "draft-lilicorr") return `LiLiCorr${n}`;
+          return t;
+        };
         const specTag = sp.type && sp.type !== "none"
-          ? ` · ${sp.type === "draft-mtp" ? `MTP ×${sp.draft_n_max}` : sp.type}${sp.source === "filename" ? " (from filename)" : ""}`
+          ? ` · ${fmtSpec(sp)}${sp.source === "filename" ? " (from filename)" : ""}`
           : (sp.detail ? ` · speculation off (${sp.detail})` : "");
         const label = ni
           ? `NInfer · ${shortLlmName(payload.ninfer_model_path)}${specTag}${sp.expert_residency ? ` · experts: ${sp.expert_residency}` : ""}${sp.suspend ? " · suspends on render" : ""}`

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import struct
 from dataclasses import dataclass, field
@@ -21,14 +22,16 @@ NINFER_MAGIC = b"NINFER\x00\x03"
 _HEADER_BYTES = 32
 _MAX_JSON_BYTES = 256 << 20  # sanity cap; real tables of contents are a few MiB
 
-# Speculation modes ninfer-serve accepts (--spec), plus Keystone's own auto/off.
-NINFER_SPEC_MODES = ("auto", "mtp", "adaptive-mtp", "dflash", "dflash2", "dspark", "dspine", "off")
+# Speculation modes ninfer-serve accepts (--spec), plus Keystone's lookup / auto / off.
+NINFER_SPEC_MODES = ("auto", "dflash2", "mtp", "adaptive-mtp", "dflash", "dspark", "dspine", "lookup", "off")
 
 _NAME_COMPONENT_HINTS = {
     "vision": re.compile(r"(?:^|[^a-z])(vision|vl|vlm)(?:[^a-z]|$)", re.I),
     "mtp": re.compile(r"(?:^|[^a-z0-9])(mtp|nextn)(?:[^a-z0-9]|$)", re.I),
     "dflash2": re.compile(r"dflash2", re.I),
+    "dflash": re.compile(r"(?:^|[^a-z0-9])dflash(?:[^a-z0-92]|$)", re.I),
     "dspark": re.compile(r"dspark", re.I),
+    "dspine": re.compile(r"dspine", re.I),
 }
 _NGRAM_TABLE_RE = re.compile(r"(ngram|engram)", re.I)
 
@@ -48,6 +51,11 @@ class NinferArtifact:
     proposal: str = ""  # "full" | "indexed" | ""
     moe: bool = False  # routed experts: --expert-residency applies
     source: str = "header"  # "header" | "filename"
+    context_length: int = 0
+    num_layers: int = 0
+    num_experts: int = 0
+    is_drafter: bool = False
+    has_hot_ngram_profile: bool = False
     extra: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)
 
     def has(self, component: str) -> bool:
@@ -67,6 +75,10 @@ class NinferArtifact:
             return "inkling2"
         if "deepseek" in a:
             return "deepseek"
+        if "flint" in a:
+            return "flint"
+        if "hy4" in a:
+            return "hy4"
         return a.split()[0] if a.strip() else ""
 
     def badges(self) -> list[str]:
@@ -75,11 +87,15 @@ class NinferArtifact:
             out.append("vision")
         if self.has("mtp"):
             out.append("MTP")
-        for c in ("dflash2", "dflash", "dspark"):
+        for c, label in (("dflash2", "DFlash2"), ("dflash", "DFlash"), ("dspark", "DSpark"), ("dspine", "DSpine")):
             if self.has(c):
-                out.append(c.upper() if c != "dflash2" else "DFlash2")
+                out.append(label)
+        if self.moe:
+            out.append("MoE")
         if self.names_ngram_table:
             out.append("n-gram table")
+        if self.is_drafter:
+            out.append("drafter")
         return out
 
 
@@ -108,13 +124,13 @@ def _from_toc(path: str, toc: dict[str, Any]) -> NinferArtifact:
     meta = toc.get("metadata") or {}
     proposal = text.get("proposal") or {} if isinstance(text, dict) else {}
     keys = tuple(sorted(comps.keys()))
-    # The n-gram (engram) table's rows are bound as `ngram/table`. A Qwen4 / Flash-Next model
-    # declares the `ngram` component (its config) without that binding: the rows live in a
-    # separate table artifact that ninfer-serve takes with --ngram-table.
     bindings = toc.get("bindings") or {}
     has_rows = isinstance(bindings, dict) and any(str(k).startswith("ngram/") for k in bindings)
     ngram_cfg_keys = [k for k in cfg if "ngram" in str(k).lower()]
     names_table = "text" in comps and not has_rows and ("ngram" in comps or bool(ngram_cfg_keys))
+    n_experts = int(cfg.get("num_experts") or cfg.get("n_routed_experts") or 0)
+    is_drafter = "text" not in comps and any(c in comps for c in ("dspine", "dflash2", "dflash", "dspark"))
+    has_hot_profile = isinstance(bindings, dict) and any("hot" in str(k).lower() for k in bindings)
     return NinferArtifact(
         path=path,
         readable=True,
@@ -125,8 +141,13 @@ def _from_toc(path: str, toc: dict[str, Any]) -> NinferArtifact:
         names_ngram_table=names_table,
         is_ngram_table="ngram" in comps and "text" not in comps and has_rows,
         proposal=str(proposal.get("domain") or "") if isinstance(proposal, dict) else "",
-        moe=int(cfg.get("num_experts") or cfg.get("n_routed_experts") or 0) > 1,
+        moe=n_experts > 1,
         source="header",
+        context_length=int(cfg.get("max_position_embeddings") or 0),
+        num_layers=int(cfg.get("num_hidden_layers") or 0),
+        num_experts=n_experts,
+        is_drafter=is_drafter,
+        has_hot_ngram_profile=has_hot_profile,
     )
 
 
@@ -137,8 +158,15 @@ def _from_filename(path: str) -> NinferArtifact:
     comps = ["text"] + [k for k, rx in _NAME_COMPONENT_HINTS.items() if rx.search(stem)]
     fam = "qwen4" if re.search(r"qwen4|flash-?next", stem, re.I) else ""
     moe = fam == "qwen4" or bool(re.search(r"\bA\d+(\.\d+)?B\b|-a\d+b", stem, re.I))
-    return NinferArtifact(path=path, readable=False, components=tuple(sorted(set(comps))),
-                          model_type=fam, names_ngram_table=fam == "qwen4", moe=moe, source="filename")
+    return NinferArtifact(
+        path=path,
+        readable=False,
+        components=tuple(sorted(set(comps))),
+        model_type=fam,
+        names_ngram_table=fam == "qwen4",
+        moe=moe,
+        source="filename",
+    )
 
 
 def inspect_ninfer(path: str | Path) -> NinferArtifact:
@@ -147,44 +175,68 @@ def inspect_ninfer(path: str | Path) -> NinferArtifact:
         st = p.stat()
     except OSError:
         return NinferArtifact(path=str(p), readable=False, source="filename")
-    key = (str(p), st.st_mtime, st.st_size)
+    abs_p = os.path.abspath(str(p))
+    key = (abs_p, st.st_mtime, st.st_size)
     hit = _INFO_CACHE.get(key)
     if hit is not None:
         return hit
     try:
-        info = _from_toc(str(p), read_ninfer_toc(p))
+        info = _from_toc(abs_p, read_ninfer_toc(p))
     except (OSError, ValueError, json.JSONDecodeError, struct.error) as exc:
         LOGGER.info("NInfer header unreadable for %s (%s); using the filename", p.name, exc)
-        info = _from_filename(str(p))
+        info = _from_filename(abs_p)
     _INFO_CACHE[key] = info
     return info
 
 
 def find_ngram_table(model_path: str | Path, candidates: list[str] | None = None) -> str:
-    """The n-gram table beside a model that names one (same folder first, then candidates)."""
+    """The n-gram table beside a model that names one (same folder, parent folder, then candidates)."""
     p = Path(model_path)
+    p_abs = os.path.abspath(str(p))
     pool: list[Path] = []
     if p.parent.is_dir():
-        pool += sorted(x for x in p.parent.glob("*.ninfer") if x != p)
-    pool += [Path(c) for c in (candidates or []) if Path(c) != p]
+        pool += sorted(x for x in p.parent.glob("*.ninfer") if os.path.abspath(str(x)) != p_abs)
+    if p.parent.parent != p.parent and p.parent.parent.is_dir():
+        pool += sorted(x for x in p.parent.parent.glob("*.ninfer") if os.path.abspath(str(x)) != p_abs)
+    pool += [Path(c) for c in (candidates or []) if os.path.abspath(str(c)) != p_abs]
+    seen: set[str] = set()
     for cand in pool:
+        c_abs = os.path.abspath(str(cand))
+        if c_abs in seen:
+            continue
+        seen.add(c_abs)
         if cand.is_file() and inspect_ninfer(cand).is_ngram_table:
-            return str(cand)
+            return c_abs
     return ""
 
 
-def ninfer_speculation_args(art: NinferArtifact, mode: str = "auto", draft_tokens: int = 0,
-                            ngram_draft_tokens: int = -1, lookup_ngram: int = -1,
-                            draft_model: str = "", concurrency: int = 1) -> tuple[list[str], dict[str, Any]]:
+def _binary_supports_ninfer_spec(spec_val: str, binary_spec_types: set[str] | None) -> bool:
+    if binary_spec_types is None:
+        return True
+    return spec_val in binary_spec_types
+
+
+def ninfer_speculation_args(
+    art: NinferArtifact,
+    mode: str = "auto",
+    draft_tokens: int = 0,
+    ngram_draft_tokens: int = -1,
+    lookup_ngram: int = -1,
+    draft_model: str = "",
+    concurrency: int = 1,
+    expert_residency: str = "auto",
+    binary_spec_types: set[str] | None = None,
+) -> tuple[list[str], dict[str, Any]]:
     """ninfer-serve speculation flags for an artifact.
 
-    auto: Qwen4 / Flash-Next with one lane gets ninfer's own automatic drafting (MTP block,
-    2 drafts on device experts / 3 on host, plus an 8-token context lookup) by passing no
-    --spec: the measured best on an RTX 3090 for prose and prompt rewrites. Other families
-    with an MTP component get --spec mtp --adaptive-mtp (3..N drafts); DFlash2-only
-    artifacts get --spec dflash2 --draft-tokens 7 --lm-head-draft. Without heads: off.
+    auto:
+      - Qwen4 / Flash-Next with one lane:
+        * With host/disk experts and a ``dflash2`` component, ninfer-serve auto-picks DFlash2 (4 drafts).
+        * With ``mtp``, ninfer-serve auto-picks MTP (2/3 drafts) + 8-token context lookup.
+      - Other families: DSpark (Inkling 2) -> DFlash2 -> adaptive-MTP -> DFlash -> DSpark -> DSpine -> lookup.
     """
     mode = (mode or "auto").strip().lower()
+    residency = (expert_residency or "auto").strip().lower()
     report: dict[str, Any] = {"mode": mode, "type": "none", "family": art.family}
     if mode not in NINFER_SPEC_MODES:
         mode = "auto"
@@ -194,20 +246,37 @@ def ninfer_speculation_args(art: NinferArtifact, mode: str = "auto", draft_token
         return ["--spec", "none"], report
 
     if mode == "auto":
-        if art.family == "qwen4" and art.has("mtp") and concurrency <= 1:
-            report.update(type="auto (MTP + context lookup)")
-            return [], report
-        if art.has("mtp"):
-            mode = "adaptive-mtp"
-        elif art.has("dflash2"):
-            mode = "dflash2"
-        elif art.has("dspark"):
-            mode = "dspark"
-        elif art.has("dflash"):
-            mode = "dflash"
-        else:
-            report["type"] = "none"
-            return [], report
+        if art.family == "qwen4" and concurrency <= 1:
+            if art.has("dflash2") and residency in ("host", "disk") and _binary_supports_ninfer_spec("dflash2", binary_spec_types):
+                if int(draft_tokens or 0) > 0:
+                    mode = "dflash2"
+                else:
+                    report.update(type="auto (DFlash2 ×4)", effective_mode="dflash2", draft_tokens=4)
+                    return [], report
+            elif art.has("mtp") and _binary_supports_ninfer_spec("mtp", binary_spec_types):
+                if int(draft_tokens or 0) > 0:
+                    mode = "mtp"
+                else:
+                    report.update(type="auto (MTP + context lookup)", effective_mode="mtp")
+                    return [], report
+        if mode == "auto":
+            if art.family == "inkling2" and art.has("dspark") and _binary_supports_ninfer_spec("dspark", binary_spec_types):
+                mode = "dspark"
+            elif art.has("mtp") and _binary_supports_ninfer_spec("mtp", binary_spec_types):
+                mode = "adaptive-mtp"
+            elif art.has("dflash2") and _binary_supports_ninfer_spec("dflash2", binary_spec_types):
+                mode = "dflash2"
+            elif art.has("dspark") and _binary_supports_ninfer_spec("dspark", binary_spec_types):
+                mode = "dspark"
+            elif art.has("dflash") and _binary_supports_ninfer_spec("dflash", binary_spec_types):
+                mode = "dflash"
+            elif draft_model and Path(draft_model).is_file() and _binary_supports_ninfer_spec("dspine", binary_spec_types):
+                mode = "dspine"
+            elif art.family in ("flint", "hy4", "deepseek", "inkling2"):
+                mode = "lookup"
+            else:
+                report["type"] = "none"
+                return [], report
 
     needs = {"mtp": "mtp", "adaptive-mtp": "mtp", "dflash": "dflash", "dflash2": "dflash2", "dspark": "dspark"}
     if mode in needs and art.readable and not art.has(needs[mode]):
@@ -215,6 +284,11 @@ def ninfer_speculation_args(art: NinferArtifact, mode: str = "auto", draft_token
         return [], report
     if mode == "dspine" and not (draft_model and Path(draft_model).is_file()):
         report.update(type="none", detail="dspine needs a drafter artifact (draft model)")
+        return [], report
+
+    spec_flag = "mtp" if mode == "adaptive-mtp" else mode
+    if spec_flag in ("mtp", "dflash", "dflash2", "dspark", "dspine") and not _binary_supports_ninfer_spec(spec_flag, binary_spec_types):
+        report.update(type="none", detail=f"ninfer-serve lacks --spec {spec_flag}")
         return [], report
 
     if mode in ("mtp", "adaptive-mtp"):
@@ -241,12 +315,96 @@ def ninfer_speculation_args(art: NinferArtifact, mode: str = "auto", draft_token
         args = ["--spec", "dspine", "--draft-model", str(draft_model)]
         if draft_tokens:
             args += ["--draft-tokens", str(int(draft_tokens))]
+    elif mode == "lookup":
+        n_ctx = int(lookup_ngram) if int(lookup_ngram) > 0 else 8
+        args = ["--lookup-ngram", str(n_ctx)]
 
     # n-gram copying rides along with any --spec (engine default 15 when --spec is set),
     # except Qwen4's DFlash2, which drafts with its drafter only and refuses the flag.
     if ngram_draft_tokens >= 0 and not (art.family == "qwen4" and mode == "dflash2"):
         args += ["--ngram-draft-tokens", str(max(0, min(63 if concurrency <= 1 else 15, ngram_draft_tokens)))]
-    if lookup_ngram >= 0:
+    if lookup_ngram >= 0 and mode != "lookup":
         args += ["--lookup-ngram", str(max(0, lookup_ngram))]
     report.update(type=mode, args=" ".join(args))
     return args, report
+
+
+def supported_ninfer_spec_modes(
+    art: NinferArtifact,
+    *,
+    expert_residency: str = "auto",
+    has_draft_model: bool = False,
+    binary_spec_types: set[str] | None = None,
+    draft_model: str = "",
+) -> dict[str, Any]:
+    """Enumerate supported ninfer-serve speculation modes for an artifact.
+
+    Pass ``draft_model`` (the configured drafter path) so 'auto' resolves exactly as the
+    launch does: auto only picks DSpine for a drafter file that exists."""
+    has_draft_model = has_draft_model or bool(draft_model and Path(draft_model).is_file())
+    _, eff = ninfer_speculation_args(
+        art,
+        "auto",
+        expert_residency=expert_residency,
+        draft_model=draft_model if has_draft_model else "",
+        binary_spec_types=binary_spec_types,
+    )
+    eff_type = str(eff.get("type") or "none")
+    eff_mode = str(eff.get("effective_mode") or eff_type)
+    auto_label = eff_type if eff_type.startswith("auto") else f"auto ({eff_type})"
+    modes: list[dict[str, Any]] = [
+        {
+            "mode": "auto",
+            "spec_type": eff_type,
+            "label": auto_label,
+            "recommended": True,
+            "available": True,
+            "reason": eff.get("detail") or "",
+        }
+    ]
+    specs = (
+        ("dflash2", "DFlash2", "dflash2"),
+        ("adaptive-mtp", "adaptive MTP", "mtp"),
+        ("mtp", "MTP", "mtp"),
+        ("dflash", "DFlash", "dflash"),
+        ("dspark", "DSpark", "dspark"),
+        ("dspine", "DSpine (drafter model)", "dspine"),
+    )
+    for m, label, comp in specs:
+        if m == "dspine":
+            avail = _binary_supports_ninfer_spec("dspine", binary_spec_types)
+            reason = "requires a DSpine drafter .ninfer" if not has_draft_model else "drafter configured"
+        else:
+            has_comp = (not art.readable) or art.has(comp)
+            bin_ok = _binary_supports_ninfer_spec(comp, binary_spec_types)
+            avail = has_comp and bin_ok
+            reason = (
+                f"{comp} component present" if has_comp else f"artifact has no {comp} component"
+            )
+            if has_comp and not bin_ok:
+                reason = f"ninfer-serve lacks --spec {comp}"
+        modes.append({
+            "mode": m,
+            "spec_type": m,
+            "label": label,
+            "recommended": eff_mode == m,
+            "available": avail,
+            "reason": reason,
+        })
+    modes.append({
+        "mode": "lookup",
+        "spec_type": "lookup",
+        "label": "context lookup (--lookup-ngram)",
+        "recommended": eff_mode == "lookup",
+        "available": True,
+        "reason": "zero-weight context n-gram matching",
+    })
+    modes.append({
+        "mode": "off",
+        "spec_type": "none",
+        "label": "off",
+        "recommended": False,
+        "available": True,
+        "reason": "disable speculative decoding",
+    })
+    return {"supported": modes, "effective_auto": eff}

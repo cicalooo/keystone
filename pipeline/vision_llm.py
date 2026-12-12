@@ -1239,10 +1239,58 @@ class VisionLLMClient:
             payload["return_progress"] = True
             payload["prompt_cache_key"] = conversation_cache_key(messages)
         else:
-            payload["chat_template_kwargs"] = {"reasoning_strength": effort}
+            payload["cache_prompt"] = True
+            kwargs: dict[str, Any] = {"reasoning_strength": effort}
+            if self.config.model_path and Path(self.config.model_path).is_file():
+                try:
+                    from .gguf_meta import inspect_gguf_model
+
+                    arch = inspect_gguf_model(self.config.model_path).arch.lower()
+                except Exception:
+                    arch = ""
+                if arch and ("qwen" in arch or "deepseek" in arch):
+                    kwargs["enable_thinking"] = effort not in ("none", "off", "false", "0")
+            payload["chat_template_kwargs"] = kwargs
         return payload
 
-    async def stream_chat(
+    async def stream_chat(self, *args: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+        """Acquire Berth LLM turn and stream reasoning + content deltas as dicts.
+
+        Other apps' VRAM can grow between Keystone's launch plan and the engine start. A
+        turn whose engine runs out of GPU memory before anything streamed is retried on the
+        next GPU-memory fallback rung (see berth.MAX_FIT_LEVEL) instead of failing."""
+        from .berth import GpuMemoryShortError, is_gpu_oom_error
+
+        cancel_event = kwargs.get("cancel_event")
+        while True:
+            streamed = False
+            inner = self._stream_chat_once(*args, **kwargs)
+            try:
+                async for ev in inner:
+                    if ev.get("type") in ("reasoning_delta", "content_delta", "done"):
+                        streamed = True
+                    yield ev
+                return
+            except Exception as exc:
+                if streamed or (cancel_event is not None and cancel_event.is_set()):
+                    raise
+                if not (isinstance(exc, GpuMemoryShortError) or is_gpu_oom_error(str(exc))):
+                    raise
+                degrade = getattr(self.berth, "degrade_llm_fit", None)
+                step = await degrade(str(exc)) if callable(degrade) else None
+                if not step:
+                    raise
+                yield {
+                    "type": "status",
+                    "message": (
+                        "The GPU ran short of memory starting the LLM (other apps hold VRAM); "
+                        f"retrying with {step['summary']}..."
+                    ),
+                }
+            finally:
+                await inner.aclose()
+
+    async def _stream_chat_once(
         self,
         history: list[dict[str, Any]],
         user_text: str,
@@ -1262,7 +1310,7 @@ class VisionLLMClient:
         image_adapter: str | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Acquire Berth LLM turn and stream reasoning + content deltas as dicts."""
+        """One attempt of stream_chat."""
         if cancel_event and cancel_event.is_set():
             yield {"type": "cancelled"}
             return
@@ -1316,10 +1364,12 @@ class VisionLLMClient:
                             yield {"type": "status", "message": "Freeing the card: dropping parked engines (ComfyUI reloads on the next render)..."}
                             await self.berth.unpark_all()
                         elif unparked and stuck >= LEASE_UNPARK_AFTER_S + LEASE_GIVE_UP_AFTER_S:
-                            from .berth import gpu_other_apps_mib
+                            from .berth import GpuMemoryShortError, gpu_other_apps_mib
 
                             other_mib, other = gpu_other_apps_mib()
-                            raise RuntimeError(
+                            # stream_chat retries this on a smaller fallback rung (its lease
+                            # is re-sized to what the apps leave free) before giving up.
+                            raise GpuMemoryShortError(
                                 f"Berth cannot fit {engine_name} on the GPU: {reason}. Other apps hold "
                                 f"{other_mib} MiB ({', '.join(other[:6]) or 'unknown'}). Lower the model's VRAM "
                                 "use (NInfer: MoE Experts = host; llama.cpp: a smaller quant or context)."

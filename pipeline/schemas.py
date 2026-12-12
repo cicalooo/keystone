@@ -115,6 +115,17 @@ def _sanitize_custom_theme(raw: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
+# Launch-critical settings: executables, engine URLs, install roots, model/engine files and
+# folders. The settings UI never sends them (models go through /api/llm/apply, folders through
+# /api/model-stores); accepting them here would let any caller of this endpoint choose the
+# binary Keystone runs next (e.g. llm.ninfer_serve_bin = /bin/sh + a downloaded script).
+_PROTECTED_KEY_SUFFIXES = ("_bin", "_url", "_root", "_file", "_path", "_dir", "_dirs")
+
+
+def _is_protected_key(key: str) -> bool:
+    return str(key).endswith(_PROTECTED_KEY_SUFFIXES)
+
+
 def apply_config_patch(
     cfg: PipelineConfig,
     body: dict[str, Any],
@@ -153,7 +164,7 @@ def apply_config_patch(
             continue
         touched.append(sec_name)
         for k, v in sub.items():
-            if not hasattr(target, k):
+            if not hasattr(target, k) or _is_protected_key(k):
                 continue
             if sec_name == "hardware":
                 if k == "profile":
@@ -350,6 +361,29 @@ def apply_config_patch(
                     val = clamp_float(v, 0.25, 8.0, decimals=2)
                     if val is not None:
                         setattr(target, k, val)
+                    continue
+                if k == "cache_reuse":
+                    val = clamp_int(v, 0, 4096)
+                    if val is not None:
+                        setattr(target, k, val)
+                    continue
+                if k == "batch_size":
+                    val = clamp_int(v, 256, 8192)
+                    if val is not None:
+                        setattr(target, k, val)
+                    continue
+                if k == "ubatch_size":
+                    val = clamp_int(v, 128, 2048)
+                    if val is not None:
+                        setattr(target, k, val)
+                    continue
+                if k == "cache_ram_mib":
+                    val = clamp_int(v, -1, 32768)
+                    if val is not None:
+                        setattr(target, k, val)
+                    continue
+                if k in ("ninfer_fast_prefill", "ninfer_prefill_cublas", "ninfer_mlp_a8_decode"):
+                    setattr(target, k, coerce_bool(v))
                     continue
 
             if sec_name == "comfy":

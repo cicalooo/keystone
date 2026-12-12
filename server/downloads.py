@@ -171,7 +171,7 @@ class DownloadManager:
                 "finished_at": time.time(),
             }
             self._jobs[dl_id] = job
-            discovered = self.pipeline.refresh_models()
+            discovered = await asyncio.to_thread(self.pipeline.refresh_models)
             yaml_path = self.pipeline.sync_extra_model_paths()
             if await self.pipeline.comfy.is_reachable():
                 await self.pipeline.comfy.reload_model_paths(yaml_path)
@@ -404,7 +404,7 @@ class DownloadManager:
             self._save_manifest()
 
             # Refresh local discovery, hot-reload ComfyUI, and auto-bind stack slots
-            discovered = self.pipeline.refresh_models()
+            discovered = await asyncio.to_thread(self.pipeline.refresh_models)
             yaml_path = self.pipeline.sync_extra_model_paths()
             if await self.pipeline.comfy.is_reachable():
                 await self.pipeline.comfy.reload_model_paths(yaml_path)

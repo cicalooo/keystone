@@ -19,7 +19,7 @@ default_torch_index() {
 }
 TORCH_INDEX_URL="${TORCH_INDEX_URL:-$(default_torch_index)}"
 COMFYUI_REPO="${COMFYUI_REPO:-https://github.com/comfyanonymous/ComfyUI.git}"
-COMFYUI_REF="${COMFYUI_REF:-7c78b5641}"
+COMFYUI_REF="${COMFYUI_REF:-9e5ee7619}"
 SKIP_TORCH=0
 SKIP_COMFYUI=0
 
@@ -82,6 +82,25 @@ if [[ "$SKIP_COMFYUI" -eq 0 && ! -f "$KEYSTONE_DIR/engine/comfyui/main.py" ]]; t
   mkdir -p "$KEYSTONE_DIR/engine"
   git clone "$COMFYUI_REPO" "$KEYSTONE_DIR/engine/comfyui"
   git -C "$KEYSTONE_DIR/engine/comfyui" checkout "$COMFYUI_REF"
+elif [[ "$SKIP_COMFYUI" -eq 0 && -d "$KEYSTONE_DIR/engine/comfyui/.git" ]]; then
+  # An existing checkout must match the pin: requirements.txt pins the Comfy Kitchen /
+  # aimdo / frontend builds that this ComfyUI commit expects.
+  CG=(git -C "$KEYSTONE_DIR/engine/comfyui")
+  if ! "${CG[@]}" rev-parse -q --verify "$COMFYUI_REF^{commit}" >/dev/null; then
+    "${CG[@]}" fetch --tags origin || true
+  fi
+  want="$("${CG[@]}" rev-parse -q --verify "$COMFYUI_REF^{commit}" || true)"
+  have="$("${CG[@]}" rev-parse HEAD)"
+  if [[ -z "$want" ]]; then
+    echo "WARNING: ComfyUI ref $COMFYUI_REF not found in engine/comfyui; leaving it at ${have:0:9}." >&2
+  elif [[ "$want" != "$have" ]]; then
+    if [[ -z "$("${CG[@]}" status --porcelain --untracked-files=no)" ]]; then
+      echo "[keystone] Moving ComfyUI from ${have:0:9} to pinned $COMFYUI_REF ..."
+      "${CG[@]}" checkout -q "$COMFYUI_REF"
+    else
+      echo "WARNING: engine/comfyui has local changes; not moving it from ${have:0:9} to pinned $COMFYUI_REF." >&2
+    fi
+  fi
 fi
 
 if [[ -d "$KEYSTONE_DIR/engine/comfyui" ]]; then

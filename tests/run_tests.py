@@ -54,6 +54,14 @@ def _cases_for(mod_name: str, name: str, fn) -> list[tuple[str, dict]]:
     return [(f"{mod_name}.{name}", {})]
 
 
+def _reset_shared_state() -> None:
+    """Process-wide planner state must not leak between tests (see tests/conftest.py)."""
+    from pipeline import berth
+
+    berth.reset_other_apps_history()
+    berth.reset_fit_levels()
+
+
 def main() -> int:
     passed = 0
     failed = 0
@@ -75,6 +83,7 @@ def main() -> int:
         "test_prefetch_and_park",
         "test_gguf_speculation",
         "test_ninfer_engine",
+        "test_gpu_fallback",
         "test_improvements",
     )
     for mod_name in modules:
@@ -85,6 +94,7 @@ def main() -> int:
             cases = _cases_for(mod_name, name, fn)
             sig = inspect.signature(fn)
             for label, kw in cases:
+                _reset_shared_state()
                 try:
                     if "tmp_path" in sig.parameters:
                         with tempfile.TemporaryDirectory() as td:

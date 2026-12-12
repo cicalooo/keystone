@@ -16,6 +16,7 @@ if str(KEYSTONE_ROOT) not in sys.path:
 from pipeline.config import ModelStoreConfig, PipelineConfig
 from pipeline.hf_hub import (
     compute_vram_fit,
+    inspect_repo_files,
     load_curated_recipes,
     parse_hf_repo_input,
     suggest_subdir_for_file,
@@ -52,6 +53,42 @@ def test_hf_recipes_companion_reuse_and_routing():
 def _valid_safetensors_bytes() -> bytes:
     hdr = json.dumps({"__metadata__": {"format": "pt"}}).encode("utf-8")
     return struct.pack("<Q", len(hdr)) + hdr
+
+
+def test_inspect_repo_files_marks_installed_weights():
+    tree = [
+        {"type": "file", "path": "split_files/loras/h3_style.safetensors", "size": 10, "lfs": {"size": 2 * 1024 ** 3, "oid": "ab"}},
+        {"type": "file", "path": "split_files/loras/new_style.safetensors", "size": 10},
+        {"type": "file", "path": "README.md", "size": 10},
+        {"type": "directory", "path": "split_files"},
+    ]
+
+    class _Resp:
+        status = 200
+
+        async def json(self):
+            return tree
+
+        def raise_for_status(self):
+            return None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Sess:
+        def get(self, *a, **kw):
+            return _Resp()
+
+    disc = {"loras": ["sub/h3_style (1).safetensors"]}
+    out = asyncio.run(inspect_repo_files("owner/repo", discovered=disc, session=_Sess()))
+    by_name = {f["filename"]: f for f in out["files"]}
+    assert set(by_name) == {"h3_style.safetensors", "new_style.safetensors"}
+    assert by_name["h3_style.safetensors"]["installed"] is True  # browser " (1)" duplicate still matches
+    assert by_name["new_style.safetensors"]["installed"] is False
+    assert by_name["h3_style.safetensors"]["subdir"] == "loras"
 
 
 def test_download_manager_part_verification_and_autobind(tmp_path):
