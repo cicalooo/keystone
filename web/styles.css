@@ -4092,6 +4092,7 @@ html, body {
   font-size: 11.5px;
 }
 .subject-drop.is-over { border-color: var(--accent); background: var(--accent-soft); }
+.subject-drop:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .subject-drop.is-busy { opacity: 0.6; pointer-events: none; }
 .subject-members { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .subject-member {

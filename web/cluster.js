@@ -134,6 +134,67 @@ export function formatBytes(n) {
   return `${v} B`;
 }
 
+// The file types a subject takes; the server decides the kind by extension
+// (server/cluster.py IMAGE_EXTS / VIDEO_EXTS / AUDIO_EXTS).
+export const MEDIA_EXTS = {
+  image: [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"],
+  video: [".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v"],
+  audio: [".wav", ".mp3", ".flac", ".ogg", ".m4a"],
+};
+const MIME_EXT = {
+  "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/bmp": ".bmp", "image/gif": ".gif",
+  "video/mp4": ".mp4", "video/webm": ".webm", "video/x-matroska": ".mkv", "video/quicktime": ".mov",
+  "video/x-msvideo": ".avi", "video/x-m4v": ".m4v",
+  "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/wave": ".wav", "audio/vnd.wave": ".wav",
+  "audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/flac": ".flac", "audio/x-flac": ".flac",
+  "audio/ogg": ".ogg", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/aac": ".m4a",
+};
+
+/** "image" | "video" | "audio" | null for a file name or path. */
+export function mediaKindForName(name) {
+  const m = /\.[^./\\]+$/.exec(String(name || ""));
+  const ext = m ? m[0].toLowerCase() : "";
+  for (const [kind, exts] of Object.entries(MEDIA_EXTS)) if (exts.includes(ext)) return kind;
+  return null;
+}
+
+/** Upload name for a File: keep a name the server can type by extension, otherwise take
+ *  the extension from the MIME type (a pasted screenshot can arrive as "image" or "blob"). */
+export function uploadNameFor(name, type) {
+  const base = String(name || "").split(/[\\/]/).pop() || "";
+  if (mediaKindForName(base)) return base;
+  const ext = MIME_EXT[String(type || "").toLowerCase().split(";")[0].trim()];
+  if (!ext) return base || "pasted";
+  return `${base.replace(/\.[^.]*$/, "") || "pasted"}${ext}`;
+}
+
+/** Local media paths in a paste that carried no File objects: file:// lines of
+ *  text/uri-list, or plain text that is nothing but absolute paths / file:// URIs
+ *  (what file managers put on the clipboard). Non-media and remote URIs are dropped. */
+export function clipboardLocalPaths(uriList = "", plain = "") {
+  const out = [];
+  const take = (line) => {
+    const s = line.trim();
+    let p = "";
+    if (/^file:\/\//i.test(s)) {
+      try {
+        const u = new URL(s);
+        if (!u.host || u.hostname === "localhost") p = decodeURIComponent(u.pathname);
+      } catch { /* not a URI */ }
+    } else if (s.startsWith("/")) {
+      p = s;
+    }
+    if (p.startsWith("/") && mediaKindForName(p) && !out.includes(p)) out.push(p);
+  };
+  const uriLines = String(uriList || "").split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith("#"));
+  uriLines.forEach(take);
+  if (!out.length) {
+    const lines = String(plain || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length && lines.every((l) => /^file:\/\//i.test(l) || l.startsWith("/"))) lines.forEach(take);
+  }
+  return out;
+}
+
 /** Subject ids + the labels a reply's prompt was written against, for /api/generate. */
 export function subjectsForRender(meta) {
   const subjects = Array.isArray(meta?.subjects) ? meta.subjects.filter((s) => s && s.id) : [];

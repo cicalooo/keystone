@@ -1,12 +1,14 @@
 // Reference Cluster UI: the References panel, the subject editor, the subject picker
 // flyout (composer, lightbox, attachment chips) and @mention autocomplete.
 import {
+  clipboardLocalPaths,
   filterSubjects,
   formatBytes,
   insertMention,
   mentionAtCaret,
   refmodBadge,
   subjectCountsText,
+  uploadNameFor,
 } from "./cluster.js";
 
 const CATEGORY_LABELS = {
@@ -109,11 +111,66 @@ export function createClusterUI(ctx) {
 
   async function uploadFiles(sid, files) {
     const fd = new FormData();
-    for (const f of files) fd.append("file", f, f.name);
+    for (const f of files) fd.append("file", f, uploadNameFor(f.name, f.type));
     const data = await api(`/api/cluster/${sid}/members`, { method: "POST", body: fd });
     upsert(data.subject);
     if (data.errors?.length) ctx.toast?.(data.errors.join("\n"));
     return data.subject;
+  }
+
+  /** Files a file manager copied, when the browser passed only their paths (the server is local). */
+  async function addLocalPaths(sid, paths) {
+    const data = await api(`/api/cluster/${sid}/members`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ local_paths: paths }),
+    });
+    upsert(data.subject);
+    if (data.errors?.length) ctx.toast?.(data.errors.join("\n"));
+    return data.subject;
+  }
+
+  /** Run one add-media request for the open editor: busy state, error line, re-render. */
+  async function addMedia(sid, send) {
+    const drop = $("subject-drop");
+    drop?.classList.add("is-busy");
+    try {
+      await send();
+      fieldError("");
+    } catch (err) { fieldError(err.message || String(err)); }
+    $("subject-drop")?.classList.remove("is-busy");
+    if (cl.editingId === sid) renderEditor();
+    renderPanel();
+    ctx.onSubjectsChanged?.();
+  }
+
+  const isTextEntry = (el) => !!el && (el.isContentEditable || el.tagName === "TEXTAREA"
+    || (el.tagName === "INPUT" && !["checkbox", "radio", "range", "button", "submit", "file", "color"].includes(el.type)));
+
+  // Ctrl+V anywhere in the open subject editor adds the clipboard's files (images, clips,
+  // audio). Text pastes into a field are left alone.
+  function onPaste(e) {
+    if (!isOpen()) return;
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files = [...(dt.files || [])];
+    if (!files.length) {
+      for (const item of dt.items || []) {
+        if (item.kind !== "file") continue;
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    const sid = cl.editingId && byId(cl.editingId) ? cl.editingId : null;
+    if (files.length) {
+      e.preventDefault();
+      if (!sid) { fieldError("Create the subject first, then paste its media."); return; }
+      addMedia(sid, () => uploadFiles(sid, files));
+      return;
+    }
+    if (!sid || isTextEntry(document.activeElement)) return;
+    const paths = clipboardLocalPaths(dt.getData("text/uri-list"), dt.getData("text/plain"));
+    if (!paths.length) return;
+    e.preventDefault();
+    addMedia(sid, () => addLocalPaths(sid, paths));
   }
 
   /** Save chat media into a subject: {attachment_id} or {rel_path} (a finished render). */
@@ -197,6 +254,7 @@ export function createClusterUI(ctx) {
     const modal = $("subject-modal");
     modal?.addEventListener("click", (e) => { if (e.target === modal) closeEditor(); });
     $("btn-close-subject-modal")?.addEventListener("click", closeEditor);
+    document.addEventListener("paste", onPaste);
   }
 
   // ------------------------------------------------------------ editor
@@ -378,10 +436,10 @@ export function createClusterUI(ctx) {
 
       <div class="settings-section">
         <h4>Reference media <span class="muted subject-limits">${cnt("image")}/${lim.image} images · ${cnt("video")}/${lim.video} clips · ${cnt("audio")}/${lim.audio} audio</span></h4>
-        <div class="subject-drop" id="subject-drop">
+        <div class="subject-drop" id="subject-drop" tabindex="0" title="Drop files here, or click here and paste (Ctrl+V)">
           <input type="file" id="subject-file-input" multiple accept="image/*,video/*,audio/*" hidden />
           <button type="button" class="mini-action" id="btn-subject-add-media">+ Add media</button>
-          <span class="muted">or drop files here. Clips are stored without sound; their sound becomes a separate audio file you can enable as the subject's voice.</span>
+          <span class="muted">or drop or paste (Ctrl+V) files here. Clips are stored without sound; their sound becomes a separate audio file you can enable as the subject's voice.</span>
         </div>
         <div class="subject-members" id="subject-members"></div>
       </div>
@@ -493,18 +551,10 @@ export function createClusterUI(ctx) {
     $("btn-subject-done").addEventListener("click", closeEditor);
 
     const fileInput = $("subject-file-input");
-    const doUpload = async (files) => {
+    const doUpload = (files) => {
       if (!files?.length) return;
-      const drop = $("subject-drop");
-      drop?.classList.add("is-busy");
-      try {
-        await uploadFiles(sid, [...files]);
-        fieldError("");
-      } catch (err) { fieldError(err.message || String(err)); }
-      drop?.classList.remove("is-busy");
-      renderEditor();
-      renderPanel();
-      ctx.onSubjectsChanged?.();
+      const list = [...files];
+      addMedia(sid, () => uploadFiles(sid, list));
     };
     $("btn-subject-add-media").addEventListener("click", () => fileInput.click());
     fileInput.addEventListener("change", () => { doUpload(fileInput.files); fileInput.value = ""; });

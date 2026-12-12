@@ -15,14 +15,18 @@ import {
 import { estimatePreflightVram, estimateUnetBaseGib } from "../web/vram_preflight.js";
 import { applyRemixToState, extractRemixPayload } from "../web/remix.js";
 import {
+  MEDIA_EXTS,
+  clipboardLocalPaths,
   composerSubjectChips,
   filterSubjects,
   findMentions,
   insertMention,
+  mediaKindForName,
   mentionAtCaret,
   refmodBadge,
   subjectCountsText,
   subjectsForRender,
+  uploadNameFor,
 } from "../web/cluster.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -238,4 +242,37 @@ test("renders and remix carry a reply's subjects with their labels", () => {
   assert.equal(st.subjectLabels[1].labels.visual[0], "<Picture 2>");
   const img = extractRemixPayload({ mode: "KREA2_T2I", prompt: "x", subjects: meta.subjects });
   assert.deepEqual(img.subjects, []);
+});
+
+test("pasted media: upload names from MIME, local paths from file-manager copies", () => {
+  // The client's extension lists must match the server's, which types members by extension.
+  const py = fs.readFileSync(path.join(ROOT, "server", "cluster.py"), "utf8");
+  for (const [kind, name] of [["image", "IMAGE_EXTS"], ["video", "VIDEO_EXTS"], ["audio", "AUDIO_EXTS"]]) {
+    const m = py.match(new RegExp(`^${name} = \\{([^}]*)\\}`, "m"));
+    assert.ok(m, `${name} not found in server/cluster.py`);
+    const server = [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]).sort();
+    assert.deepEqual([...MEDIA_EXTS[kind]].sort(), server, `${kind} extensions drifted from server/cluster.py`);
+  }
+
+  assert.equal(mediaKindForName("/a/b/Clip.MOV"), "video");
+  assert.equal(mediaKindForName("voice.m4a"), "audio");
+  assert.equal(mediaKindForName("notes.txt"), null);
+  assert.equal(mediaKindForName("archive.png.zip"), null);
+
+  assert.equal(uploadNameFor("shot.png", "image/png"), "shot.png");
+  assert.equal(uploadNameFor("image", "image/png"), "image.png");
+  assert.equal(uploadNameFor("blob", "audio/mpeg"), "blob.mp3");
+  assert.equal(uploadNameFor("", "video/quicktime"), "pasted.mov");
+  assert.equal(uploadNameFor("clip.bin", "video/webm; codecs=vp9"), "clip.webm");
+  assert.equal(uploadNameFor("doc.pdf", "application/pdf"), "doc.pdf");  // left for the server to refuse
+
+  // text/uri-list from a file manager: comments skipped, %-escapes decoded, non-media and remote dropped
+  assert.deepEqual(
+    clipboardLocalPaths("# copied\r\nfile:///home/u/My%20Pics/a.png\r\nfile:///home/u/notes.txt\r\nhttps://x.test/b.png\r\nfile://localhost/srv/v.mp4\r\nfile://otherhost/c.png", ""),
+    ["/home/u/My Pics/a.png", "/srv/v.mp4"]);
+  // plain text counts only when every line is a path or file:// URI
+  assert.deepEqual(clipboardLocalPaths("", "/home/u/a.wav\nfile:///home/u/b.flac\n/home/u/a.wav"), ["/home/u/a.wav", "/home/u/b.flac"]);
+  assert.deepEqual(clipboardLocalPaths("", "see /home/u/a.png for the look"), []);
+  assert.deepEqual(clipboardLocalPaths("", "relative/a.png"), []);
+  assert.deepEqual(clipboardLocalPaths("", ""), []);
 });

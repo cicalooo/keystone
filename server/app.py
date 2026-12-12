@@ -86,7 +86,7 @@ from pipeline.vision_llm import (
     reference_audio_labels,
 )
 from pipeline.loader import KeystonePipeline
-from server.cluster import ClusterService
+from server.cluster import ClusterService, kind_for as cluster_kind_for
 from server.downloads import DownloadManager
 from server.store import StudioStore
 from server.vault import VaultError, VaultLockedError
@@ -3225,9 +3225,31 @@ class StudioServer:
         )
         return self.cluster.attach_members(sid, records)
 
+    @staticmethod
+    def _cluster_local_source(raw: Any) -> Path:
+        """A local file the user pasted as a path (a file manager copy the browser passed
+        only as text). Read only when it resolves to a regular, readable file of a type a
+        subject takes, so a symlink named like media cannot pull in anything else."""
+        text = str(raw or "").strip()
+        path = Path(text)
+        if not text or not path.is_absolute():
+            raise ClusterError("Not an absolute file path.")
+        try:
+            src = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise ClusterError("File not found.") from None
+        if not src.is_file():
+            raise ClusterError("Not a file.")
+        if cluster_kind_for(src) is None:
+            raise ClusterError("Unsupported file type. Use an image, video or audio file.")
+        if not os.access(src, os.R_OK):
+            raise ClusterError("Permission denied.")
+        return src
+
     async def handle_cluster_add_members(self, request: web.Request) -> web.Response:
         """Add media to a subject: multipart ``file`` fields, or JSON ``{"attachment_id"}``
-        (a chat upload) / ``{"rel_path"}`` (a finished render)."""
+        (a chat upload) / ``{"rel_path"}`` (a finished render) / ``{"local_paths": [...]}``
+        (files pasted from a file manager)."""
         if denied := self._check_stream_access(request):
             return denied
         sid = request.match_info["id"]
@@ -3270,8 +3292,23 @@ class StudioServer:
                     if not src.is_relative_to(self.output_root) or not src.is_file():
                         return web.json_response({"error": "Output file not found"}, status=404)
                     subject = await self._cluster_ingest(sid, src, src.name, move=False)
+                elif "local_paths" in body:
+                    paths = body.get("local_paths")
+                    if not isinstance(paths, list) or not paths or len(paths) > sum(H3_LIMITS.values()):
+                        return web.json_response(
+                            {"error": f"local_paths takes 1 to {sum(H3_LIMITS.values())} paths."}, status=400)
+                    for raw in paths:
+                        shown = Path(str(raw or "")).name or str(raw)
+                        try:
+                            src = self._cluster_local_source(raw)
+                            subject = await self._cluster_ingest(sid, src, src.name, move=False)
+                        except ClusterError as exc:
+                            errors.append(f"{shown}: {exc}")
+                        except OSError as exc:
+                            errors.append(f"{shown}: {exc.strerror or exc}")
                 else:
-                    return web.json_response({"error": "Send files, attachment_id or rel_path."}, status=400)
+                    return web.json_response(
+                        {"error": "Send files, attachment_id, rel_path or local_paths."}, status=400)
         except KeyError:
             return web.json_response({"error": "Subject not found"}, status=404)
         except ClusterError as exc:

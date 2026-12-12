@@ -383,6 +383,46 @@ def test_cluster_endpoints_crud_upload_and_compile_events(tmp_path):
     asyncio.run(_run())
 
 
+def test_cluster_add_members_from_pasted_local_paths(tmp_path):
+    """A file manager copy the browser passed only as paths: media files are copied in,
+    everything else is refused per path, and a symlink named like media is not followed."""
+    async def _run():
+        _pipe, _st, app = _app(tmp_path)
+        srv: StudioServer = app["studio_server"]
+        src_dir = tmp_path / "pasted"
+        src_dir.mkdir()
+        img = _png(src_dir / "My Photo.png")
+        (src_dir / "notes.txt").write_text("secret")
+        (src_dir / "sneaky.png").symlink_to(src_dir / "notes.txt")
+        (src_dir / "folder.png").mkdir()
+        async with TestClient(TestServer(app)) as client:
+            hdrs = await _client_headers(client)
+            sid = (await (await client.post("/api/cluster", headers=hdrs, json={"name": "Alice"})).json())["subject"]["id"]
+            paths = [str(img), str(src_dir / "notes.txt"), str(src_dir / "sneaky.png"), str(src_dir / "folder.png"),
+                     "relative/a.png", str(src_dir / "missing.png")]
+            r = await client.post(f"/api/cluster/{sid}/members", headers=hdrs, json={"local_paths": paths})
+            body = await r.json()
+            assert r.status == 200, body
+            members = body["subject"]["members"]
+            assert [m["kind"] for m in members] == ["image"] and members[0]["filename"] == "My Photo.png"
+            assert len(body["errors"]) == 5
+            assert any(e.startswith("sneaky.png:") and "Unsupported" in e for e in body["errors"])
+            stored = list(srv.cluster.subject_dir(sid).iterdir())
+            assert img.exists() and not any(p.suffix == ".txt" for p in stored)  # copied, never moved
+            assert all(b"secret" not in p.read_bytes() for p in stored if p.is_file())
+
+            r = await client.post(f"/api/cluster/{sid}/members", headers=hdrs, json={"local_paths": [str(src_dir / "notes.txt")]})
+            assert r.status == 400 and "Unsupported" in (await r.json())["error"]
+            for bad in ([], "x.png", [str(img)] * 16):
+                r = await client.post(f"/api/cluster/{sid}/members", headers=hdrs, json={"local_paths": bad})
+                assert r.status == 400
+            # the session token is still required
+            r = await client.post(f"/api/cluster/{sid}/members", json={"local_paths": [str(img)]})
+            assert r.status == 403
+
+    asyncio.run(_run())
+
+
 def test_generate_expands_subjects_and_rewrites_mentions(tmp_path):
     pipe, st, app = _app(tmp_path)
     srv: StudioServer = app["studio_server"]
