@@ -28,6 +28,16 @@ import {
   subjectsForRender,
   uploadNameFor,
 } from "../web/cluster.js";
+import {
+  filterModelItems,
+  highlightLabel,
+  matchesTerms,
+  modelFolder,
+  modelLabel,
+  modelSlotGroups,
+  queryTerms,
+  schemaFieldGroups,
+} from "../web/model_combo.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -275,4 +285,57 @@ test("pasted media: upload names from MIME, local paths from file-manager copies
   assert.deepEqual(clipboardLocalPaths("", "see /home/u/a.png for the look"), []);
   assert.deepEqual(clipboardLocalPaths("", "relative/a.png"), []);
   assert.deepEqual(clipboardLocalPaths("", ""), []);
+});
+
+test("stack model slots list every file of their type, name matches first", () => {
+  const disc = {
+    all_unets: ["minimax_h3_ref2va.safetensors", "krea2_turbo.safetensors", "flux/flux_dev.safetensors", "my_tune.safetensors"],
+    h3_unets: ["minimax_h3_ref2va.safetensors"],
+    krea2_unets: ["krea2_turbo.safetensors", "gone.safetensors"],
+    h3_image_unets: [],
+    vaes: ["sol_vae.safetensors", "audio_vae.safetensors", "ae.safetensors"],
+    audio_vaes: ["audio_vae.safetensors"],
+    loras: ["krea2_identity_edit_v2.safetensors", "style.safetensors"],
+    krea2_edit_loras: { identity_v2: ["krea2_identity_edit_v2.safetensors"] },
+  };
+  const h3 = modelSlotGroups(disc, "minimax_h3", "unet");
+  assert.deepEqual(h3.suggested, ["minimax_h3_ref2va.safetensors"]);
+  assert.deepEqual(h3.others, ["krea2_turbo.safetensors", "flux/flux_dev.safetensors", "my_tune.safetensors"]);
+  assert.equal(h3.noun, "diffusion models");
+  // suggestions not on disk any more are dropped; no suggestions → everything in "others"
+  assert.deepEqual(modelSlotGroups(disc, "krea2_turbo_kredit", "unet").suggested, ["krea2_turbo.safetensors"]);
+  assert.equal(modelSlotGroups(disc, "minimax_h3_image", "unet").others.length, 4);
+  const avae = modelSlotGroups(disc, "minimax_h3", "audio_vae");
+  assert.deepEqual([...avae.suggested, ...avae.others], ["audio_vae.safetensors", "sol_vae.safetensors", "ae.safetensors"]);
+  const lora = modelSlotGroups(disc, "krea2_turbo_kredit", "edit_loras.identity_v2");
+  assert.deepEqual(lora, { suggested: ["krea2_identity_edit_v2.safetensors"], others: ["style.safetensors"], noun: "LoRAs" });
+  assert.deepEqual(modelSlotGroups({}, "minimax_h3", "unet"), { suggested: [], others: [], noun: "diffusion models" });
+
+  const f = schemaFieldGroups({ options: ["", "b", "a", "c"], suggested: ["b"], noun: "LoRAs" });
+  assert.deepEqual(f, { blank: true, suggested: ["b"], others: ["a", "c"], noun: "LoRAs" });
+});
+
+test("model filter: every typed word must match, separators optional, matches highlighted", () => {
+  const items = [
+    { value: "minimax_h3_ref2va_int8.safetensors", label: "minimax_h3_ref2va_int8" },
+    { value: "minimax_h3_image_pruned.safetensors", label: "minimax_h3_image_pruned" },
+    { value: "krea2/krea2_turbo.safetensors", label: "krea2_turbo" },
+  ];
+  const names = (q) => filterModelItems(items, q).map((it) => it.label);
+  assert.equal(names("").length, 3);
+  assert.deepEqual(names("h3"), ["minimax_h3_ref2va_int8", "minimax_h3_image_pruned"]);
+  assert.deepEqual(names("H3 IMAGE"), ["minimax_h3_image_pruned"]);
+  assert.deepEqual(names("h3image"), ["minimax_h3_image_pruned"]);
+  assert.deepEqual(names("int8 ref"), ["minimax_h3_ref2va_int8"]);
+  assert.deepEqual(names("krea2/"), ["krea2_turbo"]);      // folder part of the path counts
+  assert.deepEqual(names("sdxl"), []);
+  assert.deepEqual(queryTerms("  A  b "), ["a", "b"]);
+  assert.equal(matchesTerms("flux-dev.fp8", ["fluxdev"]), true);
+
+  assert.equal(highlightLabel("minimax_h3_image", ["h3", "image"]), "minimax_<mark>h3</mark>_<mark>image</mark>");
+  assert.equal(highlightLabel("a<b>", ["b"]), "a&lt;<mark>b</mark>&gt;");
+  assert.equal(highlightLabel("aaa", ["aa"]), "<mark>aa</mark>a");
+  assert.equal(modelLabel("flux/flux_dev.safetensors"), "flux_dev");
+  assert.equal(modelFolder("a/b/c.safetensors"), "a/b");
+  assert.equal(modelFolder("c.safetensors"), "");
 });

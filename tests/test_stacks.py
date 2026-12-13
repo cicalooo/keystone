@@ -344,6 +344,11 @@ def test_video_defaults_and_stack_autoheal_exclude_image_weights(tmp_path):
     h3_vid["components"]["video_vae"] = "minimax_h3_image_vae_fp16.safetensors"
     h3_vid["components"]["audio_vae"] = "minimax_h3_image_vae_fp16.safetensors"
     save_stacks(cfg, stacks)
+    # Pollution came from an early wiring bug, so only pre-v3 files get the repair.
+    stacks_path = state_dir / "stacks.json"
+    legacy = json.loads(stacks_path.read_text(encoding="utf-8"))
+    legacy["version"] = 2
+    stacks_path.write_text(json.dumps(legacy), encoding="utf-8")
 
     # Now add real MiniMax H3 Video weights and reload
     _touch(store / "diffusion_models" / "minimax_h3_fl2va_pruned_w6a8.safetensors")
@@ -361,6 +366,15 @@ def test_video_defaults_and_stack_autoheal_exclude_image_weights(tmp_path):
     assert h3_healed["components"]["unet"] == "minimax_h3_fl2va_pruned_w6a8.safetensors"
     assert h3_healed["components"]["video_vae"] == "minimax_h3_sol_vae.safetensors"
     assert h3_healed["components"]["audio_vae"] == "minimax_h3_audio_vae.safetensors"
+    assert json.loads(stacks_path.read_text(encoding="utf-8"))["version"] == 3
+
+    # From v3 on, a model picked from the full list stays, whatever its name says.
+    h3_healed["components"]["unet"] = "krea2_turbo_int8_convrot.safetensors"
+    h3_healed["components"]["audio_vae"] = "minimax_h3_image_vae_fp16.safetensors"
+    save_stacks(cfg2, healed)
+    kept = next(s for s in load_stacks(cfg2, cfg2.discovered_models) if s["id"] == DEFAULT_H3_STACK_ID)
+    assert kept["components"]["unet"] == "krea2_turbo_int8_convrot.safetensors"
+    assert kept["components"]["audio_vae"] == "minimax_h3_image_vae_fp16.safetensors"
 
 
 def test_stack_override_schema_only_exposes_weights_and_loader(tmp_path):
@@ -442,3 +456,74 @@ def test_stack_override_schema_only_exposes_weights_and_loader(tmp_path):
             await pipe.close()
 
     asyncio.run(_check())
+
+
+def test_stack_model_slots_offer_every_file_of_their_type(tmp_path):
+    """Model dropdowns list every diffusion model / text encoder / VAE / LoRA for every adapter,
+    with the adapter's name matches first, instead of only the files whose names match."""
+    from pipeline.stacks import DEFAULT_H3_IMAGE_STACK_ID
+
+    store = tmp_path / "models"
+    unets = [
+        "minimax_h3_ref2va.safetensors",
+        "minimax_h3_image_pruned.safetensors",
+        "krea2_turbo_int8.safetensors",
+        "my_finetune.safetensors",
+        "flux/flux_dev.safetensors",
+    ]
+    for u in unets:
+        _touch(store / "diffusion_models" / u)
+    for c in ("minimax_clip.safetensors", "qwen3vl_4b.safetensors", "t5xxl.safetensors"):
+        _touch(store / "text_encoders" / c)
+    for v in ("minimax_h3_sol_vae.safetensors", "minimax_h3_audio_vae.safetensors", "qwen_image_vae.safetensors", "ae.safetensors"):
+        _touch(store / "vae" / v)
+    _touch(store / "loras" / "krea2_identity_edit_v2.safetensors")
+    _touch(store / "loras" / "user_style_lora.safetensors")
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({
+        "state_dir": str(tmp_path / "state"),
+        "model_stores": {"comfy_model_dirs": [str(store)], "llm_model_dirs": []},
+        "comfy": {"comfy_root": str(tmp_path / "no_comfy")},
+    }), encoding="utf-8")
+    cfg = load_pipeline_config(cfg_path)
+    disc = cfg.discovered_models
+    by_id = {s["id"]: s for s in load_stacks(cfg, disc)}
+
+    def fields(stack_id):
+        return {f["key"]: f for f in build_stack_override_schema(by_id[stack_id], disc)["fields"]}
+
+    expect_unets = {u.replace("\\", "/") for u in unets}
+    for sid, first in (
+        (DEFAULT_H3_STACK_ID, "minimax_h3_ref2va.safetensors"),
+        (DEFAULT_KREA2_STACK_ID, "krea2_turbo_int8.safetensors"),
+        (DEFAULT_H3_IMAGE_STACK_ID, "minimax_h3_image_pruned.safetensors"),
+    ):
+        f = fields(sid)
+        unet = f["components.unet"]
+        assert set(unet["options"]) == expect_unets, sid
+        assert unet["options"][0] == first and unet["suggested"][0] == first
+        assert unet["noun"] == "diffusion models"
+        assert len(f["components.clip"]["options"]) == 3
+        for key in ("components.vae", "components.video_vae", "components.audio_vae"):
+            if key in f:
+                assert len(f[key]["options"]) == 4, (sid, key)
+
+    vid = fields(DEFAULT_H3_STACK_ID)
+    assert vid["components.audio_vae"]["options"][0] == "minimax_h3_audio_vae.safetensors"
+    assert "minimax_h3_audio_vae.safetensors" not in vid["components.video_vae"]["suggested"]
+    k2 = fields(DEFAULT_KREA2_STACK_ID)
+    ident = k2["components.edit_loras.identity_v2"]
+    assert ident["options"] == ["", "krea2_identity_edit_v2.safetensors", "user_style_lora.safetensors"]
+    assert ident["suggested"] == ["krea2_identity_edit_v2.safetensors"]
+
+
+def test_frontend_slot_sources_mirror_the_server_table():
+    import re
+
+    from pipeline.stacks import _SLOT_SOURCES
+
+    js = (KEYSTONE_ROOT / "web" / "model_combo.js").read_text(encoding="utf-8")
+    block = re.search(r"// slot-sources:begin\s*export const SLOT_SOURCES = (\{.*?\});\s*// slot-sources:end", js, re.S)
+    assert block, "SLOT_SOURCES markers missing from web/model_combo.js"
+    assert json.loads(block.group(1)) == _SLOT_SOURCES

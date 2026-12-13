@@ -25,6 +25,78 @@ _EDIT_LORA_RECIPES: dict[str, str] = {
     "identity_v1_2": "krea2_edit_loras",
 }
 
+# stacks.json format. Version 3 stops second-guessing component picks: files older than v3
+# get the one-time repair for video stacks polluted by image weights (an early wiring bug).
+STACKS_VERSION = 3
+
+# Every stack model slot offers every file of its type ("all", a discovered_models key).
+# "suggested" lists, per adapter, the name-matched discovery lists shown first; dotted keys
+# index nested lists. Mirrored as SLOT_SOURCES in web/model_combo.js (kept in sync by a test).
+_SLOT_SOURCES: dict[str, dict[str, Any]] = {
+    "unet": {
+        "all": "all_unets",
+        "noun": "diffusion models",
+        "suggested": {
+            "minimax_h3": ["h3_unets"],
+            "minimax_h3_image": ["h3_image_unets"],
+            "krea2_turbo_kredit": ["krea2_unets"],
+        },
+    },
+    "clip": {
+        "all": "text_encoders",
+        "noun": "text encoders",
+        "suggested": {
+            "minimax_h3": ["h3_clips"],
+            "minimax_h3_image": ["h3_clips"],
+            "krea2_turbo_kredit": ["krea2_clips"],
+        },
+    },
+    "vae": {
+        "all": "vaes",
+        "noun": "VAEs",
+        "suggested": {"minimax_h3_image": ["h3_image_vaes"], "krea2_turbo_kredit": ["krea2_vaes"]},
+    },
+    "video_vae": {"all": "vaes", "noun": "VAEs", "suggested": {"minimax_h3": ["video_vaes"]}},
+    "audio_vae": {"all": "vaes", "noun": "VAEs", "suggested": {"minimax_h3": ["audio_vaes"]}},
+    "edit_loras.identity_v2": {
+        "all": "loras",
+        "noun": "LoRAs",
+        "suggested": {"krea2_turbo_kredit": ["krea2_edit_loras.identity_v2"]},
+    },
+    "edit_loras.general_v2": {
+        "all": "loras",
+        "noun": "LoRAs",
+        "suggested": {"krea2_turbo_kredit": ["krea2_edit_loras.general_v2"]},
+    },
+    "edit_loras.identity_v1_2": {
+        "all": "loras",
+        "noun": "LoRAs",
+        "suggested": {"krea2_turbo_kredit": ["krea2_edit_loras.identity_v1_2"]},
+    },
+}
+
+
+def _discovered_list(discovered: dict[str, Any], dotted: str) -> list[str]:
+    cur: Any = discovered
+    for part in dotted.split("."):
+        cur = cur.get(part) if isinstance(cur, dict) else None
+    return [str(x) for x in cur] if isinstance(cur, list) else []
+
+
+def stack_slot_options(adapter: str, slot: str, discovered: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return (suggested, options) for a stack model slot.
+
+    options holds every discovered file of the slot's type, name-matched suggestions first;
+    a picked file is never limited to the files whose names match the adapter.
+    """
+    src = _SLOT_SOURCES[slot]
+    everything = _discovered_list(discovered, src["all"])
+    suggested = _dedupe_merge(*(_discovered_list(discovered, k) for k in src["suggested"].get(adapter, [])))
+    if everything:
+        present = set(everything)
+        suggested = [s for s in suggested if s in present]
+    return suggested, _dedupe_merge(suggested, everything)
+
 
 def stacks_file_path(cfg: PipelineConfig) -> Path:
     return Path(cfg.state_dir).expanduser() / "stacks.json"
@@ -249,8 +321,18 @@ def synthesize_default_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | 
     return [h3_stack, krea2_stack, h3_image_stack]
 
 
-def _backfill_empty_slots(stacks: list[dict[str, Any]], cfg: PipelineConfig, discovered: dict[str, Any]) -> bool:
-    """Fill empty stack component slots when matching local files appear on disk."""
+def _backfill_empty_slots(
+    stacks: list[dict[str, Any]],
+    cfg: PipelineConfig,
+    discovered: dict[str, Any],
+    *,
+    repair_polluted: bool = False,
+) -> bool:
+    """Fill empty stack component slots when matching local files appear on disk.
+
+    repair_polluted also swaps image weights out of video stacks; it runs only for stacks.json
+    files older than STACKS_VERSION, so a model the user picks from the full list stays put.
+    """
     changed = False
     preferred_rank = getattr(cfg.krea2, "preferred_lora_rank", "full")
     for st in stacks:
@@ -353,42 +435,42 @@ def _backfill_empty_slots(stacks: list[dict[str, Any]], cfg: PipelineConfig, dis
                 )
 
             cur_unet = str(comps.get("unet") or "")
-            if (not cur_unet or _is_polluted_video_unet(cur_unet)):
+            if not cur_unet or (repair_polluted and _is_polluted_video_unet(cur_unet)):
                 repl_unet = cfg.comfy.default_unet or (list(discovered.get("h3_unets") or []) or [""])[0]
                 if repl_unet and repl_unet != cur_unet:
                     comps["unet"] = repl_unet
                     changed = True
-                elif cur_unet and _is_polluted_video_unet(cur_unet):
+                elif cur_unet:
                     comps["unet"] = ""
                     changed = True
 
             cur_clip = str(comps.get("clip") or "")
-            if not cur_clip or cur_clip in bad_video_clips:
+            if not cur_clip or (repair_polluted and cur_clip in bad_video_clips):
                 repl_clip = cfg.comfy.default_clip or (list(discovered.get("h3_clips") or []) or [""])[0]
                 if repl_clip and repl_clip != cur_clip:
                     comps["clip"] = repl_clip
                     changed = True
-                elif cur_clip and cur_clip in bad_video_clips:
+                elif cur_clip:
                     comps["clip"] = ""
                     changed = True
 
             cur_vvae = str(comps.get("video_vae") or "")
-            if not cur_vvae or _is_polluted_video_vae(cur_vvae):
+            if not cur_vvae or (repair_polluted and _is_polluted_video_vae(cur_vvae)):
                 repl_vvae = cfg.comfy.default_video_vae or (list(discovered.get("video_vaes") or []) or [""])[0]
                 if repl_vvae and repl_vvae != cur_vvae:
                     comps["video_vae"] = repl_vvae
                     changed = True
-                elif cur_vvae and _is_polluted_video_vae(cur_vvae):
+                elif cur_vvae:
                     comps["video_vae"] = ""
                     changed = True
 
             cur_avae = str(comps.get("audio_vae") or "")
-            if not cur_avae or _is_polluted_audio_vae(cur_avae):
+            if not cur_avae or (repair_polluted and _is_polluted_audio_vae(cur_avae)):
                 repl_avae = cfg.comfy.default_audio_vae or (list(discovered.get("audio_vaes") or []) or [""])[0]
                 if repl_avae and repl_avae != cur_avae:
                     comps["audio_vae"] = repl_avae
                     changed = True
-                elif cur_avae and _is_polluted_audio_vae(cur_avae):
+                elif cur_avae:
                     comps["audio_vae"] = ""
                     changed = True
     return changed
@@ -410,9 +492,9 @@ def load_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | None = None) -
                     if version < 2 and not any(s.get("adapter") == "minimax_h3_image" for s in stacks):
                         stacks.append(_synthesize_h3_image_stack(cfg, disc))
                         dirty = True
-                    if _backfill_empty_slots(stacks, cfg, disc):
+                    if _backfill_empty_slots(stacks, cfg, disc, repair_polluted=version < STACKS_VERSION):
                         dirty = True
-                    if dirty or version < 2:
+                    if dirty or version < STACKS_VERSION:
                         save_stacks(cfg, stacks)
                     return stacks
         except (OSError, json.JSONDecodeError):
@@ -425,7 +507,7 @@ def load_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | None = None) -
 
 def save_stacks(cfg: PipelineConfig, stacks: list[dict[str, Any]]) -> Path:
     payload = {
-        "version": 2,
+        "version": STACKS_VERSION,
         "updated_at": time.time(),
         "stacks": stacks,
     }
@@ -652,7 +734,7 @@ def build_stack_override_schema(
     discovered: dict[str, Any],
     object_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return dynamic Stack Overrides fields filtered by adapter and ComfyUI /object_info."""
+    """Return Stack Overrides fields: every model file per slot (name matches first) and loader dtypes from /object_info."""
     adapter = stack.get("adapter") or "minimax_h3"
     weight_dtypes = _combo_options_from_object_info(
         object_info,
@@ -667,55 +749,54 @@ def build_stack_override_schema(
         ["default", "fp16", "bf16", "fp32"],
     )
 
+    def model_field(slot: str, label: str) -> dict[str, Any]:
+        suggested, options = stack_slot_options(adapter, slot, discovered)
+        if slot.startswith("edit_loras."):
+            options = [""] + options
+        return {
+            "key": f"components.{slot}",
+            "label": label,
+            "type": "select",
+            "options": options,
+            "suggested": suggested,
+            "noun": _SLOT_SOURCES[slot]["noun"],
+        }
+
+    loader_fields: list[dict[str, Any]] = [
+        {"key": "loader.unet_weight_dtype", "label": "UNET Dtype", "type": "select", "options": weight_dtypes},
+        {"key": "loader.compute_dtype", "label": "Compute Dtype", "type": "select", "options": compute_dtypes},
+        {"key": "loader.clip_device", "label": "CLIP Device", "type": "select", "options": ["default", "cpu"]},
+        {"key": "loader.enable_fp16_accumulation", "label": "FP16 Accumulation", "type": "checkbox"},
+    ]
+
     if adapter == "krea2_turbo_kredit":
-        unets = list(discovered.get("krea2_unets") or discovered.get("all_unets") or [])
-        clips = list(discovered.get("krea2_clips") or discovered.get("text_encoders") or [])
-        vaes = list(discovered.get("krea2_vaes") or discovered.get("vaes") or [])
-        loras = list(discovered.get("loras") or [])
         return {
             "stack_id": stack.get("id"),
             "adapter": adapter,
             "modality": "image",
             "cfg_locked": 1.0,
             "fields": [
-                {"key": "components.unet", "label": "UNET (Krea 2 Turbo)", "type": "select", "options": unets},
-                {"key": "components.clip", "label": "CLIP (Qwen3-VL 4B)", "type": "select", "options": clips},
-                {"key": "components.vae", "label": "VAE (Qwen Image)", "type": "select", "options": vaes},
-                {"key": "loader.unet_weight_dtype", "label": "UNET Dtype", "type": "select", "options": weight_dtypes},
-                {"key": "loader.compute_dtype", "label": "Compute Dtype", "type": "select", "options": compute_dtypes},
-                {"key": "loader.clip_device", "label": "CLIP Device", "type": "select", "options": ["default", "cpu"]},
-                {"key": "loader.enable_fp16_accumulation", "label": "FP16 Accumulation", "type": "checkbox"},
-                {"key": "components.edit_loras.identity_v2", "label": "Identity V2 LoRA", "type": "select", "options": [""] + loras},
-                {"key": "components.edit_loras.general_v2", "label": "General Edit V2 LoRA", "type": "select", "options": [""] + loras},
-                {"key": "components.edit_loras.identity_v1_2", "label": "Identity V1.2 LoRA", "type": "select", "options": [""] + loras},
+                model_field("unet", "UNET (Krea 2 Turbo)"),
+                model_field("clip", "CLIP (Qwen3-VL 4B)"),
+                model_field("vae", "VAE (Qwen Image)"),
+                *loader_fields,
+                model_field("edit_loras.identity_v2", "Identity V2 LoRA"),
+                model_field("edit_loras.general_v2", "General Edit V2 LoRA"),
+                model_field("edit_loras.identity_v1_2", "Identity V1.2 LoRA"),
             ],
         }
 
     if adapter == "minimax_h3_image":
-        unets = _dedupe_merge(
-            discovered.get("h3_image_unets"),
-            discovered.get("h3_unets"),
-            discovered.get("all_unets"),
-        )
-        clips = _dedupe_merge(discovered.get("h3_clips"), discovered.get("text_encoders"))
-        vaes = _dedupe_merge(
-            discovered.get("h3_image_vaes"),
-            discovered.get("video_vaes"),
-            discovered.get("vaes"),
-        )
         return {
             "stack_id": stack.get("id"),
             "adapter": adapter,
             "modality": "image",
             "cfg_locked": 1.0,
             "fields": [
-                {"key": "components.unet", "label": "UNET (MiniMax H3 Image / Video)", "type": "select", "options": unets},
-                {"key": "components.clip", "label": "CLIP (MiniMax Qwen3-VL)", "type": "select", "options": clips},
-                {"key": "components.vae", "label": "VAE (MiniMax H3 Image / Video)", "type": "select", "options": vaes},
-                {"key": "loader.unet_weight_dtype", "label": "UNET Dtype", "type": "select", "options": weight_dtypes},
-                {"key": "loader.compute_dtype", "label": "Compute Dtype", "type": "select", "options": compute_dtypes},
-                {"key": "loader.clip_device", "label": "CLIP Device", "type": "select", "options": ["default", "cpu"]},
-                {"key": "loader.enable_fp16_accumulation", "label": "FP16 Accumulation", "type": "checkbox"},
+                model_field("unet", "UNET (MiniMax H3 Image / Video)"),
+                model_field("clip", "CLIP (MiniMax Qwen3-VL)"),
+                model_field("vae", "VAE (MiniMax H3 Image / Video)"),
+                *loader_fields,
             ],
         }
 
@@ -725,14 +806,11 @@ def build_stack_override_schema(
         "adapter": adapter,
         "modality": "video",
         "fields": [
-            {"key": "components.unet", "label": "UNET", "type": "select", "options": list(discovered.get("h3_unets") or discovered.get("all_unets") or [])},
-            {"key": "components.clip", "label": "CLIP", "type": "select", "options": list(discovered.get("text_encoders") or [])},
-            {"key": "components.video_vae", "label": "Video VAE", "type": "select", "options": list(discovered.get("video_vaes") or [])},
-            {"key": "components.audio_vae", "label": "Audio VAE", "type": "select", "options": list(discovered.get("audio_vaes") or [])},
-            {"key": "loader.unet_weight_dtype", "label": "UNET Dtype", "type": "select", "options": weight_dtypes},
-            {"key": "loader.compute_dtype", "label": "Compute Dtype", "type": "select", "options": compute_dtypes},
-            {"key": "loader.clip_device", "label": "CLIP Device", "type": "select", "options": ["default", "cpu"]},
-            {"key": "loader.enable_fp16_accumulation", "label": "FP16 Accumulation", "type": "checkbox"},
+            model_field("unet", "UNET"),
+            model_field("clip", "CLIP"),
+            model_field("video_vae", "Video VAE"),
+            model_field("audio_vae", "Audio VAE"),
+            *loader_fields,
         ],
     }
 

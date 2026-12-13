@@ -13,6 +13,7 @@ import { estimatePreflightVram } from "./vram_preflight.js";
 import { applyRemixToState, extractRemixPayload } from "./remix.js";
 import { composerSubjectChips, subjectsForRender } from "./cluster.js";
 import { createClusterUI } from "./cluster_ui.js";
+import { enhanceModelSelect, fillModelSelect, modelSlotGroups, schemaFieldGroups } from "./model_combo.js";
 
 const ASPECT_RATIO_GROUPS = [
   {
@@ -4918,40 +4919,17 @@ function connectWs() {
 /* ------------------ Populate Selectors & Hydrate Saved Config ------------------ */
 
 function populateModelDropdowns(discovered, comfyCfg) {
-  const h3Unets = discovered?.h3_unets || [];
-  const allUnets = discovered?.all_unets || h3Unets;
-  const h3Set = new Set(h3Unets);
-  const otherUnets = allUnets.filter((u) => !h3Set.has(u));
-  let unetHtml = "";
-  if (h3Unets.length) {
-    unetHtml += `<optgroup label="MiniMax H3 Checkpoints">${h3Unets
-      .map((u) => `<option value="${escapeHtml(u)}" title="${escapeHtml(u)}">${escapeHtml(shortModelName(u))}</option>`)
-      .join("")}</optgroup>`;
-  }
-  if (otherUnets.length) {
-    unetHtml += `<optgroup label="Other Diffusion Models">${otherUnets
-      .map((u) => `<option value="${escapeHtml(u)}" title="${escapeHtml(u)}">${escapeHtml(shortModelName(u))}</option>`)
-      .join("")}</optgroup>`;
-  }
-  if (!unetHtml && comfyCfg?.default_unet) {
-    unetHtml = `<option value="${escapeHtml(comfyCfg.default_unet)}">${escapeHtml(shortModelName(comfyCfg.default_unet))}</option>`;
-  }
-  $("pipe-unet").innerHTML = unetHtml;
-
-  const clips = discovered?.text_encoders?.length ? discovered.text_encoders : [comfyCfg?.default_clip].filter(Boolean);
-  $("pipe-clip").innerHTML = clips
-    .map((c) => `<option value="${escapeHtml(c)}" title="${escapeHtml(c)}">${escapeHtml(shortModelName(c))}</option>`)
-    .join("");
-
-  const vvaes = discovered?.video_vaes?.length ? discovered.video_vaes : (discovered?.vaes || [comfyCfg?.default_video_vae].filter(Boolean));
-  $("pipe-vvae").innerHTML = vvaes
-    .map((v) => `<option value="${escapeHtml(v)}" title="${escapeHtml(v)}">${escapeHtml(shortModelName(v))}</option>`)
-    .join("");
-
-  const avaes = discovered?.audio_vaes?.length ? discovered.audio_vaes : (discovered?.vaes || [comfyCfg?.default_audio_vae].filter(Boolean));
-  $("pipe-avae").innerHTML = avaes
-    .map((v) => `<option value="${escapeHtml(v)}" title="${escapeHtml(v)}">${escapeHtml(shortModelName(v))}</option>`)
-    .join("");
+  // Every model file of each type, the MiniMax H3 name matches first.
+  const disc = discovered || {};
+  const fill = (id, slot, current, fallback) => {
+    const g = modelSlotGroups(disc, "minimax_h3", slot);
+    if (!g.suggested.length && !g.others.length && fallback) g.others = [fallback];
+    fillModelSelect($(id), { ...g, current: current || fallback || "" });
+  };
+  fill("pipe-unet", "unet", state.unetName, comfyCfg?.default_unet);
+  fill("pipe-clip", "clip", state.clipName, comfyCfg?.default_clip);
+  fill("pipe-vvae", "video_vae", state.videoVaeName, comfyCfg?.default_video_vae);
+  fill("pipe-avae", "audio_vae", state.audioVaeName, comfyCfg?.default_audio_vae);
 
   const rawTaes = discovered?.tae_decoders || [];
   const lpTae = state.bootstrap?.config?.live_preview?.tae_decoder;
@@ -5200,6 +5178,16 @@ function wireUI() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => refreshConversations(e.target.value), 180);
   });
+
+  // Type-to-filter boxes on every stack model dropdown (the Stack Overrides schema adds its own).
+  for (const id of [
+    "pipe-unet", "pipe-clip", "pipe-vvae", "pipe-avae",
+    "se-krea2-unet", "se-krea2-clip", "se-krea2-vae", "se-lora-id-v2", "se-lora-gen-v2", "se-lora-id-v12",
+    "se-h3img-unet", "se-h3img-clip", "se-h3img-vae",
+    "se-h3-unet", "se-h3-clip", "se-h3-vvae", "se-h3-avae",
+  ]) {
+    enhanceModelSelect($(id));
+  }
 
   // Inline Pipeline Bar (immediate auto-save on every selection)
   $("pipe-mode").addEventListener("change", (e) => {
@@ -6793,13 +6781,18 @@ async function loadAndRenderStackOverrides(stack) {
     wrap.innerHTML = `<span>${escapeHtml(f.label)}</span>`;
     if (f.type === "select") {
       const sel = document.createElement("select");
-      const opts = [...new Set([...(f.options || []), ...(curVal ? [String(curVal)] : [])])];
-      sel.innerHTML = opts
-        .map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o ? shortModelName(o) : "(none)")}</option>`)
-        .join("");
-      sel.value = curVal ?? "";
-      sel.addEventListener("change", () => patchStackField(stack.id, f.key, sel.value));
       wrap.appendChild(sel);
+      if (f.key.startsWith("components.")) {
+        fillModelSelect(sel, { ...schemaFieldGroups(f), current: curVal ? String(curVal) : "" });
+        enhanceModelSelect(sel);
+      } else {
+        const opts = [...new Set([...(f.options || []), ...(curVal ? [String(curVal)] : [])])];
+        sel.innerHTML = opts
+          .map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o ? shortModelName(o) : "(none)")}</option>`)
+          .join("");
+        sel.value = curVal ?? "";
+      }
+      sel.addEventListener("change", () => patchStackField(stack.id, f.key, sel.value));
     } else {
       const inp = document.createElement("input");
       inp.type = "number";
@@ -6886,15 +6879,6 @@ async function renderModelsHubTab() {
   renderHfRecipes();
 }
 
-function _populateSelectOpts(selEl, items, currentVal, includeBlank = false) {
-  if (!selEl) return;
-  const list = [...new Set([...(includeBlank ? [""] : []), ...(items || []), ...(currentVal ? [currentVal] : [])])];
-  selEl.innerHTML = list
-    .map((v) => `<option value="${escapeHtml(v)}" title="${escapeHtml(v)}">${escapeHtml(v ? shortModelName(v) : "(none)")}</option>`)
-    .join("");
-  selEl.value = currentVal || "";
-}
-
 function _toggleStackEditorAdapter(adapter) {
   const isKrea = adapter === "krea2_turbo_kredit";
   const isH3Img = adapter === "minimax_h3_image";
@@ -6936,24 +6920,25 @@ function openStackEditor({ stack = null, duplicateFrom = null } = {}) {
   $("se-vram").value = Number(src?.est_vram_gib || (adapter === "krea2_turbo_kredit" ? 16.5 : 18.5));
   $("se-id-label").textContent = isEdit ? `id: ${stack.id}` : "id: auto-generated on save";
 
-  _populateSelectOpts($("se-krea2-unet"), disc.krea2_unets?.length ? disc.krea2_unets : (disc.all_unets || []), comps.unet || "", true);
-  _populateSelectOpts($("se-krea2-clip"), disc.krea2_clips?.length ? disc.krea2_clips : (disc.text_encoders || []), comps.clip || "", true);
-  _populateSelectOpts($("se-krea2-vae"), disc.krea2_vaes?.length ? disc.krea2_vaes : (disc.vaes || []), comps.vae || "", true);
+  // Every model file of each type for every adapter, the adapter's name matches first.
+  const fillSlot = (id, adapterId, slot, current, blank = true) =>
+    fillModelSelect($(id), { ...modelSlotGroups(disc, adapterId, slot), current: current || "", blank });
   const el = comps.edit_loras || {};
-  const allLoras = disc.loras || [];
-  _populateSelectOpts($("se-lora-id-v2"), disc.krea2_edit_loras?.identity_v2?.length ? disc.krea2_edit_loras.identity_v2 : allLoras, el.identity_v2 || "", true);
-  _populateSelectOpts($("se-lora-gen-v2"), disc.krea2_edit_loras?.general_v2?.length ? disc.krea2_edit_loras.general_v2 : allLoras, el.general_v2 || "", true);
-  _populateSelectOpts($("se-lora-id-v12"), disc.krea2_edit_loras?.identity_v1_2?.length ? disc.krea2_edit_loras.identity_v1_2 : allLoras, el.identity_v1_2 || "", true);
+  fillSlot("se-krea2-unet", "krea2_turbo_kredit", "unet", comps.unet);
+  fillSlot("se-krea2-clip", "krea2_turbo_kredit", "clip", comps.clip);
+  fillSlot("se-krea2-vae", "krea2_turbo_kredit", "vae", comps.vae);
+  fillSlot("se-lora-id-v2", "krea2_turbo_kredit", "edit_loras.identity_v2", el.identity_v2);
+  fillSlot("se-lora-gen-v2", "krea2_turbo_kredit", "edit_loras.general_v2", el.general_v2);
+  fillSlot("se-lora-id-v12", "krea2_turbo_kredit", "edit_loras.identity_v1_2", el.identity_v1_2);
 
-  const dedupe = (...arrs) => [...new Set(arrs.flat().filter(Boolean))];
-  _populateSelectOpts($("se-h3img-unet"), dedupe(disc.h3_image_unets, disc.h3_unets, disc.all_unets), comps.unet || "", true);
-  _populateSelectOpts($("se-h3img-clip"), dedupe(disc.h3_clips, disc.text_encoders), comps.clip || "", true);
-  _populateSelectOpts($("se-h3img-vae"), dedupe(disc.h3_image_vaes, disc.video_vaes, disc.vaes), comps.vae || "", true);
+  fillSlot("se-h3img-unet", "minimax_h3_image", "unet", comps.unet);
+  fillSlot("se-h3img-clip", "minimax_h3_image", "clip", comps.clip);
+  fillSlot("se-h3img-vae", "minimax_h3_image", "vae", comps.vae);
 
-  _populateSelectOpts($("se-h3-unet"), disc.h3_unets?.length ? disc.h3_unets : (disc.all_unets || []), comps.unet || "", true);
-  _populateSelectOpts($("se-h3-clip"), disc.text_encoders || [], comps.clip || "", true);
-  _populateSelectOpts($("se-h3-vvae"), disc.video_vaes || disc.vaes || [], comps.video_vae || "", true);
-  _populateSelectOpts($("se-h3-avae"), disc.audio_vaes || disc.vaes || [], comps.audio_vae || "", true);
+  fillSlot("se-h3-unet", "minimax_h3", "unet", comps.unet);
+  fillSlot("se-h3-clip", "minimax_h3", "clip", comps.clip);
+  fillSlot("se-h3-vvae", "minimax_h3", "video_vae", comps.video_vae);
+  fillSlot("se-h3-avae", "minimax_h3", "audio_vae", comps.audio_vae);
 
   $("se-unet-dtype").value = ldr.unet_weight_dtype || "default";
   $("se-compute-dtype").value = ldr.compute_dtype || "bf16";
