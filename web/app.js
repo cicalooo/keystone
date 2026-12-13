@@ -453,8 +453,7 @@ function renderSubjectStrip() {
  *  render from their RefMods, so no reference labels are shown. */
 function messageSubjectsHtml(meta, { reply = false } = {}) {
   const subjects = Array.isArray(meta?.subjects) ? meta.subjects : [];
-  const skipped = Array.isArray(meta?.subjects_skipped) ? meta.subjects_skipped : [];
-  if (!subjects.length && !skipped.length) return "";
+  if (!subjects.length) return "";
   const pulled = new Set(meta?.subjects_pulled || []);
   const byId = new Map((state.cluster?.subjects || []).map((x) => [x.id, x]));
   const chips = subjects.map((s) => {
@@ -464,10 +463,7 @@ function messageSubjectsHtml(meta, { reply = false } = {}) {
       ${live?.cover_url ? `<img src="${escapeHtml(live.cover_url)}" alt="" />` : `<span class="subject-chip-dot">·</span>`}
       <span>@${escapeHtml(s.handle)}</span>${reply ? ` <span class="att-tag">RefMod</span>` : ""}${pulled.has(s.handle) ? ` <span class="muted">pulled</span>` : ""}</span>`;
   }).join("");
-  const warn = skipped.length
-    ? `<span class="msg-subjects-warn" title="These subjects would exceed MiniMax H3's reference limits (9 images, 3 clips, 3 audio)">Not attached (over the H3 limits): ${skipped.map((x) => `@${escapeHtml(x.handle)}`).join(", ")}</span>`
-    : "";
-  return `<div class="msg-subjects">${chips}${warn}</div>`;
+  return `<div class="msg-subjects">${chips}</div>`;
 }
 
 function escapeHtml(s) {

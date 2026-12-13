@@ -114,12 +114,21 @@ def test_plan_renders_every_subject_from_its_refmod_after_the_attachments():
     assert all(p.summary()["route"] == "refmod" for p in plan.subjects)
 
 
-def test_plan_enforces_h3_limits_only_when_subjects_add_that_kind():
-    many = [{"kind": "image", "path": f"/{i}.png"} for i in range(9)]
-    voice = _subject("s1", "voice", [_member("v", "audio")])
-    plan_references(many, [voice])  # images already at 9: fine, the subject adds audio only
-    with pytest.raises(ClusterError, match="9 pictures|10 pictures"):
-        plan_references(many, [_subject("s2", "face", [_member("f", "image")])])
+def test_refmods_do_not_count_toward_the_attachment_slots():
+    """RefMods load from their compiled files, not the graph's 9/3/3 reference sockets: two
+    subjects of 8 and 9 images plus full attachments still make one render."""
+    nine = _subject("s1", "nine", [_member(f"a{i}", "image") for i in range(9)] + [_member("av", "audio")])
+    eight = _subject("s2", "eight", [_member(f"b{i}", "image") for i in range(8)] + [_member("bv", "video")])
+    atts = [{"kind": "image", "path": f"/{i}.png"} for i in range(9)] + [{"kind": "audio", "path": f"/{i}.wav"} for i in range(3)]
+    plan = plan_references(atts, [nine, eight])
+    by = plan.labels_by_handle
+    assert by["nine"]["visual"][0] == "<Picture 10>" and by["nine"]["visual"][-1] == "<Picture 18>"
+    assert by["eight"]["visual"] == [f"<Picture {i}>" for i in range(19, 27)] + ["<Video 1>"]
+    assert by["nine"]["audio"] == ["<Audio 4>"]
+    assert [m["name"] for m in plan.refmods] == ["keystone/s1", "keystone/s2"]
+    # Attachments past the graph's sockets are not wired, so they take no label numbers.
+    plan2 = plan_references(atts + [{"kind": "image", "path": "/extra.png"}], [eight])
+    assert plan2.labels_by_handle["eight"]["visual"][0] == "<Picture 10>"
 
 
 def test_refmod_ready_only_while_it_matches_the_media():
@@ -131,7 +140,7 @@ def test_refmod_ready_only_while_it_matches_the_media():
     assert not refmod_ready(_subject("s2", "bob", members))  # never compiled
 
 
-def test_rewrite_remap_and_finalize_with_pulled_and_skipped():
+def test_rewrite_remap_and_finalize_with_pulled_subjects():
     labels = {"alice": {"visual": ["<Picture 2>", "<Picture 3>"], "audio": ["<Audio 1>"]}}
     out = rewrite_mentions("@alice waves. @alice:voice says <d>hi @alice</d>", labels)
     assert out == "<Picture 2> and <Picture 3> waves. <Audio 1> says <d>hi @alice</d>"
@@ -153,9 +162,11 @@ def test_rewrite_remap_and_finalize_with_pulled_and_skipped():
     old = [{"id": "s1", "labels": {"visual": ["<Picture 4>"], "audio": []}}]
     assert finalize_prompt("<Picture 4> waves", atts, [alice], previous=old).text == "<Picture 2> waves"
 
+    # A full set of attachments leaves room for any pulled subject.
     crowd = [{"kind": "image", "path": f"/{i}.png"} for i in range(9)]
     fin2 = finalize_prompt("@bob waves", crowd, [], [bob], expand=False)
-    assert fin2.text == "Bob waves" and [s["handle"] for s in fin2.skipped] == ["bob"] and not fin2.plan.subjects
+    assert fin2.text == "@bob waves" and fin2.plan.subject_ids() == ["s2"]
+    assert finalize_prompt(fin2.text, crowd, [bob]).text == "<Picture 10> and <Picture 11> waves"
 
 
 def test_llm_knows_subjects_by_name_and_notes_only():
@@ -457,10 +468,11 @@ def test_generate_binds_subject_handles_to_their_refmods(tmp_path):
                                       "attachment_ids": [att["id"]]})
     assert req2.prompt == "<Picture 3> lifts <Picture 2>"
 
+    # Nine attachments fill the image sockets; the RefMods still fit, numbered after them.
     crowd = [st.save_attachment({"filename": f"{i}.png", "kind": "image", "mime": "image/png",
                                  "path": str(_png(tmp_path / f"{i}.png"))})["id"] for i in range(9)]
-    with pytest.raises(ClusterError):
-        srv._request_from_body({"prompt": "@alice", "attachment_ids": crowd})
+    req3, _ = srv._request_from_body({"prompt": "@alice", "attachment_ids": crowd})
+    assert req3.prompt == "<Picture 10>" and len(req3.ref_images) == 9 and len(req3.refmods) == 1
 
 
 def test_chat_pulls_catalog_subject_without_its_media_and_keeps_the_handle(tmp_path):
@@ -509,6 +521,46 @@ def test_chat_pulls_catalog_subject_without_its_media_and_keeps_the_handle(tmp_p
         assert conv["ref_subject_ids"] == [alice["id"]]
         assert stored_user["attachments"] == [] and stored_user["h3_meta"]["subject_ids"] == [alice["id"]]
         assert "subject_media" not in stored_user["h3_meta"]
+
+    asyncio.run(_run())
+
+
+def test_chat_and_render_take_two_full_subjects_as_two_refmods(tmp_path):
+    """Two subjects of 9 and 8 images are two RefMods, not 17 pictures over a 9-picture limit."""
+    async def _run():
+        pipe, st, app = _app(tmp_path)
+        srv: StudioServer = app["studio_server"]
+        svc = srv.cluster
+        subjects = []
+        for name, n in (("Nine", 9), ("Eight", 8)):
+            sid = svc.create({"name": name})["id"]
+            for i in range(n):
+                svc.add_member_file(sid, _png(tmp_path / f"{name}{i}.png"), f"{name}{i}.png")
+            subjects.append(st.get_subject(sid))
+        nine, eight = subjects
+
+        async def fake_enhance_prompt(**kw):
+            yield {"type": "done", "reasoning": "", "content": "x",
+                   "parsed": {"mode": "REF2VA", "duration": 5, "aspect_ratio": "16:9", "guide": "ref",
+                              "enhanced_prompt": "@nine hugs @eight"},
+                   "metrics": {"elapsed_s": 0.1, "completion_tokens": 5, "tok_per_s": 50.0}}
+
+        pipe.enhance_prompt = fake_enhance_prompt
+        async with TestClient(TestServer(app)) as client:
+            hdrs = await _client_headers(client)
+            r = await client.post("/api/chat/stream", headers=hdrs, json={
+                "message": "They hug", "mode": "REF2VA", "subject_ids": [nine["id"], eight["id"]]})
+            assert r.status == 200, await r.text()
+            events = [json.loads(line[5:]) for line in (await r.text()).split("\n\n")
+                      if line.startswith("data:") and line[5:].strip() != "[DONE]"]
+            parsed = next(e for e in events if e["type"] == "assistant_message")["parsed"]
+            req, _ = srv._request_from_body({"prompt": parsed["enhanced_prompt"], "subject_ids": parsed["subject_ids"]})
+        assert parsed["subject_ids"] == [nine["id"], eight["id"]]
+        assert parsed["enhanced_prompt"] == "@nine hugs @eight"
+        assert [m["name"] for m in req.refmods] == [f"keystone/{nine['id']}", f"keystone/{eight['id']}"]
+        assert req.ref_images == []  # no subject image is wired; both load from their RefMods
+        assert req.prompt.startswith("<Picture 1>, ") and "<Picture 9> hugs <Picture 10>" in req.prompt
+        assert req.prompt.endswith("<Picture 17>")
 
     asyncio.run(_run())
 

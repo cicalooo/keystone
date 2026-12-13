@@ -1477,10 +1477,7 @@ class StudioServer:
         if all_subjects:
             soundtracks = len(reference_audio_labels(attachments, use_video_audio)[0])
         if explicit:
-            try:
-                plan = plan_references(attachments, explicit, soundtrack_count=soundtracks)
-            except ClusterError as exc:
-                return web.json_response({"error": str(exc)}, status=400)
+            plan = plan_references(attachments, explicit, soundtrack_count=soundtracks)
         conv_update: dict[str, Any] = {"h3_mode": mode, "preset": preset}
         if modality == "video":
             conv_update["ref_subject_ids"] = [str(s["id"]) for s in explicit]
@@ -1566,27 +1563,22 @@ class StudioServer:
                     # A Base-guide reply pulled saved subjects: write it again under the Ref guide
                     # (subject_definitions etc.), since the render uses their RefMods as references.
                     reran = True
-                    try:
-                        new_plan = plan_references(attachments, explicit + pulled, soundtrack_count=soundtracks)
-                    except ClusterError:
-                        new_plan = None  # over the H3 limits: keep this reply; finalize drops what does not fit
-                    if new_plan is not None:
-                        explicit = explicit + pulled
-                        pulled_before_rerun = [str(s.get("handle")) for s in pulled]
-                        plan = new_plan
-                        run_mode = "REF2VA"
-                        subject_text = self._subject_prompt_text(plan, all_subjects, explicit)
-                        user_msg = self.store.update_message(user_msg["id"], h3_meta=self._subject_turn_meta(plan)) or user_msg
-                        names = ", ".join(f"@{s.get('handle')}" for s in pulled)
-                        LOGGER.info("[llm] Reply pulled %s from the Reference Cluster; rewriting for their RefMods", names)
-                        if not await send_sse({
-                            "type": "restart",
-                            "message": f"Pulling {names} from the Reference Cluster; rewriting the prompt for their RefMods...",
-                            "user_message": user_msg,
-                        }):
-                            cancel_ev.set()
-                            break
-                        continue
+                    explicit = explicit + pulled
+                    pulled_before_rerun = [str(s.get("handle")) for s in pulled]
+                    plan = plan_references(attachments, explicit, soundtrack_count=soundtracks)
+                    run_mode = "REF2VA"
+                    subject_text = self._subject_prompt_text(plan, all_subjects, explicit)
+                    user_msg = self.store.update_message(user_msg["id"], h3_meta=self._subject_turn_meta(plan)) or user_msg
+                    names = ", ".join(f"@{s.get('handle')}" for s in pulled)
+                    LOGGER.info("[llm] Reply pulled %s from the Reference Cluster; rewriting for their RefMods", names)
+                    if not await send_sse({
+                        "type": "restart",
+                        "message": f"Pulling {names} from the Reference Cluster; rewriting the prompt for their RefMods...",
+                        "user_message": user_msg,
+                    }):
+                        cancel_ev.set()
+                        break
+                    continue
                 if plan is not None or pulled:
                     # The chat prompt keeps @handles; /api/generate binds them to RefMod labels.
                     fin = finalize_prompt(
@@ -1601,10 +1593,6 @@ class StudioServer:
                     pulled_handles = pulled_before_rerun + [str(s.get("handle")) for s in fin.pulled]
                     if pulled_handles:
                         parsed["subjects_pulled"] = list(dict.fromkeys(pulled_handles))
-                    if fin.skipped:
-                        parsed["subjects_skipped"] = [
-                            {"handle": s.get("handle"), "name": s.get("name")} for s in fin.skipped
-                        ]
                     self.store.update_conversation(cid, ref_subject_ids=fin.plan.subject_ids())
                 a_msg = self.store.add_message(
                     cid,
@@ -1693,7 +1681,7 @@ class StudioServer:
         # Reference Cluster subjects: the reply's subjects and any @handle in the prompt. They
         # render from their RefMods (handle_generate compiles missing or stale ones first);
         # @handles become the RefMods' reference labels here. Older replies stored labels in the
-        # prompt: ``previous`` remaps those. Raises ClusterError past the H3 limits.
+        # prompt: ``previous`` remaps those. Any number of subjects fits: RefMods use no sockets.
         prompt_text = str(body.get("prompt") or "").strip()
         subjects_in = [x for x in (body.get("subjects") or []) if isinstance(x, dict)]
         sub_ids = [str(x) for x in body.get("subject_ids") or []] or [str(x["id"]) for x in subjects_in if x.get("id")]

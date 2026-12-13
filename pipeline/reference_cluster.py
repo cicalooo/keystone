@@ -36,6 +36,9 @@ LABEL_RE = re.compile(r"<(Picture|Video|Audio) (\d+)>")
 CATEGORIES = ("person", "character", "creature", "object", "vehicle", "place", "style", "concept", "voice", "other")
 ROLES = ("appearance", "outfit", "motion", "environment", "style", "voice", "sound", "other")
 KINDS = ("image", "video", "audio")
+# Reference sockets of the render graph (attachments) and the most media one subject's RefMod
+# is compiled from. RefMods load from their compiled file, not these sockets, so the subjects
+# of a render do not count toward them.
 H3_LIMITS = {"image": 9, "video": 3, "audio": 3}
 CATALOG_MAX = 60
 CATALOG_DESC_CHARS = 220
@@ -158,8 +161,7 @@ def rewrite_mentions(text: str, labels_by_handle: dict[str, dict[str, list[str]]
                      names: dict[str, str] | None = None) -> str:
     """Replace ``@handle`` / ``@handle:voice`` with reference labels, outside ``<d>`` dialogue.
 
-    ``names`` maps handles that have no references in this render (for example a
-    subject dropped for exceeding the H3 limits) to plain text."""
+    ``names`` maps handles that have no references in this render to plain text."""
     def sub(m: re.Match[str]) -> str:
         entry = labels_by_handle.get(m.group(1).lower())
         if not entry:
@@ -238,16 +240,19 @@ class ReferencePlan:
 
 
 def _attachment_counts(attachments: list[dict[str, Any]], soundtrack_count: int) -> dict[str, int]:
+    """Labels the wired attachments use; the graph wires at most H3_LIMITS of each kind."""
+    def n(kind: str) -> int:
+        return min(H3_LIMITS[kind], sum(1 for a in attachments if a.get("kind") == kind))
     return {
-        "image": sum(1 for a in attachments if a.get("kind") == "image"),
-        "video": sum(1 for a in attachments if a.get("kind") == "video"),
+        "image": n("image"),
+        "video": n("video"),
         # Kept video soundtracks take the first <Audio> numbers (see reference_audio_labels).
-        "audio": soundtrack_count + sum(1 for a in attachments if a.get("kind") == "audio"),
+        "audio": min(H3_LIMITS["video"], soundtrack_count) + n("audio"),
     }
 
 
 def plan_references(attachments: list[dict[str, Any]] | None, subjects: list[dict[str, Any]] | None,
-                    *, soundtrack_count: int = 0, enforce_limits: bool = True) -> ReferencePlan:
+                    *, soundtrack_count: int = 0) -> ReferencePlan:
     """Give each subject's RefMod references their render labels, mirroring the render graph.
 
     Per kind the RefMod references follow the wired attachments, in subject order,
@@ -255,30 +260,23 @@ def plan_references(attachments: list[dict[str, Any]] | None, subjects: list[dic
     ``soundtrack_count`` is the number of attachment videos whose own audio is
     kept as a reference (each takes an <Audio> label before standalone audio).
     Subject clips are stored without sound, so they never add one.
+
+    Any number of subjects fits one render: each loads from its compiled RefMod file,
+    not from the graph's reference sockets, so it never counts toward H3_LIMITS.
     """
     attachments = list(attachments or [])
     counts = _attachment_counts(attachments, soundtrack_count)
-    added = {k: 0 for k in KINDS}
     plans = [SubjectPlan(subject=s) for s in subjects or []]
     for kind in KINDS:
         for plan in plans:
             for _ in enabled_members(plan.subject, (kind,)):
                 counts[kind] += 1
-                added[kind] += 1
                 plan.labels["audio" if kind == "audio" else "visual"].append(f"<{_LABEL_WORD[kind]} {counts[kind]}>")
     refmods = [{
         "name": str((plan.subject.get("refmod") or {}).get("name") or refmod_name(str(plan.subject.get("id")))),
         "strength": float(plan.subject.get("strength", 1.0) or 0.0),
         "components": "All",
     } for plan in plans]
-    if enforce_limits:
-        # Soundtracks of attachment videos ride on their video and do not use an audio slot.
-        used = {"image": counts["image"], "video": counts["video"], "audio": counts["audio"] - soundtrack_count}
-        over = [f"{used[k]} {_LABEL_WORD[k].lower()}s (max {H3_LIMITS[k]})" for k in KINDS
-                if used[k] > H3_LIMITS[k] and added[k]]
-        if over:
-            raise ClusterError("Too many references for one MiniMax H3 render: " + ", ".join(over)
-                               + ". Disable some subject media or remove attachments.")
     return ReferencePlan(subjects=plans, counts=dict(counts), refmods=refmods)
 
 
@@ -287,7 +285,6 @@ class FinalPrompt:
     text: str
     plan: ReferencePlan
     pulled: list[dict[str, Any]]
-    skipped: list[dict[str, Any]]
 
 
 def finalize_prompt(text: str, attachments: list[dict[str, Any]] | None, explicit: list[dict[str, Any]],
@@ -295,34 +292,25 @@ def finalize_prompt(text: str, attachments: list[dict[str, Any]] | None, explici
                     previous: Iterable[dict[str, Any]] | None = None, expand: bool = True) -> FinalPrompt:
     """Settle which subjects a prompt uses, and (``expand``) turn it into its render form.
 
-    Pulled subjects are added in order while they fit the H3 limits; the rest are
-    skipped and their @handles become plain names. With ``expand=False`` (the chat
-    prompt) every other @handle stays as written. With ``expand=True`` (the render
-    prompt) labels of subjects in ``previous`` are remapped to the final plan (older
-    replies stored labels) and every @handle is replaced with its RefMod's labels.
-    ``explicit`` must fit: ClusterError propagates.
+    Pulled subjects (with enabled media) are added after ``explicit``, in order.
+    With ``expand=False`` (the chat prompt) @handles stay as written. With
+    ``expand=True`` (the render prompt) labels of subjects in ``previous`` are
+    remapped to the final plan (older replies stored labels) and every @handle is
+    replaced with its RefMod's labels.
     """
     chosen = list(explicit)
-    plan = plan_references(attachments, chosen, soundtrack_count=soundtrack_count)
     added: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
     for subject in pulled or []:
-        if subject in chosen or not enabled_members(subject):
-            continue
-        try:
-            plan = plan_references(attachments, chosen + [subject], soundtrack_count=soundtrack_count)
-        except ClusterError:
-            skipped.append(subject)
-            continue
-        chosen.append(subject)
-        added.append(subject)
-    names = {str(s.get("handle")): str(s.get("name") or s.get("handle")) for s in skipped}
+        if subject not in chosen and enabled_members(subject):
+            chosen.append(subject)
+            added.append(subject)
+    plan = plan_references(attachments, chosen, soundtrack_count=soundtrack_count)
     if expand:
         out = remap_labels(text, label_mapping(previous, plan))
-        out = rewrite_mentions(out, plan.labels_by_handle, names)
+        out = rewrite_mentions(out, plan.labels_by_handle)
     else:
-        out = rewrite_mentions(text, {}, names)
-    return FinalPrompt(text=out, plan=plan, pulled=added, skipped=skipped)
+        out = text
+    return FinalPrompt(text=out, plan=plan, pulled=added)
 
 
 # ---------------------------------------------------------------- LLM text

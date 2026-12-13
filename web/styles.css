@@ -4053,7 +4053,6 @@ html, body {
 .msg-subjects { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0 2px; align-items: center; font-size: 11px; }
 .msg-subjects .subject-chip { padding: 1px 7px 1px 3px; }
 .msg-subjects .att-tag { font-size: 9.5px; }
-.msg-subjects-warn { color: var(--amber-text); font-size: 11px; }
 
 /* Subject editor */
 .subject-modal { width: min(820px, 95vw); }
