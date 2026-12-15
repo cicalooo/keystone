@@ -14,6 +14,7 @@ from pipeline.config import discover_local_models, load_pipeline_config
 from pipeline.stacks import (
     DEFAULT_H3_STACK_ID,
     DEFAULT_KREA2_STACK_ID,
+    STACKS_VERSION,
     bind_downloaded_asset_to_stacks,
     build_stack_override_schema,
     evaluate_stack_readiness,
@@ -366,7 +367,7 @@ def test_video_defaults_and_stack_autoheal_exclude_image_weights(tmp_path):
     assert h3_healed["components"]["unet"] == "minimax_h3_fl2va_pruned_w6a8.safetensors"
     assert h3_healed["components"]["video_vae"] == "minimax_h3_sol_vae.safetensors"
     assert h3_healed["components"]["audio_vae"] == "minimax_h3_audio_vae.safetensors"
-    assert json.loads(stacks_path.read_text(encoding="utf-8"))["version"] == 3
+    assert json.loads(stacks_path.read_text(encoding="utf-8"))["version"] == STACKS_VERSION
 
     # From v3 on, a model picked from the full list stays, whatever its name says.
     h3_healed["components"]["unet"] = "krea2_turbo_int8_convrot.safetensors"

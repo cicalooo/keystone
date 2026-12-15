@@ -32,6 +32,7 @@ KREA2_T2I_GUIDE_FILE = PROMPTS_DIR / "KREA2_PROMPT_WRITING_GUIDE_t2i_en.md"
 KREA2_EDIT_GUIDE_FILE = PROMPTS_DIR / "KREA2_PROMPT_WRITING_GUIDE_edit_en.md"
 H3_IMAGE_T2I_GUIDE_FILE = PROMPTS_DIR / "H3_IMAGE_PROMPT_WRITING_GUIDE_t2i_en.md"
 H3_IMAGE_EDIT_GUIDE_FILE = PROMPTS_DIR / "H3_IMAGE_PROMPT_WRITING_GUIDE_edit_en.md"
+MOSS_IMAGE_T2I_GUIDE_FILE = PROMPTS_DIR / "MOSS_IMAGE_PROMPT_WRITING_GUIDE_t2i_en.md"
 
 # Glimmer video vision profile (28-px grid = patch 14 x merge 2, max 144 tok/frame, no pair merge)
 GLIMMER_GRID = 28
@@ -135,6 +136,79 @@ def load_h3_image_guide(kind: str) -> str:
         if "edit" in kind
         else "Write a rich, concrete MiniMax H3 Image T2I visual description in natural English."
     )
+
+
+def load_moss_guide(kind: str = "moss_t2i") -> str:
+    """Load the MOSS Image prompt guide (T2I only)."""
+    if MOSS_IMAGE_T2I_GUIDE_FILE.is_file():
+        return MOSS_IMAGE_T2I_GUIDE_FILE.read_text(encoding="utf-8").strip()
+    return (
+        "Describe the finished MOSS Image picture in concrete natural English prose; "
+        "quote any on-image text verbatim in double quotes with placement and line breaks; "
+        "never emit layout JSON or negative tags in the prompt."
+    )
+
+
+_MOSS_IMAGE_OUTPUT_CONTRACT = """
+## STRICT MOSS IMAGE OUTPUT CONTRACT (MANDATORY)
+You are a MOSS Image text-to-image prompt architect. Turn the user's request and chat history into a single ready-to-render MOSS Image prompt following the guide above. MOSS Image here is T2I only: attached images (e.g. a BBOX-editor background) are context, never edit/reference inputs.
+
+Follow this exact output format (keep all analysis strictly in your reasoning channel):
+
+Mode: MOSS_T2I
+Aspect ratio: <W:H>
+
+```prompt
+<READY-TO-RENDER MOSS IMAGE PROMPT>
+```
+
+Rules:
+- Live UI toggles arrive in `Current Target Defaults` and `[Studio Settings ...]` on the current turn. Echo `Mode` and `Aspect ratio` verbatim; always emit `Mode: MOSS_T2I`.
+- Describe the finished image in one continuous, concrete English paragraph. Quote on-image text verbatim in double quotes.
+- Never emit `<Picture i>` tags, layout JSON / bounding-box coordinates, negative tags, video timestamps (`[Shot 1]`), durations, `integrated_multimodal_description:`, `overall_soundscape:`, or `non_diegetic_music:`.
+- Put NO filler before `Mode:` or after the closing ``` fence.
+""".strip()
+
+MOSS_IMAGE_PROMPT_PRESETS: dict[str, dict[str, str]] = {
+    "moss_auto": {
+        "label": "Auto Contract (MOSS Image)",
+        "guide": "auto",
+        "extra": (
+            "Faithful to the user's prose (this overrides the guide above wherever they conflict): "
+            "describe the finished image using only the subjects, objects, adjectives, negations, "
+            "quantities, and order the user stated; reword only for grammar or clarity. Do NOT add "
+            "unrequested props, setting/background, lighting, colour palette, lens/camera or framing "
+            "terms, mood, style, era, materials, textures, or quality adjectives unless the user wrote "
+            "them. Quote any on-image text exactly as the user wrote it — never invent, paraphrase, or "
+            "add signage/labels. Add a detail only when the prompt would otherwise be incomplete or "
+            "ambiguous, and keep it generic and minimal."
+        ),
+        "system_prompt": "MOSS Image T2I contract; faithful to the user's prose with no unrequested details or on-image text added.",
+    },
+    "moss_text_layout": {
+        "label": "Text & Layout (MOSS Image)",
+        "guide": "auto",
+        "extra": (
+            "Creative direction: prioritize exact on-image typography — quote every text element "
+            "verbatim in double quotes with placement, lettering style, relative size, and deliberate "
+            "line breaks (escaped newline inside the quotes); state each element's position in plain prose "
+            "(top / center / bottom-left). Never invent text the user did not specify."
+        ),
+        "system_prompt": "MOSS Image T2I guide tuned for posters, labels, infographics, and text-heavy layouts.",
+    },
+    "moss_photoreal": {
+        "label": "Photoreal (MOSS Image)",
+        "guide": "auto",
+        "extra": "Creative direction: prioritize realistic optics, natural skin/material micro-textures, and physically motivated light.",
+        "system_prompt": "MOSS Image T2I guide tuned for photorealistic scenes.",
+    },
+    "moss_literal": {
+        "label": "Strict Literal (MOSS Image)",
+        "guide": "auto",
+        "extra": "Creative direction: follow the user's exact phrasing literally without inventing unrequested objects, text, or style flourishes.",
+        "system_prompt": "MOSS Image T2I guide with strict literal adherence.",
+    },
+}
 
 
 _H3_IMAGE_OUTPUT_CONTRACT = """
@@ -326,6 +400,26 @@ def build_system_prompt(
     safe_ar = aspect_ratio if aspect_ratio in H3_ASPECT_RATIOS else ("16:9" if modality == "image" else "9:16")
 
     mode_up = str(mode or "").upper()
+    is_moss_image = str(image_adapter or "").lower() == "moss_image" or mode_up.startswith("MOSS")
+    if str(modality).lower() == "image" and is_moss_image:
+        pinfo_m = MOSS_IMAGE_PROMPT_PRESETS.get(preset, MOSS_IMAGE_PROMPT_PRESETS["moss_auto"])
+        guide_text_m = load_moss_guide("moss_t2i")
+        parts_m = [
+            guide_text_m,
+            _MOSS_IMAGE_OUTPUT_CONTRACT,
+            (
+                f"Current Target Defaults (toggles are authoritative; adopt silently, echo verbatim): "
+                f"Mode=MOSS_T2I, Aspect ratio={safe_ar}. "
+                f"Render hints: Resolution={(f'{float(megapixels):g}MP' if megapixels is not None else '1MP')}, "
+                f"Steps={(int(steps) if steps is not None else 8)}, CFG=1.0 (MOSS Image Turbo, LCM sampler, shift 4.4817, DMD2 LoRA). "
+                f"Attached images (context only, T2I): {n_img}."
+            ),
+        ]
+        extra_m = pinfo_m.get("extra", "").strip()
+        if extra_m:
+            parts_m.append(extra_m)
+        return "\n\n---\n\n".join(parts_m), "moss_t2i"
+
     is_h3_image = str(image_adapter or "").lower() == "minimax_h3_image" or mode_up.startswith("H3_IMG")
     if str(modality).lower() == "image" and is_h3_image:
         pinfo = H3_IMAGE_PROMPT_PRESETS.get(preset, H3_IMAGE_PROMPT_PRESETS["h3_img_auto"])
@@ -852,6 +946,43 @@ def parse_krea2_response(
 
 
 @dataclass
+class ParsedMossImageResponse:
+    mode: str
+    aspect_ratio: str
+    enhanced_prompt: str
+    raw_text: str
+
+
+def parse_moss_image_response(
+    text: str,
+    default_mode: str = "MOSS_T2I",
+    default_aspect_ratio: str = "16:9",
+) -> ParsedMossImageResponse:
+    """Extract Mode, Aspect ratio, and clean MOSS Image prompt from LLM output."""
+    m_ar = _AR_RE.search(text)
+    m_fence = _FENCE_RE.search(text)
+    aspect_ratio = m_ar.group(1).replace(" ", "") if m_ar else default_aspect_ratio
+    if aspect_ratio not in H3_ASPECT_RATIOS:
+        aspect_ratio = default_aspect_ratio if default_aspect_ratio in H3_ASPECT_RATIOS else "16:9"
+    if m_fence:
+        prompt_body = m_fence.group(1).strip()
+    else:
+        lines = []
+        for ln in text.splitlines():
+            st = ln.strip()
+            if _MODE_RE.match(st) or _AR_RE.match(st):
+                continue
+            lines.append(ln)
+        prompt_body = "\n".join(lines).strip() or text.strip()
+    return ParsedMossImageResponse(
+        mode="MOSS_T2I",
+        aspect_ratio=aspect_ratio,
+        enhanced_prompt=prompt_body,
+        raw_text=text,
+    )
+
+
+@dataclass
 class ParsedH3ImageResponse:
     mode: str
     aspect_ratio: str
@@ -1126,7 +1257,13 @@ class VisionLLMClient:
         mode_s = str(turn_settings.get("mode") or "REF2VA").upper()
         ar_s = str(turn_settings.get("aspect_ratio") or "9:16")
         if str(turn_settings.get("modality") or "video").lower() == "image":
-            if str(turn_settings.get("image_adapter") or "") == "minimax_h3_image" or mode_s.startswith("H3_IMG"):
+            if str(turn_settings.get("image_adapter") or "") == "moss_image" or mode_s.startswith("MOSS"):
+                fields = [
+                    _fmt_change("Mode", mode_s, prev_meta.get("mode").upper() if prev_meta.get("mode") else None),
+                    _fmt_change("Aspect ratio", ar_s, prev_meta.get("aspect_ratio")),
+                    "CFG=1.0 (MOSS Image Turbo, LCM, shift 4.4817)",
+                ]
+            elif str(turn_settings.get("image_adapter") or "") == "minimax_h3_image" or mode_s.startswith("H3_IMG"):
                 fields = [
                     _fmt_change("Mode", mode_s, prev_meta.get("mode").upper() if prev_meta.get("mode") else None),
                     _fmt_change("Aspect ratio", ar_s, prev_meta.get("aspect_ratio")),
@@ -1611,8 +1748,22 @@ class VisionLLMClient:
             )
 
         if str(modality).lower() == "image":
+            is_moss_img = str(image_adapter or "") == "moss_image" or str(default_mode).upper().startswith("MOSS")
             is_h3_img = str(image_adapter or "") == "minimax_h3_image" or str(default_mode).upper().startswith("H3_IMG")
-            if is_h3_img:
+            if is_moss_img:
+                parsed_moss = parse_moss_image_response(
+                    full_content,
+                    default_aspect_ratio=default_aspect_ratio,
+                )
+                parsed_dict = {
+                    "modality": "image",
+                    "adapter": "moss_image",
+                    "mode": "MOSS_T2I",
+                    "aspect_ratio": parsed_moss.aspect_ratio,
+                    "enhanced_prompt": parsed_moss.enhanced_prompt,
+                    "guide": guide_kind,
+                }
+            elif is_h3_img:
                 parsed_h3img = parse_h3_image_response(
                     full_content,
                     default_mode=default_mode if str(default_mode).upper() in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF") else "H3_IMG_T2I",

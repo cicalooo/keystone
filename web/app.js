@@ -14,6 +14,7 @@ import { applyRemixToState, extractRemixPayload } from "./remix.js";
 import { composerSubjectChips, subjectsForRender } from "./cluster.js";
 import { createClusterUI } from "./cluster_ui.js";
 import { enhanceModelSelect, fillModelSelect, modelSlotGroups, schemaFieldGroups } from "./model_combo.js";
+import { compileLayoutPrompt, createBBoxEditor, remapBoxes, snapCanvas } from "./bbox_editor.js";
 
 const ASPECT_RATIO_GROUPS = [
   {
@@ -35,29 +36,33 @@ const VIDEO_MODES = new Set(["T2VA", "I2VA", "L2VA", "REF2VA"]);
 const LEGACY_VIDEO_MODES = { V2V_GUIDE: "REF2VA", FL2VA: "I2VA" };
 const H3_IMG_MODES = new Set(["H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"]);
 const KREA2_MODES = new Set(["KREA2_T2I", "KREA2_EDIT"]);
+const MOSS_MODES = new Set(["MOSS_T2I"]);
 
 const ALL_ASPECT_RATIOS = ASPECT_RATIO_GROUPS.flatMap((g) => g.ratios);
 
 function clampMegapixels(v, maxCap = null) {
+  const isMoss = maxCap === 4.0 && typeof state !== "undefined" && state.activeModality === "image" && getActiveImageAdapter() === "moss_image";
   const cap = maxCap != null
     ? Number(maxCap)
     : ((typeof state !== "undefined" && state.activeModality === "image" && getActiveImageAdapter() === "minimax_h3_image") ? 16.0 : 2.0);
-  const floor = cap > 2.0 ? 0.5 : 0.1;
+  const floor = isMoss ? 0.25 : cap > 2.0 ? 0.5 : 0.1;
   const n = Number(v);
-  if (!Number.isFinite(n)) return cap > 2.0 ? 4.0 : 0.4;
+  if (!Number.isFinite(n)) return isMoss ? 1.0 : cap > 2.0 ? 4.0 : 0.4;
   return Math.round(Math.max(floor, Math.min(cap, n)) * 10) / 10;
 }
 
 function getActiveMegapixels() {
   if (state.activeModality !== "image") return Number(state.megapixels || 0.4);
-  return getActiveImageAdapter() === "minimax_h3_image"
+  const adapter = getActiveImageAdapter();
+  if (adapter === "moss_image") return Number(state.moss_image?.megapixels || 1.0);
+  return adapter === "minimax_h3_image"
     ? Number(state.h3_image?.megapixels || 4.0)
     : Number(state.krea2?.megapixels || 1.0);
 }
 
 function getActiveGridMultiple() {
   if (state.activeModality !== "image") return 32;
-  return getActiveImageAdapter() === "krea2_turbo_kredit" ? 16 : 32;
+  return getActiveImageAdapter() === "minimax_h3_image" ? 32 : 16;
 }
 
 function clampSteps(v) {
@@ -192,7 +197,7 @@ const state = {
     native_preview_method: "auto",
     native_preview_size: 512,
     megapixels: 1.0,
-    aspect_ratio: "16:9",
+    aspect_ratio: "2:3",
     steps: 8,
     batch_size: 1,
     sampler_name: "euler",
@@ -218,7 +223,7 @@ const state = {
   h3_image: {
     mode: "H3_IMG_T2I",
     megapixels: 4.0,
-    aspect_ratio: "16:9",
+    aspect_ratio: "2:3",
     steps: 6,
     batch_size: 1,
     sampler_name: "euler",
@@ -228,6 +233,18 @@ const state = {
     match_source_size: false,
     prompt_preset: "h3_img_auto",
     loras: [],
+  },
+  moss_image: {
+    mode: "MOSS_T2I",
+    megapixels: 1.0,
+    aspect_ratio: "2:3",
+    steps: 8,
+    batch_size: 1,
+    sampler_name: "lcm",
+    scheduler: "simple",
+    prompt_preset: "moss_auto",
+    loras: [],
+    bbox: null, // applied layout draft {width,height,boxes} or null (plain T2I prose)
   },
   comfy: {
     ram_profile: "auto",
@@ -244,8 +261,8 @@ const state = {
   // Auto-saved pipeline settings (single source of truth synced with config.json)
   mode: "T2VA",
   promptPreset: "auto_official",
-  aspectRatio: "16:9",
-  videoAspectRatio: "16:9",
+  aspectRatio: "2:3",
+  videoAspectRatio: "2:3",
   duration: 5,
   h3SnapMode: "nearest",
   unetName: "",
@@ -541,7 +558,9 @@ function syncAspectToAttachment(att, mediaEl = null) {
   const ratio = computeSyncedAspectRatio(w, h);
   state.aspectRatio = ratio;
   if (state.activeModality === "image") {
-    if (getActiveImageAdapter() === "minimax_h3_image") state.h3_image.aspect_ratio = ratio;
+    const adapter = getActiveImageAdapter();
+    if (adapter === "minimax_h3_image") state.h3_image.aspect_ratio = ratio;
+    else if (adapter === "moss_image") { state.moss_image.aspect_ratio = ratio; rescaleAppliedMossBbox(); }
     else state.krea2.aspect_ratio = ratio;
   }
   state.syncedAspectRef = {
@@ -1106,7 +1125,9 @@ function renderAspectFlyout() {
       state.syncedAspectRef = null;
       state.aspectRatio = btn.dataset.ar || "9:16";
       if (state.activeModality === "image") {
-        if (getActiveImageAdapter() === "minimax_h3_image") state.h3_image.aspect_ratio = state.aspectRatio;
+        const imgAdapter = getActiveImageAdapter();
+        if (imgAdapter === "minimax_h3_image") state.h3_image.aspect_ratio = state.aspectRatio;
+        else if (imgAdapter === "moss_image") { state.moss_image.aspect_ratio = state.aspectRatio; rescaleAppliedMossBbox(); }
         else state.krea2.aspect_ratio = state.aspectRatio;
       } else {
         state.videoAspectRatio = state.aspectRatio;
@@ -1181,6 +1202,22 @@ function buildSettingsPayload() {
       hybrid_strength: Number(state.krea2.hybrid_strength ?? 0.6),
       bypass_edit: !!state.krea2.bypass_edit,
       compile_dit: $("set-img-compile-dit")?.value || state.krea2.compile_dit || "off",
+      loras: getActiveLoras().map((r) => ({
+        on: !!r.on,
+        lora: String(r.lora || ""),
+        strength: round2(Number(r.strength ?? 1.0)),
+      })),
+    },
+    moss_image: {
+      mode: "MOSS_T2I",
+      megapixels: Number(state.moss_image.megapixels || 1.0),
+      aspect_ratio: state.moss_image.aspect_ratio || "16:9",
+      steps: Number(state.moss_image.steps || 8),
+      batch_size: Number(state.moss_image.batch_size || 1),
+      sampler_name: state.moss_image.sampler_name || "lcm",
+      scheduler: state.moss_image.scheduler || "simple",
+      prompt_preset: state.moss_image.prompt_preset || "moss_auto",
+      compile_dit: $("set-img-compile-dit")?.value || state.moss_image.compile_dit || "off",
       loras: getActiveLoras().map((r) => ({
         on: !!r.on,
         lora: String(r.lora || ""),
@@ -1414,8 +1451,113 @@ function getEffectiveH3ImageMode() {
   return cur === "H3_IMG_I2I" || cur === "H3_IMG_REF" ? cur : "H3_IMG_REF";
 }
 
+function lastGeneratedImageUrl() {
+  // Generated images live in job outputs linked to assistant messages
+  // (collectChatLightboxItems), not in message attachments (user uploads).
+  const items = collectChatLightboxItems();
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].kind === "image" && items[i].url) return items[i].url;
+  }
+  const jobs = (state.jobs || [])
+    .filter((j) => j.status === "done" && (j.outputs || []).length)
+    .sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+  for (const j of jobs) {
+    if (!isImageJob(j)) continue;
+    for (const out of j.outputs || []) {
+      if (out.kind === "image" && out.url) return out.url;
+    }
+  }
+  const msgs = state.messages || [];
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const atts = msgs[i].attachments || [];
+    for (let j = atts.length - 1; j >= 0; j--) {
+      const a = atts[j];
+      if (a.kind === "image" && a.url) return a.url;
+    }
+  }
+  return null;
+}
+
+// BBOX canvas dims from the selected sampling aspect + MOSS megapixels.
+// The sampling aspect always wins; the BBOX background image is only a
+// placement reference and never drives canvas dims (or box positions 1:1).
+function mossSamplingCanvasDims(arOverride = null, mpOverride = null) {
+  const ar = arOverride || state.aspectRatio || state.moss_image?.aspect_ratio || "2:3";
+  const [wPart, hPart] = String(ar).split(":").map(Number);
+  const mp = Number(mpOverride ?? state.moss_image?.megapixels ?? 1.0) * 1_000_000;
+  const ratio = (wPart || 2) / (hPart || 3);
+  return snapCanvas(Math.sqrt(mp * ratio), Math.sqrt(mp / ratio));
+}
+
+// Keep an applied BBOX draft's canvas/boxes in the selected sampling aspect.
+function rescaleAppliedMossBbox(arOverride = null, mpOverride = null) {
+  const b = state.moss_image?.bbox;
+  if (!b || !b.width || !b.height) return;
+  const dims = mossSamplingCanvasDims(arOverride, mpOverride);
+  if (b.width === dims.width && b.height === dims.height) return;
+  const sx = dims.width / b.width;
+  const sy = dims.height / b.height;
+  for (const box of b.boxes || []) {
+    if (Array.isArray(box.bbox)) box.bbox = [box.bbox[0] * sx, box.bbox[1] * sy, box.bbox[2] * sx, box.bbox[3] * sy];
+  }
+  b.width = dims.width;
+  b.height = dims.height;
+}
+
+function syncMossBboxUI() {
+  const badge = $("bbox-count");
+  const n = Number(state.moss_image?.bbox?.boxes?.length || 0);
+  if (badge) {
+    badge.textContent = n ? String(n) : "";
+    badge.classList.toggle("hidden", !n);
+  }
+  const btn = $("btn-bbox");
+  if (btn) btn.title = n
+    ? `MOSS BBOX layout applied (${n} box${n === 1 ? "" : "es"}) — click to edit`
+    : "MOSS Image live BBOX layout editor — draw boxes over a background (imported, pasted, or last generated image)";
+}
+
+let _bboxEditor = null;
+function openBBoxEditor() {
+  const modal = $("bbox-modal");
+  const mount = $("bbox-editor-mount");
+  if (!modal || !mount) return;
+  if (!_bboxEditor) {
+    _bboxEditor = createBBoxEditor(mount, {
+      getLastGeneratedUrl: () => lastGeneratedImageUrl(),
+      onClose: () => modal.classList.add("hidden"),
+      onApply: (draft) => {
+        if (draft.boxes?.length) {
+          state.moss_image.bbox = draft;
+        } else {
+          state.moss_image.bbox = null;
+        }
+        syncMossBboxUI();
+        syncModalityUI();
+        modal.classList.add("hidden");
+        flashSettingsApplied();
+      },
+    });
+  }
+  const applied = state.moss_image.bbox;
+  if (applied) _bboxEditor.setDraft(applied);
+  // Canvas is locked to the selected sampling aspect/MP (boxes remapped if it changed);
+  // the background never resizes it.
+  const dims = mossSamplingCanvasDims();
+  _bboxEditor.lockCanvas(dims.width, dims.height);
+  // Auto-background: latest generated chat image, unless the user imported/pasted one.
+  const cur = _bboxEditor.getDraft();
+  if (cur.backgroundSource !== "import") {
+    const url = lastGeneratedImageUrl();
+    if (url && url !== cur.backgroundUrl) _bboxEditor.setBackgroundUrl(url, "generated");
+  }
+  modal.classList.remove("hidden");
+}
+
 function getEffectiveImageMode() {
-  if (getActiveImageAdapter() === "minimax_h3_image") {
+  const adapter = getActiveImageAdapter();
+  if (adapter === "moss_image") return "MOSS_T2I";
+  if (adapter === "minimax_h3_image") {
     return getEffectiveH3ImageMode();
   }
   const hasImg = state.attachments.some((a) => a.kind === "image");
@@ -1510,7 +1652,7 @@ function updateActiveBadges() {
   if ($("summary-models")) {
     if (isImage) {
       const uName = activeStack?.components?.unet || "";
-      const fallbackLbl = imgAdapter === "minimax_h3_image" ? "MiniMax H3 Image" : "Krea 2 Turbo";
+      const fallbackLbl = imgAdapter === "minimax_h3_image" ? "MiniMax H3 Image" : imgAdapter === "moss_image" ? "MOSS Image" : "Krea 2 Turbo";
       $("summary-models").textContent = `${getEffectiveImageMode()} · ${shortModelName(uName) || fallbackLbl}`;
     } else {
       $("summary-models").textContent = `${state.mode} · ${shortModelName(state.unetName)}`;
@@ -1523,7 +1665,10 @@ function updateActiveBadges() {
   if ($("summary-sampling")) {
     const cat = state.bootstrap?.sampler_scheduler_catalog || null;
     if (isImage) {
-      if (imgAdapter === "minimax_h3_image") {
+      if (imgAdapter === "moss_image") {
+        const layoutTxt = state.moss_image?.bbox?.boxes?.length ? ` · layout ${state.moss_image.bbox.boxes.length} box${state.moss_image.bbox.boxes.length === 1 ? "" : "es"}` : "";
+        $("summary-sampling").textContent = `LCM/Simple · ${state.moss_image.steps || 8}st · ${Number(state.moss_image.megapixels || 1.0).toFixed(1)}MP${layoutTxt}`;
+      } else if (imgAdapter === "minimax_h3_image") {
         const em = getEffectiveH3ImageMode();
         const smpLbl = getSamplerShortLabel(state.h3_image.sampler_name || "euler", cat);
         const schLbl = getSchedulerShortLabel(state.h3_image.scheduler || "simple", cat);
@@ -1666,6 +1811,7 @@ function mapModeToActiveStack(candidateMode, atts = state.attachments) {
   const hasAny = (atts || []).length > 0;
   const raw = String(candidateMode || "").toUpperCase();
   if (state.activeModality === "image") {
+    if (getActiveImageAdapter() === "moss_image") return "MOSS_T2I";
     if (getActiveImageAdapter() === "minimax_h3_image") {
       if (!hasImg) return "H3_IMG_T2I";
       if (H3_IMG_MODES.has(raw) && raw !== "H3_IMG_T2I") return raw;
@@ -1679,7 +1825,8 @@ function mapModeToActiveStack(candidateMode, atts = state.attachments) {
 
 function getActiveAdapterKey() {
   if (state.activeModality === "image") {
-    return getActiveImageAdapter() === "minimax_h3_image" ? "minimax_h3_image" : "krea2_turbo_kredit";
+    const adapter = getActiveImageAdapter();
+    return adapter === "moss_image" || adapter === "minimax_h3_image" ? adapter : "krea2_turbo_kredit";
   }
   return "minimax_h3";
 }
@@ -1734,6 +1881,7 @@ function syncModalityUI() {
   const isImage = state.activeModality === "image";
   const imgAdapter = isImage ? getActiveImageAdapter() : "minimax_h3";
   const isH3Image = isImage && imgAdapter === "minimax_h3_image";
+  const isMoss = isImage && imgAdapter === "moss_image";
   const isKrea2 = isImage && imgAdapter === "krea2_turbo_kredit";
   const hasImg = state.attachments.some((a) => a.kind === "image");
 
@@ -1746,6 +1894,8 @@ function syncModalityUI() {
   $("krea2-profile-select")?.classList.toggle("hidden", !isKrea2);
   $("krea2-boost-pill-wrap")?.classList.toggle("hidden", !(isKrea2 && hasImg && !state.krea2.bypass_edit));
   $("h3img-mode-select")?.classList.toggle("hidden", !isH3Image);
+  $("btn-bbox")?.classList.toggle("hidden", !isMoss);
+  syncMossBboxUI();
   $("h3img-denoise-pill-wrap")?.classList.toggle("hidden", !(isH3Image && getEffectiveH3ImageMode() === "H3_IMG_I2I"));
   $("wrap-pipe-cfg")?.classList.toggle("hidden", isImage);
   $("wrap-krea2-cfg-lock")?.classList.toggle("hidden", !isImage);
@@ -1757,22 +1907,26 @@ function syncModalityUI() {
 
   // Swap prompt presets between H3 Video, Krea 2, and MiniMax H3 Image
   const b = state.bootstrap || {};
-  const presetMap = isH3Image
-    ? (b.h3_image_prompt_presets || {})
-    : (isImage ? (b.image_prompt_presets || {}) : (b.prompt_presets || {}));
+  const presetMap = isMoss
+    ? (b.moss_image_prompt_presets || {})
+    : (isH3Image
+      ? (b.h3_image_prompt_presets || {})
+      : (isImage ? (b.image_prompt_presets || {}) : (b.prompt_presets || {})));
   const ps = $("preset-select");
   if (ps && Object.keys(presetMap).length) {
     ps.innerHTML = Object.entries(presetMap)
       .map(([k, v]) => `<option value="${escapeHtml(k)}">${escapeHtml(v.label)}</option>`)
       .join("");
-    const targetPreset = isH3Image
-      ? state.h3_image.prompt_preset
-      : (isImage ? state.krea2.prompt_preset : state.promptPreset);
+    const targetPreset = isMoss
+      ? state.moss_image.prompt_preset
+      : (isH3Image
+        ? state.h3_image.prompt_preset
+        : (isImage ? state.krea2.prompt_preset : state.promptPreset));
     ps.value = presetMap[targetPreset] ? targetPreset : Object.keys(presetMap)[0];
   }
 
-  const mpMin = isH3Image ? "0.5" : "0.1";
-  const mpMax = isH3Image ? "16.0" : "2.0";
+  const mpMin = isMoss ? "0.25" : isH3Image ? "0.5" : "0.1";
+  const mpMax = isMoss ? "4.0" : isH3Image ? "16.0" : "2.0";
   const mpStep = isH3Image ? "0.5" : "0.1";
   for (const el of [$("composer-mp"), $("pipe-mp")]) {
     if (el) {
@@ -1811,6 +1965,25 @@ function syncModalityUI() {
       $("composer-input").placeholder = hasImg
         ? "Describe how to transform or combine <Picture 1..16> with MiniMax H3 Image..."
         : "Describe a high-resolution MiniMax H3 Image scene, or drop / paste <Picture i> refs...";
+    }
+  } else if (isMoss) {
+    const moss = state.moss_image;
+    if ($("composer-mp")) $("composer-mp").value = Number(moss.megapixels || 1.0).toFixed(1);
+    if ($("pipe-mp")) $("pipe-mp").value = Number(moss.megapixels || 1.0).toFixed(1);
+    if ($("composer-steps")) $("composer-steps").value = String(moss.steps || 8);
+    if ($("pipe-steps")) $("pipe-steps").value = String(moss.steps || 8);
+    if ($("composer-batch")) $("composer-batch").value = String(moss.batch_size || 1);
+    if ($("pipe-sampler")) $("pipe-sampler").value = moss.sampler_name || "lcm";
+    if ($("pipe-scheduler")) $("pipe-scheduler").value = moss.scheduler || "simple";
+    if ($("wrap-krea2-cfg-lock")) {
+      const pill = $("wrap-krea2-cfg-lock").querySelector(".cfg-lock-pill");
+      if (pill) pill.textContent = "1.0 (MOSS Turbo)";
+    }
+    if ($("mp-pill-wrap")) $("mp-pill-wrap").title = "Resolution in megapixels (0.25–4.0 MP · MOSS Image · scroll to adjust)";
+    if ($("composer-input")) {
+      $("composer-input").placeholder = state.moss_image.bbox?.boxes?.length
+        ? "Describe the overall MOSS scene — BBOX layout boxes will be applied on top…"
+        : "Describe a MOSS Image scene (quote any on-image text exactly), or open BBOX for layout control…";
     }
   } else if (isImage) {
     const kp = $("krea2-profile-select");
@@ -1861,9 +2034,12 @@ function setModality(mod, { stackId = null, persist = true } = {}) {
     else state.activeVideoStackId = stackId;
   }
   if (state.activeModality === "image") {
-    state.aspectRatio = getActiveImageAdapter() === "minimax_h3_image"
-      ? (state.h3_image.aspect_ratio || state.aspectRatio || "16:9")
-      : (state.krea2.aspect_ratio || state.aspectRatio || "16:9");
+    const imgAdapter = getActiveImageAdapter();
+    state.aspectRatio = imgAdapter === "minimax_h3_image"
+      ? (state.h3_image.aspect_ratio || state.aspectRatio || "2:3")
+      : imgAdapter === "moss_image"
+        ? (state.moss_image.aspect_ratio || state.aspectRatio || "2:3")
+        : (state.krea2.aspect_ratio || state.aspectRatio || "2:3");
   } else {
     const vStack = getActiveVideoStack();
     hydrateVideoStateFromStack(vStack);
@@ -2780,10 +2956,10 @@ function isImageJob(job, targetOut = null) {
     return targetOut.kind !== "video";
   }
   const m = String(job?.mode || "").toUpperCase();
-  if (m.startsWith("KREA2") || m.startsWith("H3_IMG")) return true;
+  if (m.startsWith("KREA2") || m.startsWith("H3_IMG") || m.startsWith("MOSS")) return true;
   if (job?.meta?.modality === "image") return true;
   const adp = String(job?.meta?.adapter || "");
-  return adp === "krea2_turbo_kredit" || adp === "minimax_h3_image";
+  return adp === "krea2_turbo_kredit" || adp === "minimax_h3_image" || adp === "moss_image";
 }
 
 function formatJobTitleLabel(job) {
@@ -3804,12 +3980,14 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
     ),
     preset: isH3Img
       ? (state.h3_image.prompt_preset || "h3_img_auto")
-      : (isImageMod ? (state.krea2.prompt_preset || "krea2_auto") : normalizeVideoPreset(state.promptPreset)),
+      : (isImageMod && imgAdapter === "moss_image"
+        ? (state.moss_image.prompt_preset || "moss_auto")
+        : (isImageMod ? (state.krea2.prompt_preset || "krea2_auto") : normalizeVideoPreset(state.promptPreset))),
     mode: effectiveMode,
     duration: state.duration,
     aspect_ratio: state.aspectRatio,
-    megapixels: isH3Img ? state.h3_image.megapixels : (isImageMod ? state.krea2.megapixels : state.megapixels),
-    steps: isH3Img ? state.h3_image.steps : (isImageMod ? state.krea2.steps : state.steps),
+    megapixels: isH3Img ? state.h3_image.megapixels : (isImageMod && imgAdapter === "moss_image" ? state.moss_image.megapixels : (isImageMod ? state.krea2.megapixels : state.megapixels)),
+    steps: isH3Img ? state.h3_image.steps : (isImageMod && imgAdapter === "moss_image" ? state.moss_image.steps : (isImageMod ? state.krea2.steps : state.steps)),
     h3_snap_mode: state.h3SnapMode || "nearest",
     use_video_audio: !!state.useVideoAudio,
   };
@@ -4053,14 +4231,14 @@ function buildWorkflowRequestBody(overrides = {}) {
     ? true
     : (explicitMod === "video"
       ? false
-      : (rawMode.startsWith("KREA2") || rawMode.startsWith("H3_IMG") || state.activeModality === "image"));
+      : (rawMode.startsWith("KREA2") || rawMode.startsWith("H3_IMG") || rawMode.startsWith("MOSS") || state.activeModality === "image"));
   if (isImage) {
     let stack = (overrides.stack_id ? (state.stacks || []).find((s) => s.id === overrides.stack_id) : null)
       || getActiveImageStack();
     const explicitAdapter = overrides.adapter ? String(overrides.adapter) : "";
     const requestedAdapter = explicitAdapter
       || stack?.adapter
-      || (rawMode.startsWith("H3_IMG") ? "minimax_h3_image" : "krea2_turbo_kredit");
+      || (rawMode.startsWith("MOSS") ? "moss_image" : rawMode.startsWith("H3_IMG") ? "minimax_h3_image" : "krea2_turbo_kredit");
     if (requestedAdapter && stack?.adapter !== requestedAdapter) {
       stack = (state.stacks || []).find((s) => s.adapter === requestedAdapter) || stack;
     }
@@ -4068,6 +4246,53 @@ function buildWorkflowRequestBody(overrides = {}) {
     const comps = stack?.components || {};
     const loader = stack?.loader || {};
     const defs = stack?.defaults || {};
+
+    if (activeAdapter === "moss_image") {
+      const moss = state.moss_image;
+      const rawPrompt = overrides.prompt ?? $("composer-input").value.trim();
+      // Sampling aspect/MP always wins over the BBOX draft dims (background is
+      // only a placement reference): rescale boxes into the effective canvas.
+      const effectiveAr = overrides.aspect_ratio || state.aspectRatio || moss.aspect_ratio || "2:3";
+      let bbox = null;
+      if (overrides.bbox?.boxes?.length) {
+        bbox = structuredClone(overrides.bbox);
+        const dims = mossSamplingCanvasDims(effectiveAr, overrides.megapixels ?? null);
+        remapBoxes(bbox.boxes, bbox.width, bbox.height, dims.width, dims.height);
+        bbox.width = dims.width;
+        bbox.height = dims.height;
+      } else if (moss.bbox?.boxes?.length) {
+        rescaleAppliedMossBbox(effectiveAr, overrides.megapixels ?? null);
+        bbox = moss.bbox;
+      }
+      return {
+        modality: "image",
+        adapter: "moss_image",
+        stack_id: stack?.id || state.activeImageStackId,
+        conversation_id: state.activeConvId,
+        message_id: overrides.message_id || "",
+        prompt: bbox ? compileLayoutPrompt(rawPrompt, bbox) : rawPrompt,
+        mode: "MOSS_T2I",
+        aspect_ratio: effectiveAr,
+        megapixels: Number(overrides.megapixels ?? moss.megapixels ?? 1.0),
+        width: overrides.width ?? bbox?.width ?? null,
+        height: overrides.height ?? bbox?.height ?? null,
+        steps: Number(overrides.steps ?? moss.steps ?? 8),
+        seed: overrides.seed !== undefined ? overrides.seed : state.seed,
+        batch_count: Number(overrides.batch_count ?? overrides.batch_size ?? moss.batch_size ?? 1),
+        sampler_name: moss.sampler_name || "lcm",
+        scheduler: moss.scheduler || "simple",
+        unet_name: comps.unet || "",
+        unet_weight_dtype: loader.unet_weight_dtype || "default",
+        compute_dtype: loader.compute_dtype || "bf16",
+        enable_fp16_accumulation: loader.enable_fp16_accumulation !== false,
+        clip_name: comps.clip || "",
+        clip_device: loader.clip_device || "default",
+        vae_name: comps.vae || "",
+        loras: getActiveLoras(),
+        lora_quantized_layers: state.loraQuantizedLayers,
+        attachment_ids: overrides.attachment_ids ?? state.attachments.map((x) => x.id),
+      };
+    }
 
     if (activeAdapter === "minimax_h3_image") {
       const h3im = state.h3_image;
@@ -5000,6 +5225,9 @@ function populateSelectors() {
   if (cfg.h3_image) {
     state.h3_image = { ...state.h3_image, ...cfg.h3_image };
   }
+  if (cfg.moss_image) {
+    state.moss_image = { ...state.moss_image, ...cfg.moss_image };
+  }
   if (cfg.comfy) {
     state.comfy = { ...state.comfy, ...cfg.comfy };
   }
@@ -5008,7 +5236,7 @@ function populateSelectors() {
   state.duration = Number(gen.duration || 5);
   state.h3SnapMode = gen.h3_snap_mode || "nearest";
   state.videoAspectRatio = isValidAspectRatioStr(gen.aspect_ratio) ? gen.aspect_ratio : "9:16";
-  const imgAr = getActiveImageAdapter() === "minimax_h3_image" ? state.h3_image.aspect_ratio : state.krea2.aspect_ratio;
+  const imgAr = getActiveImageAdapter() === "minimax_h3_image" ? state.h3_image.aspect_ratio : getActiveImageAdapter() === "moss_image" ? state.moss_image.aspect_ratio : state.krea2.aspect_ratio;
   state.aspectRatio = state.activeModality === "image"
     ? (isValidAspectRatioStr(imgAr) ? imgAr : "16:9")
     : state.videoAspectRatio;
@@ -5485,7 +5713,8 @@ function wireUI() {
     }
     const next = clampSteps(rawVal);
     if (state.activeModality === "image") {
-      state.h3_image.steps = next;
+      if (getActiveImageAdapter() === "moss_image") state.moss_image.steps = next;
+      else state.h3_image.steps = next;
     } else {
       state.steps = next;
     }
@@ -5496,10 +5725,15 @@ function wireUI() {
     flashSettingsApplied();
   };
   const setMpSynced = (rawVal, immediate = false) => {
-    const isH3Img = state.activeModality === "image" && getActiveImageAdapter() === "minimax_h3_image";
-    const next = clampMegapixels(rawVal, isH3Img ? 16.0 : 2.0);
+    const imgAdapterNow = state.activeModality === "image" ? getActiveImageAdapter() : null;
+    const isH3Img = imgAdapterNow === "minimax_h3_image";
+    const isMossImg = imgAdapterNow === "moss_image";
+    const next = isMossImg
+      ? (() => { const n = Math.round(Math.max(0.25, Math.min(4.0, Number(rawVal) || 1.0)) * 10) / 10; return n; })()
+      : clampMegapixels(rawVal, isH3Img ? 16.0 : 2.0);
     if (state.activeModality === "image") {
-      if (isH3Img) state.h3_image.megapixels = next;
+      if (isMossImg) state.moss_image.megapixels = next;
+      else if (isH3Img) state.h3_image.megapixels = next;
       else state.krea2.megapixels = next;
     } else {
       state.megapixels = next;
@@ -5523,7 +5757,8 @@ function wireUI() {
   bindNum("pipe-cfg", (v) => { state.cfg = v; });
   bindSel("pipe-sampler", (v) => {
     if (state.activeModality === "image") {
-      if (getActiveImageAdapter() === "minimax_h3_image") state.h3_image.sampler_name = v;
+      if (getActiveImageAdapter() === "moss_image") state.moss_image.sampler_name = v;
+      else if (getActiveImageAdapter() === "minimax_h3_image") state.h3_image.sampler_name = v;
       else {
         state.krea2.sampler_name = "euler";
         if ($("pipe-sampler")) $("pipe-sampler").value = "euler";
@@ -5535,7 +5770,8 @@ function wireUI() {
   });
   bindSel("pipe-scheduler", (v) => {
     if (state.activeModality === "image") {
-      if (getActiveImageAdapter() === "minimax_h3_image") state.h3_image.scheduler = v;
+      if (getActiveImageAdapter() === "moss_image") state.moss_image.scheduler = v;
+      else if (getActiveImageAdapter() === "minimax_h3_image") state.h3_image.scheduler = v;
       else {
         state.krea2.scheduler = "simple";
         if ($("pipe-scheduler")) $("pipe-scheduler").value = "simple";
@@ -5827,7 +6063,10 @@ function wireUI() {
   // Composer controls
   $("preset-select").addEventListener("change", (e) => {
     if (state.activeModality === "image") {
-      if (getActiveImageAdapter() === "minimax_h3_image") {
+      if (getActiveImageAdapter() === "moss_image") {
+        state.moss_image.prompt_preset = e.target.value;
+        syncConversationMeta({ preset: state.moss_image.prompt_preset });
+      } else if (getActiveImageAdapter() === "minimax_h3_image") {
         state.h3_image.prompt_preset = e.target.value;
         syncConversationMeta({ preset: state.h3_image.prompt_preset });
       } else {
@@ -5841,6 +6080,8 @@ function wireUI() {
     scheduleAutoSave(true);
   });
   $("btn-attach").addEventListener("click", () => $("file-input").click());
+  $("btn-bbox")?.addEventListener("click", openBBoxEditor);
+  $("bbox-modal")?.addEventListener("click", (e) => { if (e.target.id === "bbox-modal") $("bbox-modal").classList.add("hidden"); });
   $("btn-subjects")?.addEventListener("click", () => clusterUI.openPicker({
     anchor: $("btn-subjects"),
     title: "Subjects for this conversation",
@@ -6942,9 +7183,11 @@ async function renderModelsHubTab() {
 function _toggleStackEditorAdapter(adapter) {
   const isKrea = adapter === "krea2_turbo_kredit";
   const isH3Img = adapter === "minimax_h3_image";
+  const isMoss = adapter === "moss_image";
   const isH3Vid = adapter === "minimax_h3";
   $("se-krea2-weights")?.classList.toggle("hidden", !isKrea);
   $("se-h3img-weights")?.classList.toggle("hidden", !isH3Img);
+  $("se-moss-weights")?.classList.toggle("hidden", !isMoss);
   $("se-h3-weights")?.classList.toggle("hidden", !isH3Vid);
 }
 
@@ -6967,12 +7210,16 @@ function openStackEditor({ stack = null, duplicateFrom = null } = {}) {
   $("se-adapter").disabled = isEdit || !!duplicateFrom;
   _toggleStackEditorAdapter(adapter);
 
-  const defaultName = adapter === "minimax_h3_image"
-    ? "Custom H3 Image Stack"
-    : (adapter === "minimax_h3" ? "Custom H3 Video Stack" : "Custom Krea 2 Stack");
-  const defaultBadge = adapter === "minimax_h3_image"
-    ? "Keystone + H3 Image"
-    : (adapter === "minimax_h3" ? "Keystone + H3" : "Keystone + Kredit V3");
+  const defaultName = adapter === "moss_image"
+    ? "Custom MOSS Image Stack"
+    : (adapter === "minimax_h3_image"
+      ? "Custom H3 Image Stack"
+      : (adapter === "minimax_h3" ? "Custom H3 Video Stack" : "Custom Krea 2 Stack"));
+  const defaultBadge = adapter === "moss_image"
+    ? "Keystone + MOSS Image"
+    : (adapter === "minimax_h3_image"
+      ? "Keystone + H3 Image"
+      : (adapter === "minimax_h3" ? "Keystone + H3" : "Keystone + Kredit V3"));
   $("se-name").value = isEdit
     ? (src.name || src.id)
     : (duplicateFrom ? `${duplicateFrom.name || duplicateFrom.id} (Copy)` : defaultName);
@@ -6990,6 +7237,10 @@ function openStackEditor({ stack = null, duplicateFrom = null } = {}) {
   fillSlot("se-lora-id-v2", "krea2_turbo_kredit", "edit_loras.identity_v2", el.identity_v2);
   fillSlot("se-lora-gen-v2", "krea2_turbo_kredit", "edit_loras.general_v2", el.general_v2);
   fillSlot("se-lora-id-v12", "krea2_turbo_kredit", "edit_loras.identity_v1_2", el.identity_v1_2);
+
+  fillSlot("se-moss-unet", "moss_image", "unet", comps.unet);
+  fillSlot("se-moss-clip", "moss_image", "clip", comps.clip);
+  fillSlot("se-moss-vae", "moss_image", "vae", comps.vae);
 
   fillSlot("se-h3img-unet", "minimax_h3_image", "unet", comps.unet);
   fillSlot("se-h3img-clip", "minimax_h3_image", "clip", comps.clip);
@@ -7017,7 +7268,7 @@ async function saveStackEditor(activate = false) {
     return;
   }
   const adapter = $("se-adapter")?.value || "krea2_turbo_kredit";
-  const modality = (adapter === "krea2_turbo_kredit" || adapter === "minimax_h3_image") ? "image" : "video";
+  const modality = (adapter === "krea2_turbo_kredit" || adapter === "minimax_h3_image" || adapter === "moss_image") ? "image" : "video";
   const isEdit = !!state.editingStackId;
   const existing = isEdit ? (state.stacks || []).find((s) => s.id === state.editingStackId) : null;
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 36) || "custom_stack";
@@ -7034,22 +7285,30 @@ async function saveStackEditor(activate = false) {
           identity_v1_2: $("se-lora-id-v12")?.value || "",
         },
       }
-    : (adapter === "minimax_h3_image"
+    : (adapter === "moss_image"
       ? {
-          unet: $("se-h3img-unet")?.value || "",
-          clip: $("se-h3img-clip")?.value || "",
-          vae: $("se-h3img-vae")?.value || "",
+          unet: $("se-moss-unet")?.value || "",
+          clip: $("se-moss-clip")?.value || "",
+          vae: $("se-moss-vae")?.value || "",
         }
-      : {
-          unet: $("se-h3-unet")?.value || "",
-          clip: $("se-h3-clip")?.value || "",
-          video_vae: $("se-h3-vvae")?.value || "",
-          audio_vae: $("se-h3-avae")?.value || "",
-        });
+      : (adapter === "minimax_h3_image"
+        ? {
+            unet: $("se-h3img-unet")?.value || "",
+            clip: $("se-h3img-clip")?.value || "",
+            vae: $("se-h3img-vae")?.value || "",
+          }
+        : {
+            unet: $("se-h3-unet")?.value || "",
+            clip: $("se-h3-clip")?.value || "",
+            video_vae: $("se-h3-vvae")?.value || "",
+            audio_vae: $("se-h3-avae")?.value || "",
+          }));
 
-  const defaultBadge = adapter === "minimax_h3_image"
-    ? "Keystone + H3 Image"
-    : (adapter === "krea2_turbo_kredit" ? "Keystone + Kredit V3" : "Keystone + H3");
+  const defaultBadge = adapter === "moss_image"
+    ? "Keystone + MOSS Image"
+    : (adapter === "minimax_h3_image"
+      ? "Keystone + H3 Image"
+      : (adapter === "krea2_turbo_kredit" ? "Keystone + Kredit V3" : "Keystone + H3"));
   const payload = {
     ...(existing || {}),
     id: sid,
@@ -7126,19 +7385,26 @@ function renderHubInstalled() {
           ["General V2", r.edit_lora_status?.general_v2?.filename || "missing"],
           ["Identity V1.2", r.edit_lora_status?.identity_v1_2?.filename || "missing"],
         ]
-      : (st.adapter === "minimax_h3_image"
+      : (st.adapter === "moss_image"
         ? [
             ["UNET", comps.unet || "(missing)"],
-            ["CLIP", comps.clip || "(missing)"],
-            ["Image VAE", comps.vae || "(missing)"],
+            ["CLIP (Qwen3.5 9B)", comps.clip || "(missing)"],
+            ["VAE (FLUX.2)", comps.vae || "(missing)"],
             ["Precision", `${st.loader?.compute_dtype || "bf16"} · ${st.loader?.unet_weight_dtype || "default"}`],
           ]
-        : [
-            ["UNET", comps.unet || "(missing)"],
-            ["CLIP", comps.clip || "(missing)"],
-            ["Video VAE", comps.video_vae || "(missing)"],
-            ["Audio VAE", comps.audio_vae || "(missing)"],
-          ]);
+        : (st.adapter === "minimax_h3_image"
+          ? [
+              ["UNET", comps.unet || "(missing)"],
+              ["CLIP", comps.clip || "(missing)"],
+              ["Image VAE", comps.vae || "(missing)"],
+              ["Precision", `${st.loader?.compute_dtype || "bf16"} · ${st.loader?.unet_weight_dtype || "default"}`],
+            ]
+          : [
+              ["UNET", comps.unet || "(missing)"],
+              ["CLIP", comps.clip || "(missing)"],
+              ["Video VAE", comps.video_vae || "(missing)"],
+              ["Audio VAE", comps.audio_vae || "(missing)"],
+            ]));
     card.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
         <div style="display:flex;align-items:center;gap:6px;min-width:0;">

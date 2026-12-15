@@ -12,6 +12,7 @@ from .config import (
     H3GenerationRequest,
     H3ImageGenerationRequest,
     Krea2GenerationRequest,
+    MossImageGenerationRequest,
     PipelineConfig,
     discover_local_models,
     load_pipeline_config,
@@ -22,6 +23,7 @@ from .config import (
 from .h3_image_workflow import build_h3_image_workflow
 from .h3_workflow import build_h3_workflow, validate_workflow_against_object_info
 from .krea2_workflow import KREA2_EDIT_PROFILES, build_krea2_workflow
+from .moss_workflow import build_moss_workflow as _build_moss_workflow_graph
 from .reference_cluster import enabled_members
 from .refmod_workflow import build_refmod_workflow
 from .prefetch import resolve_component_paths, schedule_prefetch
@@ -36,6 +38,7 @@ from .stacks import (
 from .vision_llm import (
     H3_IMAGE_PROMPT_PRESETS,
     KREA2_PROMPT_PRESETS,
+    MOSS_IMAGE_PROMPT_PRESETS,
     PROMPT_PRESETS,
     VisionLLMClient,
     load_vision_llm,
@@ -248,6 +251,10 @@ class KeystonePipeline:
                 k: {"label": v["label"], "system_prompt": v["system_prompt"]}
                 for k, v in H3_IMAGE_PROMPT_PRESETS.items()
             },
+            "moss_image_prompt_presets": {
+                k: {"label": v["label"], "system_prompt": v["system_prompt"]}
+                for k, v in MOSS_IMAGE_PROMPT_PRESETS.items()
+            },
         }
 
     def build_workflow(
@@ -325,6 +332,38 @@ class KeystonePipeline:
             )
         stack = get_stack(self.stacks, stack_id) or get_active_stack(self.config, self.stacks, modality="image")
         return build_h3_image_workflow(req, self.config, stack=stack)
+
+    def build_moss_workflow(
+        self,
+        req: MossImageGenerationRequest,
+        *,
+        stack_id: str | None = None,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        stack = get_stack(self.stacks, stack_id)
+        if stack is None or stack.get("adapter") != "moss_image":
+            stack = next((s for s in self.stacks if s.get("adapter") == "moss_image"), None) or get_active_stack(self.config, self.stacks, modality="image")
+        return _build_moss_workflow_graph(req, self.config, stack=stack)
+
+    async def create_moss_image(
+        self,
+        req: MossImageGenerationRequest,
+        *,
+        stack_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Acquire Berth ComfyUI turn, build MOSS Image graph, and submit."""
+        turn = await self.berth.acquire_comfy_turn()
+        if not self.comfy._ws_connected:
+            await self.comfy.ensure_ws_connected(timeout_s=3.0)
+        graph, meta = self.build_moss_workflow(req, stack_id=stack_id)
+        submit_url = turn.get("comfy_url") if self.config.comfy.use_berth_proxy else self.config.comfy.direct_url
+        prompt_id = await self.comfy.submit_workflow(graph, submit_url=submit_url)
+        return {
+            "prompt_id": prompt_id,
+            "client_id": self.comfy.client_id,
+            "turn": turn,
+            "meta": meta,
+            "workflow": graph,
+        }
 
     async def requeue_workflow(self, graph: dict[str, dict[str, Any]], *, prompt_id: str) -> str:
         """Queue an already-built graph again under its prompt id (after a GPU out-of-memory

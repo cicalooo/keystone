@@ -12,6 +12,7 @@ from .config import PipelineConfig, _pick_existing, normalize_sampler_name, norm
 DEFAULT_H3_STACK_ID = "minimax_h3_default"
 DEFAULT_KREA2_STACK_ID = "krea2_turbo_studio"
 DEFAULT_H3_IMAGE_STACK_ID = "minimax_h3_image_studio"
+DEFAULT_MOSS_IMAGE_STACK_ID = "moss_image_studio"
 
 _EDIT_LORA_DEFAULTS: dict[str, str] = {
     "identity_v2": "krea2_identity_edit_v2.safetensors",
@@ -27,7 +28,8 @@ _EDIT_LORA_RECIPES: dict[str, str] = {
 
 # stacks.json format. Version 3 stops second-guessing component picks: files older than v3
 # get the one-time repair for video stacks polluted by image weights (an early wiring bug).
-STACKS_VERSION = 3
+# Version 4 appends the builtin MOSS Image stack when missing.
+STACKS_VERSION = 4
 
 # Every stack model slot offers every file of its type ("all", a discovered_models key).
 # "suggested" lists, per adapter, the name-matched discovery lists shown first; dotted keys
@@ -40,6 +42,7 @@ _SLOT_SOURCES: dict[str, dict[str, Any]] = {
             "minimax_h3": ["h3_unets"],
             "minimax_h3_image": ["h3_image_unets"],
             "krea2_turbo_kredit": ["krea2_unets"],
+            "moss_image": ["moss_unets"],
         },
     },
     "clip": {
@@ -49,12 +52,13 @@ _SLOT_SOURCES: dict[str, dict[str, Any]] = {
             "minimax_h3": ["h3_clips"],
             "minimax_h3_image": ["h3_clips"],
             "krea2_turbo_kredit": ["krea2_clips"],
+            "moss_image": ["moss_clips"],
         },
     },
     "vae": {
         "all": "vaes",
         "noun": "VAEs",
-        "suggested": {"minimax_h3_image": ["h3_image_vaes"], "krea2_turbo_kredit": ["krea2_vaes"]},
+        "suggested": {"minimax_h3_image": ["h3_image_vaes"], "krea2_turbo_kredit": ["krea2_vaes"], "moss_image": ["moss_vaes"]},
     },
     "video_vae": {"all": "vaes", "noun": "VAEs", "suggested": {"minimax_h3": ["video_vaes"]}},
     "audio_vae": {"all": "vaes", "noun": "VAEs", "suggested": {"minimax_h3": ["audio_vaes"]}},
@@ -213,13 +217,58 @@ def _synthesize_h3_image_stack(cfg: PipelineConfig, disc: dict[str, Any]) -> dic
             "steps": int(getattr(h3_img_cfg, "steps", 6) or 6),
             "cfg": 1.0,
             "megapixels": float(getattr(h3_img_cfg, "megapixels", 4.0) or 4.0),
-            "aspect_ratio": str(getattr(h3_img_cfg, "aspect_ratio", "16:9") or "16:9"),
+            "aspect_ratio": str(getattr(h3_img_cfg, "aspect_ratio", "2:3") or "2:3"),
             "batch_size": int(getattr(h3_img_cfg, "batch_size", 1) or 1),
             "sampler_name": normalize_sampler_name(getattr(h3_img_cfg, "sampler_name", "euler"), "minimax_h3_image"),
             "scheduler": normalize_scheduler_name(getattr(h3_img_cfg, "scheduler", "simple"), "minimax_h3_image"),
             "denoise": float(getattr(h3_img_cfg, "denoise", 0.75) or 0.75),
             "anchor_ref_latents": bool(getattr(h3_img_cfg, "anchor_ref_latents", True)),
             "match_source_size": bool(getattr(h3_img_cfg, "match_source_size", False)),
+        },
+    }
+
+
+def _synthesize_moss_image_stack(cfg: PipelineConfig, disc: dict[str, Any]) -> dict[str, Any]:
+    """Build the default MOSS Image (DMD2 Turbo) stack blueprint."""
+    moss_cfg = getattr(cfg, "moss_image", None)
+    moss_unet = (list(disc.get("moss_unets") or []) or ["Dirty-MossV3-CONVROT8.safetensors"])[0]
+    moss_clip = (list(disc.get("moss_clips") or []) or ["qwen3.5_9b_int8_convrot.safetensors"])[0]
+    moss_vae = (list(disc.get("moss_vaes") or []) or ["flux2-vae_small.safetensors"])[0]
+    return {
+        "id": DEFAULT_MOSS_IMAGE_STACK_ID,
+        "name": "MOSS Image (Turbo)",
+        "modality": "image",
+        "adapter": "moss_image",
+        "engine_badge": "ComfyUI native · DMD2 Turbo",
+        "builtin": True,
+        "est_vram_gib": 16.0,
+        "components": {
+            "unet": moss_unet,
+            "clip": moss_clip,
+            "vae": moss_vae,
+        },
+        "loader": {
+            "unet_weight_dtype": "default",
+            "compute_dtype": "bf16",
+            "clip_device": "default",
+            "enable_fp16_accumulation": True,
+        },
+        "defaults": {
+            "mode": "MOSS_T2I",
+            "steps": int(getattr(moss_cfg, "steps", 8) or 8),
+            "cfg": 1.0,
+            "megapixels": float(getattr(moss_cfg, "megapixels", 1.0) or 1.0),
+            "aspect_ratio": str(getattr(moss_cfg, "aspect_ratio", "2:3") or "2:3"),
+            "batch_size": int(getattr(moss_cfg, "batch_size", 1) or 1),
+            "sampler_name": normalize_sampler_name(getattr(moss_cfg, "sampler_name", "lcm"), "moss_image"),
+            "scheduler": normalize_scheduler_name(getattr(moss_cfg, "scheduler", "simple"), "moss_image"),
+            "denoise": 1.0,
+            "shift": 4.4817,
+            "loras": (
+                [{"on": True, "lora": "moss_image_base_dmd2_v2_bf16.safetensors", "strength": 1.0}]
+                if "moss_image_base_dmd2_v2_bf16.safetensors" in (disc.get("loras") or [])
+                else []
+            ),
         },
     }
 
@@ -311,14 +360,15 @@ def synthesize_default_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | 
             "steps": 8,
             "cfg": 1.0,
             "megapixels": float(getattr(cfg.krea2, "megapixels", 1.0) or 1.0),
-            "aspect_ratio": str(getattr(cfg.krea2, "aspect_ratio", "16:9") or "16:9"),
+            "aspect_ratio": str(getattr(cfg.krea2, "aspect_ratio", "2:3") or "2:3"),
             "batch_size": int(getattr(cfg.krea2, "batch_size", 1) or 1),
             "sampler_name": "euler",
             "scheduler": "simple",
         },
     }
     h3_image_stack = _synthesize_h3_image_stack(cfg, disc)
-    return [h3_stack, krea2_stack, h3_image_stack]
+    moss_image_stack = _synthesize_moss_image_stack(cfg, disc)
+    return [h3_stack, krea2_stack, h3_image_stack, moss_image_stack]
 
 
 def _backfill_empty_slots(
@@ -399,6 +449,13 @@ def _backfill_empty_slots(
                 if cand:
                     comps["vae"] = cand
                     changed = True
+        elif st.get("adapter") == "moss_image":
+            for slot, key in (("unet", "moss_unets"), ("clip", "moss_clips"), ("vae", "moss_vaes")):
+                if not comps.get(slot):
+                    cand = (list(discovered.get(key) or []) or [""])[0]
+                    if cand:
+                        comps[slot] = cand
+                        changed = True
         elif st.get("adapter") == "minimax_h3":
             bad_video_unets = set(discovered.get("h3_image_unets") or []) | set(discovered.get("krea2_unets") or [])
             bad_video_clips = set(discovered.get("krea2_clips") or [])
@@ -491,6 +548,9 @@ def load_stacks(cfg: PipelineConfig, discovered: dict[str, Any] | None = None) -
                     dirty = False
                     if version < 2 and not any(s.get("adapter") == "minimax_h3_image" for s in stacks):
                         stacks.append(_synthesize_h3_image_stack(cfg, disc))
+                        dirty = True
+                    if not any(s.get("adapter") == "moss_image" for s in stacks):
+                        stacks.append(_synthesize_moss_image_stack(cfg, disc))
                         dirty = True
                     if _backfill_empty_slots(stacks, cfg, disc, repair_polluted=version < STACKS_VERSION):
                         dirty = True
@@ -690,6 +750,26 @@ def evaluate_stack_readiness(stack: dict[str, Any], discovered: dict[str, Any]) 
             "est_vram_gib": float(stack.get("est_vram_gib") or 18.5),
         }
 
+    if adapter == "moss_image":
+        unet = str(comps.get("unet") or "")
+        clip = str(comps.get("clip") or "")
+        vae = str(comps.get("vae") or "")
+        if not unet or unet not in all_unets:
+            missing.append({"slot": "unet", "label": "MOSS Image UNET", "filename": unet, "recipe_id": "moss_image_turbo_int8"})
+        if not clip or clip not in all_clips:
+            missing.append({"slot": "clip", "label": "MOSS Qwen3.5 9B CLIP", "filename": clip, "recipe_id": "moss_image_turbo_int8"})
+        if not vae or vae not in all_vaes:
+            missing.append({"slot": "vae", "label": "FLUX.2 Small VAE", "filename": vae, "recipe_id": "moss_image_turbo_int8"})
+        core_ready = len(missing) == 0
+        return {
+            "ready": core_ready,
+            "edit_ready": core_ready,
+            "missing": missing,
+            "missing_loras": [],
+            "edit_lora_status": {},
+            "est_vram_gib": float(stack.get("est_vram_gib") or 16.0),
+        }
+
     # MiniMax H3 video stack
     unet = str(comps.get("unet") or "")
     clip = str(comps.get("clip") or "")
@@ -796,6 +876,20 @@ def build_stack_override_schema(
                 model_field("unet", "UNET (MiniMax H3 Image / Video)"),
                 model_field("clip", "CLIP (MiniMax Qwen3-VL)"),
                 model_field("vae", "VAE (MiniMax H3 Image / Video)"),
+                *loader_fields,
+            ],
+        }
+
+    if adapter == "moss_image":
+        return {
+            "stack_id": stack.get("id"),
+            "adapter": adapter,
+            "modality": "image",
+            "cfg_locked": 1.0,
+            "fields": [
+                model_field("unet", "UNET (MOSS Image)"),
+                model_field("clip", "CLIP (Qwen3.5 9B · moss_image)"),
+                model_field("vae", "VAE (FLUX.2 Small)"),
                 *loader_fields,
             ],
         }

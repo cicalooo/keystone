@@ -23,7 +23,7 @@ import av
 from aiohttp import WSMsgType, web
 from PIL import Image
 
-from pipeline import H3GenerationRequest, H3ImageGenerationRequest, Krea2GenerationRequest, load_pipeline
+from pipeline import H3GenerationRequest, H3ImageGenerationRequest, Krea2GenerationRequest, MossImageGenerationRequest, load_pipeline
 from pipeline.config import (
     GENERATION_PRESETS,
     H3_ASPECT_RATIOS,
@@ -85,6 +85,7 @@ from pipeline.stacks import (
 from pipeline.vision_llm import (
     H3_IMAGE_PROMPT_PRESETS,
     KREA2_PROMPT_PRESETS,
+    MOSS_IMAGE_PROMPT_PRESETS,
     PROMPT_PRESETS,
     apply_attachment_trims,
     reference_audio_labels,
@@ -620,9 +621,9 @@ class StudioServer:
             is_native_image = bool(
                 job
                 and (
-                    str(job.get("mode") or "").upper().startswith(("KREA2", "H3_IMG"))
+                    str(job.get("mode") or "").upper().startswith(("KREA2", "H3_IMG", "MOSS"))
                     or (job.get("meta") or {}).get("modality") == "image"
-                    or (job.get("meta") or {}).get("adapter") in ("krea2_turbo_kredit", "minimax_h3_image")
+                    or (job.get("meta") or {}).get("adapter") in ("krea2_turbo_kredit", "minimax_h3_image", "moss_image")
                 )
             )
             cfg = self.pipeline.config
@@ -1409,7 +1410,7 @@ class StudioServer:
         raw_mode = str(body.get("mode") or cfg.generation.mode or "REF2VA").upper()
         modality = str(
             body.get("modality")
-            or ("image" if raw_mode.startswith(("KREA2", "H3_IMG")) else cfg.active_modality)
+            or ("image" if raw_mode.startswith(("KREA2", "H3_IMG", "MOSS")) else cfg.active_modality)
             or "video"
         ).lower()
         img_adapter = "krea2_turbo_kredit"
@@ -1421,12 +1422,21 @@ class StudioServer:
         duration = round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2)
         default_img_ar = (
             (img_stack or {}).get("defaults", {}).get("aspect_ratio")
-            or (cfg.h3_image.aspect_ratio if img_adapter == "minimax_h3_image" else cfg.krea2.aspect_ratio)
+            or (
+                cfg.moss_image.aspect_ratio
+                if img_adapter == "moss_image"
+                else cfg.h3_image.aspect_ratio
+                if img_adapter == "minimax_h3_image"
+                else cfg.krea2.aspect_ratio
+            )
             or "16:9"
         )
         aspect_ratio = str(body.get("aspect_ratio") or (default_img_ar if modality == "image" else cfg.generation.aspect_ratio) or "9:16")
         try:
-            if modality == "image" and img_adapter == "minimax_h3_image":
+            if modality == "image" and img_adapter == "moss_image":
+                default_mp = cfg.moss_image.megapixels
+                megapixels = round(max(0.25, min(4.0, float(body.get("megapixels") if body.get("megapixels") is not None else default_mp))), 2)
+            elif modality == "image" and img_adapter == "minimax_h3_image":
                 default_mp = cfg.h3_image.megapixels
                 megapixels = round(max(0.5, min(16.0, float(body.get("megapixels") if body.get("megapixels") is not None else default_mp))), 2)
             else:
@@ -1435,13 +1445,15 @@ class StudioServer:
         except (TypeError, ValueError, AttributeError):
             megapixels = 4.0 if (modality == "image" and img_adapter == "minimax_h3_image") else (1.0 if modality == "image" else 0.4)
         try:
-            if modality == "image" and img_adapter == "minimax_h3_image":
+            if modality == "image" and img_adapter == "moss_image":
+                default_st = cfg.moss_image.steps
+            elif modality == "image" and img_adapter == "minimax_h3_image":
                 default_st = cfg.h3_image.steps
             else:
                 default_st = cfg.krea2.steps if modality == "image" else cfg.generation.steps
             steps = max(1, min(50, int(body.get("steps") if body.get("steps") is not None else default_st)))
         except (TypeError, ValueError):
-            steps = 6 if (modality == "image" and img_adapter == "minimax_h3_image") else (8 if modality == "image" else 6)
+            steps = 8 if (modality == "image" and img_adapter == "moss_image") else 6 if (modality == "image" and img_adapter == "minimax_h3_image") else (8 if modality == "image" else 6)
         snap_raw = str(body.get("h3_snap_mode") or cfg.generation.h3_snap_mode or "nearest").lower()
         h3_snap = snap_raw if snap_raw in ("nearest", "down", "up") else "nearest"
         if snap_raw == "ceil":
@@ -1499,6 +1511,10 @@ class StudioServer:
                     mode = "H3_IMG_REF"
                 if preset not in H3_IMAGE_PROMPT_PRESETS:
                     preset = "h3_img_auto"
+            elif img_adapter == "moss_image":
+                mode = "MOSS_T2I"
+                if preset not in MOSS_IMAGE_PROMPT_PRESETS:
+                    preset = "moss_auto"
             else:
                 if has_img_ref and mode != "KREA2_T2I":
                     mode = "KREA2_EDIT"
@@ -1516,7 +1532,7 @@ class StudioServer:
                 mode = "T2VA"
             if explicit:
                 mode = "REF2VA"  # saved subjects are references
-            if preset in H3_IMAGE_PROMPT_PRESETS or preset in KREA2_PROMPT_PRESETS or preset not in PROMPT_PRESETS:
+            if preset in H3_IMAGE_PROMPT_PRESETS or preset in KREA2_PROMPT_PRESETS or preset in MOSS_IMAGE_PROMPT_PRESETS or preset not in PROMPT_PRESETS:
                 preset = "auto_official"
         use_video_audio = bool(body.get("use_video_audio", cfg.generation.use_video_audio))
         soundtracks = 0
@@ -1836,13 +1852,13 @@ class StudioServer:
         stack_id = explicit_stack_id or cfg.active_image_stack_id
         stack = explicit_stack or get_stack(self.pipeline.stacks, stack_id) or get_active_stack(cfg, self.pipeline.stacks, modality="image")
 
-        if explicit_adapter in ("minimax_h3_image", "krea2_turbo_kredit"):
+        if explicit_adapter in ("minimax_h3_image", "krea2_turbo_kredit", "moss_image"):
             if stack and stack.get("adapter") == explicit_adapter:
                 return explicit_adapter, stack
             matched = next((s for s in self.pipeline.stacks if s.get("adapter") == explicit_adapter), stack)
             return explicit_adapter, matched
 
-        if explicit_stack and explicit_stack.get("adapter") in ("minimax_h3_image", "krea2_turbo_kredit"):
+        if explicit_stack and explicit_stack.get("adapter") in ("minimax_h3_image", "krea2_turbo_kredit", "moss_image"):
             return str(explicit_stack["adapter"]), explicit_stack
 
         if raw_mode.startswith("H3_IMG"):
@@ -1851,6 +1867,12 @@ class StudioServer:
             matched = next((s for s in self.pipeline.stacks if s.get("adapter") == "minimax_h3_image"), stack)
             return "minimax_h3_image", matched
 
+        if raw_mode.startswith("MOSS"):
+            if stack and stack.get("adapter") == "moss_image":
+                return "moss_image", stack
+            matched = next((s for s in self.pipeline.stacks if s.get("adapter") == "moss_image"), stack)
+            return "moss_image", matched
+
         if raw_mode.startswith("KREA2"):
             if stack and stack.get("adapter") == "krea2_turbo_kredit":
                 return "krea2_turbo_kredit", stack
@@ -1858,7 +1880,7 @@ class StudioServer:
             return "krea2_turbo_kredit", matched
 
         adapter = (stack or {}).get("adapter") or "krea2_turbo_kredit"
-        if adapter not in ("minimax_h3_image", "krea2_turbo_kredit"):
+        if adapter not in ("minimax_h3_image", "krea2_turbo_kredit", "moss_image"):
             adapter = "krea2_turbo_kredit"
         return adapter, stack
 
@@ -1953,6 +1975,77 @@ class StudioServer:
             lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
             compile_dit=normalize_compile_dit(
                 body.get("compile_dit") if "compile_dit" in body else cfg.h3_image.compile_dit
+            ),
+        )
+        return req, attachments, (stack.get("id") if stack else None)
+
+    def _moss_request_from_body(
+        self,
+        body: dict[str, Any],
+        stack: dict[str, Any] | None = None,
+    ) -> tuple[MossImageGenerationRequest, list[dict[str, Any]], str | None]:
+        cfg = self.pipeline.config
+        att_ids = list(body.get("attachment_ids") or [])
+        attachments = self.store.get_attachments(att_ids)
+        if stack is None:
+            stack_id = body.get("stack_id") or cfg.active_image_stack_id
+            stack = get_stack(self.pipeline.stacks, stack_id)
+            if stack is None or stack.get("adapter") != "moss_image":
+                stack = next((s for s in self.pipeline.stacks if s.get("adapter") == "moss_image"), stack)
+        defs = (stack or {}).get("defaults") or {}
+        raw_ar, _, _ = parse_aspect_ratio_wh(
+            str(body.get("aspect_ratio") or cfg.moss_image.aspect_ratio or defs.get("aspect_ratio") or "16:9"),
+            "16:9",
+        )
+        mp_raw = body.get("megapixels") if body.get("megapixels") is not None else cfg.moss_image.megapixels
+        mp_val = round(max(0.25, min(4.0, float(mp_raw or 1.0))), 2)
+        steps_raw = body.get("steps") if body.get("steps") is not None else cfg.moss_image.steps
+        steps_val = max(1, min(50, int(steps_raw or 8)))
+        try:
+            width_val = int(body["width"]) if body.get("width") is not None else None
+        except (TypeError, ValueError):
+            width_val = None
+        try:
+            height_val = int(body["height"]) if body.get("height") is not None else None
+        except (TypeError, ValueError):
+            height_val = None
+        loras_in = (
+            body["loras"]
+            if "loras" in body and body["loras"] is not None
+            else (cfg.generation.loras or cfg.moss_image.loras)
+        )
+        req = MossImageGenerationRequest(
+            prompt=str(body.get("prompt") or "").strip(),
+            mode="MOSS_T2I",
+            aspect_ratio=raw_ar,
+            megapixels=mp_val,
+            width=width_val,
+            height=height_val,
+            steps=steps_val,
+            seed=int(body["seed"]) if body.get("seed") is not None else int(cfg.generation.seed),
+            sampler_name=normalize_sampler_name(
+                body.get("sampler_name") or cfg.moss_image.sampler_name or defs.get("sampler_name"),
+                "moss_image",
+            ),
+            scheduler=normalize_scheduler_name(
+                body.get("scheduler") or cfg.moss_image.scheduler or defs.get("scheduler"),
+                "moss_image",
+            ),
+            unet_name=body.get("unet_name") or None,
+            unet_weight_dtype=body.get("unet_weight_dtype") or None,
+            compute_dtype=body.get("compute_dtype") or None,
+            enable_fp16_accumulation=(
+                bool(body["enable_fp16_accumulation"])
+                if "enable_fp16_accumulation" in body and body["enable_fp16_accumulation"] is not None
+                else None
+            ),
+            clip_name=body.get("clip_name") or None,
+            clip_device=body.get("clip_device") or None,
+            vae_name=body.get("vae_name") or None,
+            loras=list(loras_in or []),
+            lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
+            compile_dit=normalize_compile_dit(
+                body.get("compile_dit") if "compile_dit" in body else cfg.moss_image.compile_dit
             ),
         )
         return req, attachments, (stack.get("id") if stack else None)
@@ -2091,12 +2184,16 @@ class StudioServer:
         if explicit_mod in ("video", "image"):
             is_image = explicit_mod == "image"
         else:
-            is_image = raw_mode.startswith(("KREA2", "H3_IMG")) or self.pipeline.config.active_modality == "image"
+            is_image = raw_mode.startswith(("KREA2", "H3_IMG", "MOSS")) or self.pipeline.config.active_modality == "image"
         if is_image:
             img_adapter, img_stack = self._resolve_image_adapter(body)
             if img_adapter == "minimax_h3_image":
                 h3img_req, _, stack_id = self._h3_image_request_from_body(body, stack=img_stack)
                 graph, meta = self.pipeline.build_h3_image_workflow(h3img_req, stack_id=stack_id, stage_paths=False)
+                return web.json_response({"workflow": graph, "meta": meta})
+            if img_adapter == "moss_image":
+                moss_req, _, stack_id = self._moss_request_from_body(body, stack=img_stack)
+                graph, meta = self.pipeline.build_moss_workflow(moss_req, stack_id=stack_id)
                 return web.json_response({"workflow": graph, "meta": meta})
             k2_req, _, stack_id = self._krea2_request_from_body(body, stack=img_stack)
             try:
@@ -2124,7 +2221,7 @@ class StudioServer:
         if explicit_mod in ("video", "image"):
             is_image = explicit_mod == "image"
         else:
-            is_image = raw_mode.startswith(("KREA2", "H3_IMG")) or self.pipeline.config.active_modality == "image"
+            is_image = raw_mode.startswith(("KREA2", "H3_IMG", "MOSS")) or self.pipeline.config.active_modality == "image"
 
         if is_image:
             img_adapter, img_stack = self._resolve_image_adapter(body)
@@ -2190,6 +2287,72 @@ class StudioServer:
                         duration=0.0,
                         mode=run_req.mode,
                         attention_preset="minimax_h3_image_pdd6",
+                        cache_preset="off",
+                        batch_index=idx,
+                        batch_total=batch_count,
+                        total_steps=run_req.steps,
+                        workflow=result["workflow"],
+                        meta=result["meta"],
+                    )
+                    created_jobs.append(job)
+                    await self.broadcast({"type": "job_queued", "job": job})
+                return web.json_response({"jobs": created_jobs, "conversation_id": cid, "message": created_message})
+
+            if img_adapter == "moss_image":
+                moss_req, attachments, stack_id = self._moss_request_from_body(body, stack=img_stack)
+                if not moss_req.prompt:
+                    return web.json_response({"error": "Prompt is required."}, status=400)
+                batch_count = max(1, min(4, int(body.get("batch_count") or body.get("batch_size") or 1)))
+                cid = str(body.get("conversation_id") or "")
+                mid = str(body.get("message_id") or "")
+                if not cid or not self.store.get_conversation(cid):
+                    conv = self.store.create_conversation(title=moss_req.prompt[:48], h3_mode=moss_req.mode)
+                    cid = conv["id"]
+                created_message = None
+                if not mid:
+                    for a in attachments:
+                        a["url"] = f"/api/media/{a['id']}"
+                        a["thumb_url"] = f"/api/media/{a['id']}/thumb"
+                    u_msg = self.store.add_message(cid, "user", moss_req.prompt, attachments=attachments)
+                    created_message = self.store.add_message(
+                        cid,
+                        "assistant",
+                        moss_req.prompt,
+                        h3_meta={
+                            "modality": "image",
+                            "adapter": "moss_image",
+                            "mode": moss_req.mode,
+                            "aspect_ratio": moss_req.aspect_ratio,
+                            "enhanced_prompt": moss_req.prompt,
+                        },
+                        attachments=attachments,
+                        parent_id=u_msg["id"],
+                    )
+                    mid = created_message["id"]
+                created_jobs: list[dict[str, Any]] = []
+                for idx in range(1, batch_count + 1):
+                    run_req = MossImageGenerationRequest(
+                        **{**moss_req.__dict__, "seed": moss_req.seed if (idx == 1 and moss_req.seed >= 0) else -1}
+                    )
+                    result = await self.pipeline.create_moss_image(run_req, stack_id=stack_id)
+                    m = result["meta"]
+                    LOGGER.info(
+                        "[comfy] Queued %s | %s %dx%d %s | %s",
+                        result["prompt_id"][:8],
+                        run_req.mode,
+                        int(m.get("width", 0)),
+                        int(m.get("height", 0)),
+                        run_req.aspect_ratio,
+                        Path(str(m.get("unet", ""))).stem,
+                    )
+                    job = self.store.create_job(
+                        prompt_id=result["prompt_id"],
+                        conversation_id=cid,
+                        message_id=mid,
+                        aspect_ratio=run_req.aspect_ratio,
+                        duration=0.0,
+                        mode=run_req.mode,
+                        attention_preset="moss_image_turbo",
                         cache_preset="off",
                         batch_index=idx,
                         batch_total=batch_count,

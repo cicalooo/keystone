@@ -99,6 +99,7 @@ def _local_candidates_for_recipe_file(
     is_h3_img = adapter == "minimax_h3_image" or rec_id.startswith("minimax_h3_image")
     is_h3_vid = adapter == "minimax_h3" or rec_id == "minimax_h3_core"
     is_krea2 = adapter == "krea2_turbo_kredit" or rec_id.startswith("krea2_")
+    is_moss = adapter == "moss_image" or rec_id.startswith("moss_image")
 
     if subdir == "diffusion_models":
         if is_h3_img:
@@ -111,6 +112,8 @@ def _local_candidates_for_recipe_file(
             return _dedupe_strs(discovered.get("h3_unets"), discovered.get("all_unets"))
         if is_krea2:
             return _dedupe_strs(discovered.get("krea2_unets"), discovered.get("all_unets"))
+        if is_moss:
+            return _dedupe_strs(discovered.get("moss_unets"), discovered.get("all_unets"))
         return _dedupe_strs(discovered.get("all_unets"))
 
     if subdir == "text_encoders":
@@ -118,6 +121,8 @@ def _local_candidates_for_recipe_file(
             return _dedupe_strs(discovered.get("h3_clips"), discovered.get("text_encoders"))
         if is_krea2:
             return _dedupe_strs(discovered.get("krea2_clips"), discovered.get("text_encoders"))
+        if is_moss:
+            return _dedupe_strs(discovered.get("moss_clips"), discovered.get("text_encoders"))
         return _dedupe_strs(discovered.get("text_encoders"))
 
     if subdir == "vae":
@@ -134,6 +139,8 @@ def _local_candidates_for_recipe_file(
             return _dedupe_strs(discovered.get("video_vaes"), discovered.get("vaes"))
         if is_krea2:
             return _dedupe_strs(discovered.get("krea2_vaes"), discovered.get("vaes"))
+        if is_moss:
+            return _dedupe_strs(discovered.get("moss_vaes"), discovered.get("vaes"))
         return _dedupe_strs(discovered.get("vaes"))
 
     if subdir == "loras":

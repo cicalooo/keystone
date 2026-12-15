@@ -33,6 +33,9 @@ export const FALLBACK_SAMPLERS = Object.freeze({
   krea2_turbo_kredit: [
     { id: "euler", label: "Euler (Krea 2 Locked)", short_label: "Euler" },
   ],
+  moss_image: [
+    { id: "lcm", label: "LCM (DMD2 Turbo · Trained Sampler)", short_label: "LCM" },
+  ],
 });
 
 export const FALLBACK_SCHEDULERS = Object.freeze({
@@ -55,6 +58,9 @@ export const FALLBACK_SCHEDULERS = Object.freeze({
   ],
   krea2_turbo_kredit: [
     { id: "simple", label: "Simple (Krea 2 Locked)", short_label: "Simple" },
+  ],
+  moss_image: [
+    { id: "simple", label: "Simple (DMD2 Turbo)", short_label: "Simple" },
   ],
 });
 

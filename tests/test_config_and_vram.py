@@ -65,7 +65,10 @@ def test_local_comfy_model_discovery_and_gguf_present(tmp_path):
     assert default_cfg.hardware.profile == "auto"
     assert default_cfg.generation.mode == "T2VA"
     assert default_cfg.generation.duration == 5.0
-    assert default_cfg.generation.aspect_ratio == "16:9"
+    assert default_cfg.generation.aspect_ratio == "2:3"
+    assert default_cfg.krea2.aspect_ratio == "2:3"
+    assert default_cfg.h3_image.aspect_ratio == "2:3"
+    assert default_cfg.moss_image.aspect_ratio == "2:3"
     assert default_cfg.cf3090.megapixels == 0.4
     assert default_cfg.generation.steps == 6
     assert default_cfg.generation.seed == 0

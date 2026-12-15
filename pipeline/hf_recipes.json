@@ -385,6 +385,74 @@
           "required": true
         }
       ]
+    },
+    {
+      "id": "moss_image_turbo_int8",
+      "name": "MOSS Image Turbo (int8)",
+      "modality": "image",
+      "category": "Image",
+      "repo": "Comfy-Org/MOSS-Image",
+      "description": "Qwen3.5 9B int8 text encoder (CLIP type moss_image) and FLUX.2 small VAE for the MOSS Image Turbo stack; official int8 base UNET included as optional fallback (stack normally binds an existing local checkpoint).",
+      "est_vram_gib": 16.0,
+      "stack_template": {
+        "id": "moss_image_studio",
+        "name": "MOSS Image (Turbo)",
+        "modality": "image",
+        "adapter": "moss_image",
+        "engine_badge": "ComfyUI native · DMD2 Turbo"
+      },
+      "files": [
+        {
+          "slot": "clip",
+          "repo_path": "text_encoders/qwen3.5_9b_int8_convrot.safetensors",
+          "filename": "qwen3.5_9b_int8_convrot.safetensors",
+          "subdir": "text_encoders",
+          "size_gb": 9.08,
+          "required": true
+        },
+        {
+          "slot": "vae",
+          "repo_path": "vae/flux2-vae_small.safetensors",
+          "filename": "flux2-vae_small.safetensors",
+          "subdir": "vae",
+          "size_gb": 0.23,
+          "required": true
+        },
+        {
+          "slot": "unet",
+          "repo_path": "diffusion_models/moss_image_base_int8_convrot.safetensors",
+          "filename": "moss_image_base_int8_convrot.safetensors",
+          "subdir": "diffusion_models",
+          "size_gb": 5.04,
+          "required": false
+        }
+      ]
+    },
+    {
+      "id": "moss_image_dmd2_lora",
+      "name": "MOSS Image DMD2 LoRA v2 (8-step Turbo)",
+      "modality": "image",
+      "category": "LoRA",
+      "repo": "data-archetype/moss_image_base_dmd2",
+      "description": "8-step DMD2 distillation LoRA for MOSS-Image-Base (works on SFT/most finetunes): lcm sampler, simple schedule, CFG 1.0, shift 4.4817, strength 1.0, loaded bypass (model-only). Binds as the moss_image stack's dmd2_lora component.",
+      "est_vram_gib": 16.0,
+      "stack_template": {
+        "id": "moss_image_studio",
+        "name": "MOSS Image (Turbo)",
+        "modality": "image",
+        "adapter": "moss_image",
+        "engine_badge": "ComfyUI native · DMD2 Turbo"
+      },
+      "files": [
+        {
+          "slot": "dmd2_lora",
+          "repo_path": "loras/moss_image_base_dmd2_v2_bf16.safetensors",
+          "filename": "moss_image_base_dmd2_v2_bf16.safetensors",
+          "subdir": "loras",
+          "size_gb": 1.89,
+          "required": true
+        }
+      ]
     }
   ]
 }

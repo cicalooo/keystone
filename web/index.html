@@ -785,6 +785,10 @@
                     <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5"/></svg>
                     <span>Subjects</span><span class="subject-count-badge hidden" id="subjects-count"></span>
                   </button>
+                  <button type="button" class="pill-toggle media-attach-btn hidden" id="btn-bbox" title="MOSS Image live BBOX layout editor — draw boxes over a background (imported, pasted, or last generated image)">
+                    <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><rect x="7" y="7" width="7" height="7" stroke-dasharray="3 2"/></svg>
+                    <span>BBOX</span><span class="subject-count-badge hidden" id="bbox-count"></span>
+                  </button>
                   <select class="preset-select hidden" id="krea2-profile-select" title="Krea 2 Turbo mode & Edit LoRA profile">
                     <option value="t2i">T2I (No Edit LoRA)</option>
                     <option value="identity_v2_restage">Edit · Identity V2 Restage</option>
@@ -1443,6 +1447,7 @@
               <select id="se-adapter">
                 <option value="krea2_turbo_kredit">Image · Krea 2 Turbo + Kredit V3</option>
                 <option value="minimax_h3_image">Image · MiniMax H3 Image (T2I / I2I / Ref)</option>
+                <option value="moss_image">Image · MOSS Image (T2I + Layout)</option>
                 <option value="minimax_h3">Video · MiniMax H3 + Audio</option>
               </select>
             </label>
@@ -1485,6 +1490,17 @@
               </label>
               <label class="field-label">VAE (MiniMax H3 Image VAE)
                 <select id="se-h3img-vae"></select>
+              </label>
+            </div>
+            <div class="form-grid hidden" id="se-moss-weights">
+              <label class="field-label field-span-2">UNET / Diffusion Model (MOSS Image)
+                <select id="se-moss-unet"></select>
+              </label>
+              <label class="field-label">CLIP Text Encoder (Qwen3.5 9B)
+                <select id="se-moss-clip"></select>
+              </label>
+              <label class="field-label">VAE (FLUX.2 Small VAE)
+                <select id="se-moss-vae"></select>
               </label>
             </div>
             <div class="form-grid hidden" id="se-h3-weights">
@@ -1675,6 +1691,16 @@
       <div class="lightbox-footer">
         <span class="lightbox-caption muted" id="lb-caption"></span>
       </div>
+    </div>
+  </div>
+
+  <div class="bbox-backdrop hidden" id="bbox-modal">
+    <div class="bbox-card" role="dialog" aria-label="MOSS Image BBOX Layout Editor">
+      <div class="bbox-card-head">
+        <h3>MOSS Image · BBOX Layout Editor</h3>
+        <span class="muted">Experimental layout control — boxes compile to the model-facing layout JSON (abs_centralized / yxyx) at the canvas size shown.</span>
+      </div>
+      <div id="bbox-editor-mount"></div>
     </div>
   </div>
 

@@ -28,6 +28,7 @@ import {
   subjectsForRender,
   uploadNameFor,
 } from "../web/cluster.js";
+import { compileLayoutPrompt, remapBoxes, snapCanvas } from "../web/bbox_editor.js";
 import {
   filterModelItems,
   highlightLabel,
@@ -338,4 +339,28 @@ test("model filter: every typed word must match, separators optional, matches hi
   assert.equal(modelLabel("flux/flux_dev.safetensors"), "flux_dev");
   assert.equal(modelFolder("a/b/c.safetensors"), "a/b");
   assert.equal(modelFolder("c.safetensors"), "");
+});
+
+test("MOSS BBOX compiler converts xyxy draft to centralized yxyx (author example)", () => {
+  const json = JSON.parse(compileLayoutPrompt("A travel poster.", {
+    width: 1536,
+    height: 1024,
+    boxes: [
+      { label: "text", caption: "Large title.", text: "EXPLORE", bbox: [176, 224, 800, 864] },
+      { label: "object", caption: "Mountain.", text: "ignored for objects", bbox: [0, 0, 1536, 100] },
+    ],
+  }));
+  assert.equal(json.bbox_coord_space, "abs_centralized");
+  assert.equal(json.bbox_format, "yxyx");
+  assert.equal(json.summary.caption, "A travel poster.");
+  assert.deepEqual(json.items[0].bbox, [-288, -592, 352, 32]); // author's worked example
+  assert.equal(json.items[0].text, "EXPLORE");
+  assert.equal("text" in json.items[1], false);
+  assert.deepEqual(snapCanvas(1535, 1023), { width: 1536, height: 1024 });
+});
+
+test("MOSS BBOX lockCanvas remap scales boxes proportionally to the new sampling canvas", () => {
+  const boxes = [{ bbox: [176, 224, 800, 864] }];
+  remapBoxes(boxes, 1536, 1024, 768, 1152); // 16:9-ish -> 2:3 at half width
+  assert.deepEqual(boxes[0].bbox, [88, 252, 400, 972]);
 });

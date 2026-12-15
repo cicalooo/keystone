@@ -281,6 +281,18 @@ SAMPLER_SCHEDULER_CATALOG: dict[str, dict[str, Any]] = {
         "default_steps": KREA2_LOCKED_STEPS,
         "locked": True,
     },
+    "moss_image": {
+        "samplers": [
+            {"id": "lcm", "label": "LCM (DMD2 Turbo)", "short_label": "LCM", "note": "MOSS DMD2 LoRA is distilled for LCM sampler (clean-estimate + fresh re-noise) at CFG 1.0; other samplers give worse results."}
+        ],
+        "schedulers": [
+            {"id": "simple", "label": "Simple (DMD2 Turbo)", "short_label": "Simple", "note": "MOSS Image Turbo (DMD2) uses the Simple schedule."}
+        ],
+        "default_sampler": "lcm",
+        "default_scheduler": "simple",
+        "default_steps": 8,
+        "locked": False,
+    },
 }
 
 LEGACY_SAMPLER_ALIASES: dict[str, str] = {
@@ -857,7 +869,7 @@ class GenerationConfig:
     prompt_preset: str = "auto_official"
     duration: float = 5.0
     h3_snap_mode: str = "nearest"
-    aspect_ratio: str = "16:9"
+    aspect_ratio: str = "2:3"
     steps: int = 6
     cfg: float = 1.0
     seed: int = 0
@@ -903,7 +915,7 @@ class Krea2Config:
     native_preview_method: str = "auto"  # auto | latent2rgb | taesd | none
     native_preview_size: int = 512
     megapixels: float = 1.0
-    aspect_ratio: str = "16:9"
+    aspect_ratio: str = "2:3"
     steps: int = 8
     batch_size: int = 1
     sampler_name: str = "euler"
@@ -935,7 +947,7 @@ class Krea2Config:
 class H3ImageConfig:
     mode: str = "H3_IMG_T2I"  # H3_IMG_T2I | H3_IMG_I2I | H3_IMG_REF
     megapixels: float = 4.0
-    aspect_ratio: str = "16:9"
+    aspect_ratio: str = "2:3"
     steps: int = 6
     batch_size: int = 1
     sampler_name: str = "euler"
@@ -944,6 +956,22 @@ class H3ImageConfig:
     denoise: float = 0.75
     anchor_ref_latents: bool = True
     match_source_size: bool = False
+    compile_dit: str = "off"
+    loras: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class MossImageConfig:
+    mode: str = "MOSS_T2I"  # MOSS_T2I only (DMD2 Turbo, CFG 1.0)
+    megapixels: float = 1.0
+    aspect_ratio: str = "2:3"
+    steps: int = 8
+    batch_size: int = 1
+    sampler_name: str = "lcm"
+    scheduler: str = "simple"
+    cfg: float = 1.0
+    prompt_preset: str = "moss_auto"
+    denoise: float = 1.0
     compile_dit: str = "off"
     loras: list[dict[str, Any]] = field(default_factory=list)
 
@@ -967,6 +995,7 @@ class PipelineConfig:
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     krea2: Krea2Config = field(default_factory=Krea2Config)
     h3_image: H3ImageConfig = field(default_factory=H3ImageConfig)
+    moss_image: MossImageConfig = field(default_factory=MossImageConfig)
     live_preview: LivePreviewConfig = field(default_factory=LivePreviewConfig)
     ui: UIConfig = field(default_factory=UIConfig)
     discovered_models: dict[str, Any] = field(default_factory=dict)
@@ -1000,6 +1029,32 @@ class H3ImageGenerationRequest:
     lora_quantized_layers: str | None = None
     compile_dit: str | None = None
     filename_prefix: str = "image/keystone_h3img"
+
+
+@dataclass
+class MossImageGenerationRequest:
+    prompt: str
+    mode: str = "MOSS_T2I"  # MOSS_T2I only
+    aspect_ratio: str = "16:9"
+    megapixels: float = 1.0
+    width: int | None = None  # explicit px override (BBOX editor); both required, multiples of 16
+    height: int | None = None
+    steps: int = 8
+    seed: int = 0
+    batch_size: int = 1
+    sampler_name: str = "euler"
+    scheduler: str = "simple"
+    unet_name: str | None = None
+    unet_weight_dtype: str | None = None
+    compute_dtype: str | None = None
+    enable_fp16_accumulation: bool | None = None
+    clip_name: str | None = None
+    clip_device: str | None = None
+    vae_name: str | None = None
+    loras: list[dict[str, Any]] = field(default_factory=list)
+    lora_quantized_layers: str | None = None
+    compile_dit: str | None = None
+    filename_prefix: str = "image/keystone_moss"
 
 
 @dataclass
@@ -1264,6 +1319,15 @@ def discover_local_models(
         low = name.lower()
         return "qwen_image_vae" in low or "krea2" in low
 
+    def _is_moss_unet(name: str) -> bool:
+        return "moss" in name.lower()
+
+    def _is_moss_clip(name: str) -> bool:
+        return "qwen3.5_9b" in name.lower()
+
+    def _is_moss_vae(name: str) -> bool:
+        return "flux2-vae" in name.lower()
+
     def _is_h3_image_vae(name: str) -> bool:
         low = name.lower()
         return (
@@ -1309,6 +1373,10 @@ def discover_local_models(
         [u for u in raw_unets if _is_krea2_unet(u)],
         key=lambda n: (0 if "turbo" in n.lower() else 1, n.lower()),
     )
+    moss_unets = sorted(
+        [u for u in raw_unets if _is_moss_unet(u)],
+        key=lambda n: (0 if "moss_image" in n.lower() else 1, n.lower()),
+    )
     other_unets = [u for u in raw_unets if not _is_h3_unet(u)]
     video_unet_candidates = [
         u for u in raw_unets if not _is_h3_image_unet(u) and not _is_krea2_unet(u)
@@ -1330,6 +1398,10 @@ def discover_local_models(
     h3_clips = sorted(
         [c for c in raw_clips if _is_h3_clip(c)],
         key=lambda n: (0 if "minimax_h3" in n.lower() else 1, n.lower()),
+    )
+    moss_clips = sorted(
+        [c for c in raw_clips if _is_moss_clip(c)],
+        key=lambda n: (0 if "int8" in n.lower() else 1, n.lower()),
     )
 
     raw_vaes = _scan_comfy_dirs(("vae",), (".safetensors",), check_quant=True)
@@ -1355,6 +1427,10 @@ def discover_local_models(
     h3_image_vaes = sorted(
         [v for v in raw_vaes if _is_h3_image_vae(v)],
         key=lambda n: (0 if "minimax_h3_image_vae" in n.lower() else 1, n.lower()),
+    )
+    moss_vaes = sorted(
+        [v for v in raw_vaes if _is_moss_vae(v)],
+        key=lambda n: (0 if "flux2-vae_small" in n.lower() else 1, n.lower()),
     )
 
     taes = _scan_comfy_dirs(("vae_approx",), (".safetensors", ".pth"))
@@ -1635,15 +1711,18 @@ def discover_local_models(
         "h3_unets": h3_unets or video_unet_candidates,
         "h3_image_unets": h3_image_unets,
         "krea2_unets": krea2_unets,
+        "moss_unets": moss_unets,
         "all_unets": all_unets,
         "text_encoders": clips,
         "krea2_clips": krea2_clips,
         "h3_clips": h3_clips,
+        "moss_clips": moss_clips,
         "vaes": raw_vaes,
         "video_vaes": video_vaes,
         "audio_vaes": audio_vaes,
         "krea2_vaes": krea2_vaes,
         "h3_image_vaes": h3_image_vaes,
+        "moss_vaes": moss_vaes,
         "tae_decoders": taes,
         "loras": loras,
         "h3_loras": h3_loras,
@@ -1766,6 +1845,7 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
             ("generation", cfg.generation),
             ("krea2", cfg.krea2),
             ("h3_image", cfg.h3_image),
+            ("moss_image", cfg.moss_image),
             ("live_preview", cfg.live_preview),
             ("ui", cfg.ui),
         ):
@@ -1812,6 +1892,18 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
             cfg.krea2.prompt_preset = "krea2_auto"
         if not isinstance(cfg.h3_image.prompt_preset, str) or not cfg.h3_image.prompt_preset:
             cfg.h3_image.prompt_preset = "h3_img_auto"
+        if not isinstance(cfg.moss_image.prompt_preset, str) or not cfg.moss_image.prompt_preset:
+            cfg.moss_image.prompt_preset = "moss_auto"
+        if cfg.moss_image.mode != "MOSS_T2I":
+            cfg.moss_image.mode = "MOSS_T2I"
+        try:
+            cfg.moss_image.megapixels = round(max(0.25, min(4.0, float(cfg.moss_image.megapixels or 1.0))), 2)
+        except (TypeError, ValueError):
+            cfg.moss_image.megapixels = 1.0
+        try:
+            cfg.moss_image.steps = max(1, min(50, int(cfg.moss_image.steps or 8)))
+        except (TypeError, ValueError):
+            cfg.moss_image.steps = 8
         if cfg.h3_image.mode not in ("H3_IMG_T2I", "H3_IMG_I2I", "H3_IMG_REF"):
             cfg.h3_image.mode = "H3_IMG_T2I"
         try:

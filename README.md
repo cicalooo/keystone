@@ -1,7 +1,7 @@
 <div align="center">
   <img src="web/assets/keystone-logo-readme.svg" alt="keystone logo" width="88" height="88" />
   <h1>keystone</h1>
-  <p><strong>Local multimodal studio orchestrating <code>llama.cpp</code> or <code>NInfer</code> Vision-Language Models, <code>berth</code> GPU leasing, and ComfyUI (MiniMax H3 Video &amp; Image, Krea 2 Turbo &amp; Kredit V3, <code>keystone_nodes</code>).</strong></p>
+  <p><strong>Local multimodal studio orchestrating <code>llama.cpp</code> or <code>NInfer</code> Vision-Language Models, <code>berth</code> GPU leasing, and ComfyUI (MiniMax H3 Video &amp; Image, Krea 2 Turbo &amp; Kredit V3, MOSS Image Turbo + live BBOX layout editor, <code>keystone_nodes</code>).</strong></p>
   <p>
     <a href="#whats-new">What's New</a> ·
     <a href="#features">Features</a> ·
@@ -19,6 +19,9 @@
 
 ## What's New
 
+- **MOSS Image (Turbo) stack + live BBOX editor.** A third image stack (`moss_image_studio`, T2I only) on native ComfyUI MOSS loaders: Qwen3.5 9B text encoder (`CLIPLoader` type `moss_image`), FLUX.2 VAE, `ModelSamplingAuraFlow`. Sampling follows the DMD2 card exactly — **LCM sampler, simple schedule, 8 steps, CFG 1.0, shift 4.4817, no negative prompt** — with the [**data-archetype DMD2 v2 LoRA**](https://huggingface.co/data-archetype/moss_image_base_dmd2) applied through `LoraLoaderBypassModelOnly` (the standard merging loader loses its small delta to bf16 rounding). Curated recipes `moss_image_turbo_int8` (CLIP + VAE required, official int8 base UNET optional — an existing local checkpoint binds automatically) and `moss_image_dmd2_lora` bind everything into the stack. The **BBOX button** in the composer opens a live layout editor: draw/resize boxes with per-box label/caption/render-text over a reference background (imported file, clipboard paste, or automatically the last generated chat image). The canvas is **locked to the selected sampling aspect/MP** — the background is only a placement reference and never resizes it — and boxes compile to MOSS's `abs_centralized`/`yxyx` layout JSON. Prompt contracts follow the OpenMOSS user guide (finished-image prose, quoted on-image text): `moss_auto` (faithful default), `moss_official`, `moss_literal`.
+- **Krea 2 Auto Contract is faithful.** The default `krea2_auto` contract now completes the user's prose minimally instead of prettifying it: only the user's subjects/adjectives/negations/order survive, reworded solely for grammar/clarity, with detail added only where the request is incomplete or ambiguous.
+- **2:3 vertical is the default aspect** for Krea 2, MOSS Image, MiniMax H3 Image, and MiniMax H3 Video (`generation`/`krea2`/`h3_image`/`moss_image` defaults; existing saved configs keep their value until changed in Settings).
 - **Reference Cluster.** A **References** tab where you save subjects (people, objects, places, styles, voices) with their reference images, clips and audio. Each subject's media is compiled into its **RefMod**, and MiniMax H3 `REF2VA` renders use only the RefMod, never the media itself: compile it on the References page, or Keystone compiles it (and saves it) before the first render that needs it. In video chat, pick subjects with **Subjects** or type `@handle`. The LLM knows a subject by its name, category and notes (it never sees the media), writes its `@handle` into the prompt, and can pull any saved subject from a catalog the same way. The chat prompt keeps the `@handle`; the render binds it to the RefMod's stored references. Save a reference from the composer tray (☆) or an output from the Lightbox (**+ Subject**).
 - **RefMods.** Compile a subject into a RefMod: its references encoded once by the H3 VAEs and saved as a `.safetensors` file, so later renders skip the VAE encode. **Full** keeps every latent; **Compressed** pools them into a compact grid. Clips and audio are supported, with a per-subject strength. Ported from [ComfyUI-MiniMaxH3Mod](https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod) (MIT) as `KeystoneRefModCreate` / `KeystoneRefModLoad`; files keep the upstream v5 format, and upstream v4/v5 RefMods load too.
 - **Second LLM engine: NInfer.** Pick **llama.cpp (GGUF)** or **NInfer (`.ninfer`)** in **LLM Engine & Vision**. NInfer runs Qwen4-35B-A3B (vision for images *and* native video, MTP, DFlash2, n-gram table) and Qwen3.x artifacts at roughly 90–100 tok/s decode on an RTX 3090, against 10–20 tok/s for 27B dense GGUFs. Prebuilt `sm_86` binaries: [cicalooo/ninfer-linux](https://github.com/cicalooo/ninfer-linux).
@@ -34,6 +37,7 @@
 - **Reference Cluster & RefMods**: Saved subjects that render through per-subject RefMods (Full / Compressed, video + audio) compiled through ComfyUI, on demand or before the first render that needs one, and stored under `~/.local/share/keystone/refmods/keystone/`; `@handle` mentions with autocomplete and an LLM catalog pull by `@handle`.
 - **MiniMax H3 Image**: Full `T2I`, `I2I`, and `Reference-to-Image` support with `local_bindings` so self-downloaded MiniMax H3 Video weights can be selected directly inside H3 Image stacks and Curated Recipes.
 - **Krea 2 Turbo & Kredit V3 Edit**: Native ComfyUI loaders + `keystone_nodes/krea2_edit/` (`CFG 1.0`) supporting **Identity V2**, **General Edit V2**, **Identity V1.2**, and **Hybrid V2 (`0.6 + 0.6`)** LoRAs with per-profile `ref_boost`, hardened Edit LoRA auto-download/unassignment, and inline Image → Video chaining.
+- **MOSS Image Turbo (T2I)**: Native loaders (`UNETLoader` / `CLIPLoader` type `moss_image` / `VAELoader`), DMD2 profile locked to LCM/simple/8 steps/CFG 1.0/shift 4.4817 with the DMD2 v2 LoRA bypass-loaded @1.0 (explicitly disabling that LoRA row runs the checkpoint standalone), plus the **live BBOX layout editor** (`web/bbox_editor.js`) compiling drawn boxes to the model-facing layout JSON at the selected sampling canvas size.
 - **4-Section Models Hub**: Manage **Installed** stacks & weights, **Curated Recipes** (with local weight binding), live **Hugging Face** search/repo inspection, and **Transfers & Storage** (resumable `.part` downloads, SHA-256 verification, external folder scanning).
 - **Studio UX**: Lightbox full-view modal for generations, modality-separated live previews (inline & optional PiP switching cleanly between video player and static image), reference-card aspect-ratio **Sync** (`Synced`), mouse-wheel composer pills, 8 built-in themes + **Custom…** theme modal, sidebar **Open output folder**, Settings **Open Config Path**, and **Remove Data & Reset** (resets settings & chat history without deleting models or outputs; the Reference Cluster is kept unless you tick its box).
 - **Two Vision-LLM Engines**: llama.cpp (GGUF + mmproj) or NInfer (`.ninfer`, native image and video input), both brokered with ComfyUI through Berth GPU leases, with automatic speculative decoding and per-turn speed metrics.
@@ -47,7 +51,7 @@ Web UI (web/) ──► aiohttp Server (server/app.py, :8190)
                        ├── HF Hub & Downloader (pipeline/hf_hub.py, server/downloads.py)
                        ├── VLM Client (pipeline/vision_llm.py) ──► llama-server (:8081) | ninfer-serve (:8082)
                        ├── Berth Client (pipeline/berth.py) ──► berth (:9799) & proxy (:8189)
-                       └── Workflows (h3_workflow.py, h3_image_workflow.py, krea2_workflow.py)
+                       └── Workflows (h3_workflow.py, h3_image_workflow.py, krea2_workflow.py, moss_workflow.py)
                                └── ComfyUI (engine/comfyui/, :8188) + keystone_nodes/ (15 nodes)
 ```
 
@@ -91,11 +95,11 @@ Place weights under `engine/comfyui/models/` (or download via **Models → Curat
 
 ```text
 engine/comfyui/models/
-├── diffusion_models/   # MiniMax H3 & Krea 2 UNET weights (.safetensors)
-├── text_encoders/      # MiniMax H3 CLIP & Qwen3-VL 4B Krea 2 CLIP (.safetensors)
-├── vae/                # MiniMax H3 Video/Audio VAEs & Qwen Image VAE (.safetensors)
+├── diffusion_models/   # MiniMax H3, Krea 2 & MOSS Image UNET weights (.safetensors)
+├── text_encoders/      # MiniMax H3 CLIP, Qwen3-VL 4B Krea 2 CLIP & Qwen3.5 9B MOSS CLIP (.safetensors)
+├── vae/                # MiniMax H3 Video/Audio VAEs, Qwen Image VAE & FLUX.2 small VAE (MOSS) (.safetensors)
 ├── vae_approx/         # TAE lightweight live-preview decoders (.safetensors)
-├── loras/              # MiniMax H3 & Krea 2 Edit LoRAs (Identity V2 / General V2 / Identity V1.2)
+├── loras/              # MiniMax H3 & Krea 2 Edit LoRAs (Identity V2 / General V2 / Identity V1.2) & MOSS DMD2 v2 LoRA
 └── llm/                # Vision-Language GGUF + mmproj-*.gguf, or .ninfer artifacts (+ n-gram table)
 ```
 
@@ -112,6 +116,7 @@ engine/comfyui/models/
 Ctrl+C, closing the terminal running `start_stack.sh`, or `stop_stack.sh` from another terminal all tear down the whole stack: the Studio stops first, Berth then stops the LLM engine (NInfer saves its prefix cache) and ComfyUI, and a watchdog finishes the job if the terminal kills the script outright. `berth.toml` and `extra_model_paths.yaml` regenerate automatically on startup.
 
 - **Composer & References**: Scroll the mouse wheel over **Resolution (`MP`)**, **Steps**, **Seconds (`s`)**, **Seed**, or **Batch** pills to adjust values; use **Sync** (`Synced`) on reference cards to lock aspect ratios or **Trim** to pin a looping `[start, end]` window.
+- **MOSS Image & BBOX**: Pick the **MOSS Image (Turbo)** stack, write a finished-image description (quote any on-image text verbatim), and optionally click **BBOX** to draw layout boxes — label/caption/render-text per box — over an imported/pasted image or automatically the last generated chat image. The editor canvas follows the selected sampling aspect/MP (changing aspect rescales boxes proportionally); **Apply layout** stamps the compiled layout JSON + canvas size onto the next generation. Turn the `moss_image_base_dmd2_v2_bf16` LoRA row off in the LoRA panel to run the bound checkpoint standalone (Turbo sampling then no longer matches its training — expect degraded results).
 - **Reference Cluster**: Create subjects in **References** (drop or paste (Ctrl+V) images, clips or audio, including files copied in a file manager; clip sound is split off as a separate audio item you can enable as the subject's voice). In video chat, use **Subjects** or type `@` to attach them; they stay with the conversation until removed. Any subject forces `REF2VA`. A subject renders only from its RefMod: **Compile RefMod** in its editor saves one ahead of time; otherwise **Generate** compiles it first (the render card shows *Compiling RefMod*) and saves it, so later renders reuse it. Editing the subject's media makes the next render recompile it. The chat LLM is shown no subject media: it works from the subject's name, category and notes and writes `@handle`, which the render binds to the RefMod's stored references. RefMods load from their compiled files, not the render's attachment slots, so any number of subjects can share a render (the 9 images, 3 clips and 3 audio limit applies to chat attachments and to the media one subject's RefMod is compiled from; every RefMod reference still adds sampling time).
 - **Viewers & Previews**: Click any generated image or video in chat to open the **Lightbox** viewer; live previews run inline cleanly by modality (and optional PiP in **Settings → Live Preview**).
 - **Models, Themes & Data**: Manage stacks/recipes in **Models**, customize colors in **Settings → Studio Theme → Customize…**, jump to folders via **Open output folder** / **Open Config Path**, or reset config & chat history safely with **Remove Data & Reset**.
@@ -144,13 +149,15 @@ curl -fsSL https://github.com/cicalooo/ninfer-linux/releases/latest/download/ins
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| `active_modality` | `video` | Switches live between `video` (`minimax_h3_default`) and `image` (`krea2_turbo_studio` / `minimax_h3_image`) |
+| `active_modality` | `video` | Switches live between `video` (`minimax_h3_default`) and `image` (`krea2_turbo_studio` / `minimax_h3_image` / `moss_image_studio`) |
 | `hardware.profile` / `comfy.ram_profile` | `auto` / `auto` | Auto-detects GPU VRAM & host RAM (`--cache-ram` / `--cache-none` / `--disable-pinned-memory`) |
-| `generation.mode` / `aspect_ratio` / `duration` | `T2VA` / `16:9` / `5.0` | 19 ratios; switches mode automatically when media is attached |
+| `generation.mode` / `aspect_ratio` / `duration` | `T2VA` / `2:3` / `5.0` | 19 ratios; switches mode automatically when media is attached |
 | `cf3090.megapixels` / `steps` / `sampler_name` | `0.4` / `6` / `er_sde` | H3 Video baseline (`0.1`–`2.0 MP`, `power_shift` scheduler, `seed: 0`, `use_video_audio: true`) |
 | `attention.preset` | `h3_auto` | Sparse CurveAttn: VSA on gated checkpoints, Sol-Attn τ1.3 otherwise; QKV resident for moderate clips, chunked for long/large ones. Also `h3_sol_quality`, `h3_sol_fast`, `h3_vsa`, `h3_dense`. Falls back to Kitchen INT8 dense without CUDA 13 kernels. Old preset names migrate automatically. |
 | `live_preview.enabled` / `pip_auto_open` | `true` / `false` | MiniMax H3 24fps TAEHV previews; floating PiP off until enabled |
 | `krea2.preferred_lora_rank` / `steps` / `megapixels` | `full` / `8` / `1.0` | Krea 2 Turbo (`euler` / `simple`, locked `CFG 1.0`, native `--preview-method auto`) |
+| `krea2` / `h3_image` / `moss_image` `aspect_ratio` | `2:3` | Vertical default for all image stacks (and H3 Video `generation.aspect_ratio`) |
+| `moss_image.steps` / `cfg` / `sampler_name` | `8` / `1.0` / `lcm` | MOSS DMD2 Turbo (`lcm` / `simple`, shift 4.4817, DMD2 v2 LoRA bypass-loaded @1.0, no negative prompt) |
 | `llm.backend` | `llamacpp` | `ninfer` switches the chat engine (needs a `.ninfer` model) |
 | `llm.context_length` / `ninfer_context_length` | `32768` | Balanced 32K VLM context window |
 | `llm.speculation` / `ninfer_spec` | `auto` / `auto` | Model's own MTP heads when present; NInfer picks the best mode per artifact |
@@ -174,6 +181,7 @@ curl -fsSL https://github.com/cicalooo/ninfer-linux/releases/latest/download/ins
 - **`Host not allowed` (HTTP 421)**: The Studio answers only to `localhost` and IP addresses (DNS-rebinding guard). To open it through a hostname (for example on your LAN), start it with `KEYSTONE_ALLOWED_HOSTS=studio.lan` (comma-separated).
 - **RefMod compiled but the render cannot find it**: ComfyUI reads `extra_model_paths.yaml` only at startup. After the first start with this version, restart the stack once so the `keystone_refmods` folder is registered.
 - **High System RAM on H3 ↔ Krea 2 switches**: Check **Settings → ComfyUI & Memory → RAM Safety Profile** (`conservative` uses `--cache-none`).
+- **MOSS Image output is noise/blurry or the checkpoint fails to load**: MOSS Turbo sampling is trained for the DMD2 LoRA — confirm `moss_image_base_dmd2_v2_bf16.safetensors` is present in `loras/` (or download the `moss_image_dmd2_lora` recipe), the sampler reads **LCM**, and shift stays 4.4817 (`ModelSamplingAuraFlow`, never `ModelSamplingSD3`). If ComfyUI does not detect your checkpoint as `moss_image`, bind the recipe's `moss_image_base_int8_convrot.safetensors` UNET in the stack editor instead. Boxes that look offset against the BBOX background are expected when the background's aspect differs from the selected sampling aspect — the canvas follows sampling, the background only fills as a reference.
 
 </details>
 

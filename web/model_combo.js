@@ -16,7 +16,8 @@ export const SLOT_SOURCES = {
     "suggested": {
       "minimax_h3": ["h3_unets"],
       "minimax_h3_image": ["h3_image_unets"],
-      "krea2_turbo_kredit": ["krea2_unets"]
+      "krea2_turbo_kredit": ["krea2_unets"],
+      "moss_image": ["moss_unets"]
     }
   },
   "clip": {
@@ -25,13 +26,14 @@ export const SLOT_SOURCES = {
     "suggested": {
       "minimax_h3": ["h3_clips"],
       "minimax_h3_image": ["h3_clips"],
-      "krea2_turbo_kredit": ["krea2_clips"]
+      "krea2_turbo_kredit": ["krea2_clips"],
+      "moss_image": ["moss_clips"]
     }
   },
   "vae": {
     "all": "vaes",
     "noun": "VAEs",
-    "suggested": {"minimax_h3_image": ["h3_image_vaes"], "krea2_turbo_kredit": ["krea2_vaes"]}
+    "suggested": {"minimax_h3_image": ["h3_image_vaes"], "krea2_turbo_kredit": ["krea2_vaes"], "moss_image": ["moss_vaes"]}
   },
   "video_vae": {"all": "vaes", "noun": "VAEs", "suggested": {"minimax_h3": ["video_vaes"]}},
   "audio_vae": {"all": "vaes", "noun": "VAEs", "suggested": {"minimax_h3": ["audio_vaes"]}},
