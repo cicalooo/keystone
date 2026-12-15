@@ -346,7 +346,14 @@ register_pid "comfyui-log" "$!"
 
 cd "$KEYSTONE_DIR"
 export STUDIO_VERBOSE="$VERBOSE"
-"$VENV_PY" -u -c '
+export KEYSTONE_SUPERVISED=1
+# The Studio UI's restart button drops $PID_DIR/studio.restart and exits; relaunch
+# only the Studio on that marker. Any other exit (Ctrl+C, crash, stop_stack.sh)
+# falls through to the EXIT trap teardown as before.
+STUDIO_STATUS=0
+while true; do
+  rm -f "$PID_DIR/studio.restart"
+  "$VENV_PY" -u -c '
 import ctypes, runpy, signal
 try:
     ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)
@@ -354,11 +361,17 @@ except Exception:
     pass
 runpy.run_module("server.app", run_name="__main__")
 ' 9>&- > >(tee -a "$LOG_DIR/studio.log") 2>&1 &
-STUDIO_PID=$!
-register_pid "studio" "$STUDIO_PID"
-
-set +e
-wait "$STUDIO_PID"
-STATUS=$?
-set -e
-exit "$STATUS"
+  STUDIO_PID=$!
+  register_pid "studio" "$STUDIO_PID"
+  set +e
+  wait "$STUDIO_PID"
+  STUDIO_STATUS=$?
+  set -e
+  if [ -f "$PID_DIR/studio.restart" ]; then
+    rm -f "$PID_DIR/studio.restart"
+    echo "[keystone] Studio restart requested; relaunching (ComfyUI/Berth untouched)..."
+    continue
+  fi
+  break
+done
+exit "$STUDIO_STATUS"

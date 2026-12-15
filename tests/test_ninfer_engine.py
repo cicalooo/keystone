@@ -30,7 +30,7 @@ _ALL_FLAGS = (
     "--spec none|mtp|dflash|dflash2|dspark|dspine --draft-tokens --adaptive-mtp --ngram-draft-tokens --lookup-ngram "
     "--draft-min-p --lm-head-draft --ngram-table --vision --vision-residency --vision-max-merged --video-fps "
     "--prefix-cache-file --model-suspend --prefill-chunk --stats-port --kv-dtype --host-cache-mib "
-    "--fast-prefill-kernel --prefill-cublas --mlp-a8-decode"
+    "--fast-prefill-kernel --prefill-cublas --mlp-a8-decode --no-prefill-a8"
 )
 
 
@@ -146,9 +146,10 @@ def _ninfer_command_flag_detection_and_berth_toml(tmp_path):
     # Qwen3.5-family: adaptive MTP + suspend + speed kernels; an old binary without the flags drops them.
     llm.ninfer_model_path = str(_qwen35_model(tmp_path))
     llm.ninfer_model_id = ""
+    llm.ninfer_no_prefill_a8 = True
     cmd = build_ninfer_serve_command(llm)
     assert "--model-suspend" in cmd and "--adaptive-mtp" in cmd
-    assert "--fast-prefill-kernel" in cmd and "--prefill-cublas" in cmd
+    assert "--fast-prefill-kernel" in cmd and "--prefill-cublas" in cmd and "--no-prefill-a8" in cmd
     assert cmd[cmd.index("--vision-residency") + 1] == "resident"
     assert cmd[cmd.index("--prefill-chunk") + 1] == "2048"
     old_dir = tmp_path / "old"
@@ -157,7 +158,7 @@ def _ninfer_command_flag_detection_and_berth_toml(tmp_path):
     llm.ninfer_serve_bin = str(_fake_serve(old_dir, "--spec --draft-tokens --vision"))
     cmd = build_ninfer_serve_command(llm)
     assert "--model-suspend" not in cmd and "--adaptive-mtp" not in cmd and "--video-fps" not in cmd
-    assert "--prefix-cache-file" not in cmd and "--fast-prefill-kernel" not in cmd and "--prefill-cublas" not in cmd
+    assert "--prefix-cache-file" not in cmd and "--fast-prefill-kernel" not in cmd and "--prefill-cublas" not in cmd and "--no-prefill-a8" not in cmd
 
     # Berth entry: ninfer type, park hook = suspend/resume for suspendable models.
     berth_mod._HELP_CACHE.clear()

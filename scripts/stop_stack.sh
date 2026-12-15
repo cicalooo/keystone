@@ -22,6 +22,9 @@ done
 # A teardown must run to the end: ignore Ctrl+C / hang-up once started (re-run to retry).
 trap '' INT HUP
 
+# Cancel any UI-requested Studio restart so start_stack.sh does not relaunch it.
+rm -f "$PID_DIR/studio.restart"
+
 LLM_WAIT=15
 COMFY_WAIT=30
 # ninfer-serve writes its prefix-cache file on SIGTERM; never cut that short.

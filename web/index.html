@@ -70,6 +70,10 @@
           <span>≡ Queue</span>
           <span class="queue-badge" id="queue-count">0</span>
         </button>
+        <button type="button" class="queue-btn" id="btn-restart-server" title="Restart the Keystone server only (ComfyUI and Berth keep running)">
+          <span aria-hidden="true">↻</span>
+          <span id="restart-btn-label">Restart</span>
+        </button>
       </div>
     </header>
 
@@ -557,6 +561,12 @@
                 </button>
               </div>
 
+              <div class="field-span-2" style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;">
+                <button type="button" class="mini-action" data-llm-preset="ninfer_qwen4_minimax" title="NInfer · Qwen4-35B GSQ artifact + n-gram table, auto speculation, vision">Preset: NInfer Qwen4 Minimax</button>
+                <button type="button" class="mini-action" data-llm-preset="llamacpp_minimax" title="llama.cpp · Glimmer-30B IQ4_XS + mmproj + DFlash2 draft">Preset: llama.cpp Minimax</button>
+                <button type="button" class="mini-action" data-llm-preset="llamacpp_krea2" title="llama.cpp · Huihui-Qwen3.5-9B Q4_K_M + mmproj + MTP sidecar draft">Preset: llama.cpp Krea 2</button>
+              </div>
+
               <!-- llama.cpp Pane -->
               <div class="form-grid" id="llm-pane-llamacpp">
                 <label class="field-label field-span-2">GGUF Model
@@ -697,6 +707,10 @@
                 <label class="field-label checkbox-row">
                   <input type="checkbox" id="llm-fast-prefill-ni" />
                   Fast prefill kernel (--fast-prefill-kernel)
+                </label>
+                <label class="field-label checkbox-row" title="Force A16 (FP16 activation) prefill routes instead of int8-activation ones. Slower prefill; workaround if image chats fail with non-finite logits on AllowA8 artifacts.">
+                  <input type="checkbox" id="llm-no-prefill-a8-ni" />
+                  A16 prefill (--no-prefill-a8)
                 </label>
                 <label class="field-label checkbox-row">
                   <input type="checkbox" id="llm-prefill-cublas-ni" />

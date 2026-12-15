@@ -5743,6 +5743,42 @@ function wireUI() {
   });
   $("btn-global-stop").addEventListener("click", () => cancelActiveGeneration());
 
+  // Server restart: only the Studio process cycles (supervisor relaunches it);
+  // the in-memory session dies with it, so poll / until it answers, then reload for a fresh one.
+  $("btn-restart-server")?.addEventListener("click", async (e) => {
+    if (!confirm("Restart the Keystone server?\n\nOnly the Studio server restarts — ComfyUI and Berth keep running. The page reloads once it is back.")) return;
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api("/api/system/restart", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: true }),
+      });
+      if (!res?.restarting) throw new Error("Server did not accept the restart request.");
+      $("restart-btn-label").textContent = "Restarting…";
+      const deadline = Date.now() + 90_000;
+      const poll = async () => {
+        if (Date.now() > deadline) {
+          btn.disabled = false;
+          $("restart-btn-label").textContent = "Restart";
+          alert("Server has not come back within 90s. Reload the page manually, or check the start_stack terminal.");
+          return;
+        }
+        try {
+          const r = await fetch("/", { credentials: "same-origin" });
+          if (r.ok) { window.location.reload(); return; }
+        } catch {}
+        setTimeout(poll, 1000);
+      };
+      setTimeout(poll, 1200);
+    } catch (err) {
+      console.error("Server restart failed:", err);
+      btn.disabled = false;
+      alert(err?.message || "Server restart failed.");
+    }
+  });
+
   // Vault Lock / Unlock controls
   $("btn-vault-lock").addEventListener("click", async () => {
     if (!vaultUnlocked) {
@@ -6091,7 +6127,9 @@ async function loadInitialData() {
 async function init() {
   applyTheme(state.theme, false);
   try {
-    if (localStorage.getItem("keystone_sidebar_collapsed") === "1") {
+    const sidebarPref = localStorage.getItem("keystone_sidebar_collapsed");
+    // No explicit pref on a narrow viewport: start on the rail; expanding there opens the drawer.
+    if (sidebarPref === "1" || (sidebarPref === null && window.innerWidth <= 900)) {
       $("sidebar")?.classList.add("collapsed");
     }
   } catch {}
@@ -6334,6 +6372,7 @@ function renderModelStoresModal() {
   if ($("llm-vision-ni")) $("llm-vision-ni").checked = llm.ninfer_vision !== false;
   if ($("llm-native-video-ni")) $("llm-native-video-ni").checked = llm.ninfer_native_video !== false;
   if ($("llm-fast-prefill-ni")) $("llm-fast-prefill-ni").checked = llm.ninfer_fast_prefill !== false;
+  if ($("llm-no-prefill-a8-ni")) $("llm-no-prefill-a8-ni").checked = llm.ninfer_no_prefill_a8 === true;
   if ($("llm-prefill-cublas-ni")) $("llm-prefill-cublas-ni").checked = llm.ninfer_prefill_cublas !== false;
   if ($("llm-suspend-ni")) $("llm-suspend-ni").checked = llm.ninfer_suspend !== false;
   setLlmBackendPane(_llmPaneBackend || llm.backend || "llamacpp");
@@ -6428,6 +6467,26 @@ function bindKeystoneStoresUI() {
 
   $("btn-backend-llamacpp")?.addEventListener("click", () => setLlmBackendPane("llamacpp"));
   $("btn-backend-ninfer")?.addEventListener("click", () => setLlmBackendPane("ninfer"));
+  document.querySelectorAll("[data-llm-preset]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const statusEl = $("llm-apply-status");
+      const label = b.textContent.replace(/^Preset:\s*/, "").trim();
+      if (statusEl) statusEl.textContent = `Applying preset ${label}…`;
+      try {
+        const res = await api("/api/llm/preset", { method: "POST", body: JSON.stringify({ preset: b.dataset.llmPreset }) });
+        state.bootstrap.config = res.config;
+        state.bootstrap.config.discovered_models = res.discovered_models;
+        const be = res.config?.llm?.backend;
+        if (be) setLlmBackendPane(be);
+        renderModelStoresModal();
+        if (statusEl) statusEl.textContent = res.ok
+          ? `Preset active: ${label}${res.note ? ` · ${res.note}` : res.model_ready === false ? " · loading in background (chat starts when ready)" : ""}`
+          : (res.note || res.error || "Preset failed — check config");
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Preset error: ${err.message}`;
+      }
+    });
+  });
   $("sel-gguf-model")?.addEventListener("change", () => {
     const items = state.bootstrap?.config?.discovered_models?.llm_gguf_items || [];
     const it = items.find((x) => x.path === $("sel-gguf-model")?.value);
@@ -6477,6 +6536,7 @@ function bindKeystoneStoresUI() {
             ninfer_vision: $("llm-vision-ni").checked,
             ninfer_native_video: $("llm-native-video-ni").checked,
             ninfer_fast_prefill: $("llm-fast-prefill-ni")?.checked ?? true,
+            ninfer_no_prefill_a8: $("llm-no-prefill-a8-ni")?.checked ?? false,
             ninfer_prefill_cublas: $("llm-prefill-cublas-ni")?.checked ?? true,
             ninfer_suspend: $("llm-suspend-ni").checked,
           }

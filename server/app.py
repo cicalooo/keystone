@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -60,6 +61,7 @@ from pipeline.reference_cluster import (
 )
 from pipeline.schemas import apply_config_patch
 from pipeline.berth import (
+    LLM_PRESETS,
     NINFER_LAUNCH_KEYS,
     apply_ninfer_settings,
     is_gpu_oom_error,
@@ -114,6 +116,51 @@ STUDIO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = STUDIO_ROOT / "web"
 SESSION_COOKIE = "keystone_chat_session"
 STREAM_TOKEN_HEADER = "X-Keystone-Stream-Token"
+_WRITTEN_BERTH_SNAPSHOT: dict[str, Any] | None = None
+
+
+def _berth_launch_snapshot(cfg: PipelineConfig) -> dict[str, Any]:
+    """Everything generate_berth_toml() depends on, incl. artifact file identity:
+    replacing a .ninfer/GGUF at the same path (new size/mtime/components) must
+    regenerate berth.toml even when no setting changed — speculation flags are
+    derived from the artifact TOC at generation time."""
+    d = cfg.to_dict()
+    llm = cfg.llm
+
+    def _fp(path: str | None):
+        if not path:
+            return None
+        p = Path(path).expanduser()
+        try:
+            st = p.stat()
+        except OSError:
+            return (str(p), None)
+        comps = None
+        if p.suffix.lower() == ".ninfer":
+            try:
+                from pipeline.ninfer_meta import inspect_ninfer
+
+                comps = inspect_ninfer(str(p)).components
+            except Exception:
+                comps = None
+        return (str(p), st.st_size, st.st_mtime_ns, comps)
+
+    return {
+        "llm": d.get("llm"), "comfy": d.get("comfy"), "berth": d.get("berth"),
+        "model_stores": d.get("model_stores"), "hardware": d.get("hardware"),
+        "krea2_preview": {k: (d.get("krea2") or {}).get(k) for k in
+                          ("native_preview_enabled", "native_preview_method", "native_preview_size")},
+        "artifacts": {
+            "ninfer": _fp(llm.ninfer_model_path),
+            "model": _fp(llm.model_path),
+            "draft": _fp(getattr(llm, "ninfer_draft_model", "")),
+        },
+    }
+
+
+def _record_berth_snapshot(cfg: PipelineConfig) -> None:
+    global _WRITTEN_BERTH_SNAPSHOT
+    _WRITTEN_BERTH_SNAPSHOT = _berth_launch_snapshot(cfg)
 CSP_POLICY = (
     "default-src 'self'; "
     "img-src 'self' data: blob:; "
@@ -2622,16 +2669,18 @@ class StudioServer:
             return deny
         body = await request.json()
         cfg = self.pipeline.config
+        # The UI autosaves on nearly every interaction and always sends an `llm` dict
+        # (max_tokens is per-request only), so presence of a section is not a launch
+        # change. Regenerate berth.toml only when the launch snapshot differs from
+        # the one last written — settings OR artifact files may have changed.
+        global _WRITTEN_BERTH_SNAPSHOT
         apply_config_patch(cfg, body, valid_edit_profiles=set(KREA2_EDIT_PROFILES.keys()))
         save_pipeline_config(cfg)
-        if (
-            isinstance(body.get("comfy"), dict)
-            or isinstance(body.get("llm"), dict)
-            or "vram_gib" in (body.get("hardware") or {})
-            or any(k in (body.get("krea2") or {}) for k in ("native_preview_enabled", "native_preview_method", "native_preview_size"))
-        ):
+        snap = _berth_launch_snapshot(cfg)
+        if snap != _WRITTEN_BERTH_SNAPSHOT:
             try:
                 write_berth_toml(cfg)
+                _WRITTEN_BERTH_SNAPSHOT = snap
             except Exception as exc:
                 LOGGER.warning("Failed to refresh berth.toml after settings update: %s", exc)
         return web.json_response({
@@ -3523,6 +3572,50 @@ class StudioServer:
         await self.broadcast({"type": "cluster_update", "subject": public, "subject_id": sid})
         return web.json_response({"subject": public})
 
+    def _restart_marker_path(self) -> Path:
+        return Path(self.pipeline.config.state_dir) / "pids" / "studio.restart"
+
+    async def handle_restart_server(self, request: web.Request) -> web.Response:
+        """Restart only the Studio server (ComfyUI/Berth untouched).
+
+        Requires a supervisor that relaunches on the marker file
+        (start_stack.sh sets KEYSTONE_SUPERVISED=1); unsupervised, exiting
+        would leave no server at all, so refuse instead.
+        """
+        if deny := self._check_stream_access(request, require_unlocked=True):
+            return deny
+        body = await request.json() if request.can_read_body else {}
+        if not isinstance(body, dict) or body.get("confirm") is not True:
+            return web.json_response(
+                {"error": "Explicit confirmation required (confirm: true)."}, status=400,
+            )
+        if os.environ.get("KEYSTONE_SUPERVISED") != "1":
+            return web.json_response(
+                {"error": "Studio was not started under start_stack.sh, so it cannot relaunch itself. "
+                          "Restart it from that terminal instead."},
+                status=409,
+            )
+        if self._active_chat_cancel:
+            return web.json_response(
+                {"error": "A chat generation is active. Stop it before restarting the server."}, status=409,
+            )
+        marker = self._restart_marker_path()
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        except OSError as exc:
+            return web.json_response({"error": f"Cannot write restart marker: {exc}"}, status=500)
+
+        async def _exit_for_restart() -> None:
+            await asyncio.sleep(0.5)  # let the 200 response flush first
+            LOGGER.info("[system] Studio restart requested via UI; exiting for supervisor relaunch")
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        t = asyncio.create_task(_exit_for_restart())
+        self._bg_tasks.add(t)
+        t.add_done_callback(self._bg_tasks.discard)
+        return web.json_response({"ok": True, "restarting": True})
+
     async def handle_reset_data(self, request: web.Request) -> web.Response:
         """Reset Keystone settings, stacks, chat/job history, and cached media without removing model files."""
         if deny := self._check_stream_access(request, require_unlocked=True):
@@ -3612,6 +3705,7 @@ class StudioServer:
 
         try:
             write_berth_toml(cfg)
+            _record_berth_snapshot(cfg)
         except Exception as exc:
             LOGGER.warning("Failed to update berth.toml after model store update: %s", exc)
 
@@ -3629,7 +3723,18 @@ class StudioServer:
     async def handle_apply_llm(self, request: web.Request) -> web.Response:
         if deny := self._check_stream_access(request, require_unlocked=False):
             return deny
-        body = await request.json()
+        return await self._apply_llm_body(await request.json())
+
+    async def handle_llm_preset(self, request: web.Request) -> web.Response:
+        if deny := self._check_stream_access(request, require_unlocked=False):
+            return deny
+        preset_name = str((await request.json()).get("preset") or "")
+        preset = LLM_PRESETS.get(preset_name)
+        if preset is None:
+            return web.json_response({"error": f"Unknown LLM preset: {preset_name}"}, status=400)
+        return await self._apply_llm_body(dict(preset))
+
+    async def _apply_llm_body(self, body: dict[str, Any]) -> web.Response:
         llm = self.pipeline.config.llm
         backend = str(body.get("backend") or llm.backend or "llamacpp").strip().lower()
         if backend not in ("llamacpp", "ninfer"):
@@ -3702,6 +3807,7 @@ class StudioServer:
             await berth.stop_llm()
             try:
                 write_berth_toml(self.pipeline.config)
+                _record_berth_snapshot(self.pipeline.config)
             except Exception as exc:
                 LOGGER.warning("Failed to update berth.toml after LLM change: %s", exc)
             reload_res.update({"mode": "fallback", "stopped": True})
@@ -3883,8 +3989,10 @@ def create_app(
     app.router.add_get("/api/fs/browse", srv.handle_fs_browse)
     app.router.add_post("/api/system/open-path", srv.handle_open_path)
     app.router.add_post("/api/system/reset", srv.handle_reset_data)
+    app.router.add_post("/api/system/restart", srv.handle_restart_server)
     app.router.add_post("/api/model-stores", srv.handle_update_model_stores)
     app.router.add_post("/api/llm/apply", srv.handle_apply_llm)
+    app.router.add_post("/api/llm/preset", srv.handle_llm_preset)
     app.router.add_post("/api/settings", srv.handle_update_settings)
     app.router.add_get("/api/settings", srv.handle_get_settings)
     app.router.add_post("/api/vault/rotate", srv.handle_vault_rotate)

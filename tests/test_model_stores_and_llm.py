@@ -224,6 +224,67 @@ def test_folder_browser_model_stores_and_llm_apply_endpoints(tmp_path):
     asyncio.run(_run())
 
 
+def test_llm_preset_endpoint_applies_preset(tmp_path):
+    async def _run():
+        import server.app as app_mod
+
+        cfg_file = tmp_path / "config.json"
+        pipe = load_pipeline(cfg_file)
+        pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.is_reachable = AsyncMock(return_value=True)
+        pipe.berth.reload_llm_engine = AsyncMock(return_value={"ok": True, "daemon_reloaded": True, "gateway_reloaded": True})
+        pipe.berth.is_gateway_reachable = AsyncMock(return_value=True)
+        pipe.berth.served_model_ids = AsyncMock(return_value=set())
+
+        main = tmp_path / "main.gguf"; main.write_bytes(b"GGUF" + b"\x00" * 512)
+        mmproj = tmp_path / "main.mmproj-f16.gguf"; mmproj.write_bytes(b"GGUF" + b"\x00" * 512)
+        sidecar = tmp_path / "mtp-sidecar.gguf"; sidecar.write_bytes(b"GGUF" + b"\x00" * 512)
+        art = tmp_path / "model.ninfer"; art.write_bytes(b"ninfer")
+        orig = dict(app_mod.LLM_PRESETS)
+        app_mod.LLM_PRESETS["llamacpp_krea2"] = {
+            "backend": "llamacpp", "model_path": str(main), "mmproj_path": str(mmproj),
+            "draft_model_path": str(sidecar), "speculation": "auto", "spec_draft_n_max": 3,
+            "context_length": 32768, "kv_cache_type": "q8_0",
+        }
+        app_mod.LLM_PRESETS["ninfer_qwen4_minimax"] = {
+            "backend": "ninfer", "ninfer_model_path": str(art), "ninfer_context_length": 32768,
+            "ninfer_kv_dtype": "int8", "ninfer_vision": True,
+        }
+        try:
+            st = StudioStore(tmp_path / "studio.db", vault=VaultManager(tmp_path / "vault.json", keyring=MemoryKeyring()))
+            app = create_app(pipeline=pipe, store=st)
+            async with TestClient(TestServer(app)) as client:
+                r_idx = await client.get("/")
+                m = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', await r_idx.text())
+                hdrs = {STREAM_TOKEN_HEADER: m.group(1)}
+
+                assert (await client.post("/api/llm/preset", headers=hdrs, json={"preset": "nope"})).status == 400
+
+                r = await client.post("/api/llm/preset", headers=hdrs, json={"preset": "llamacpp_krea2"})
+                assert r.status == 200
+                llm = (await r.json())["config"]["llm"]
+                assert llm["backend"] == "llamacpp"
+                assert llm["model_path"] == str(main)
+                assert llm["mmproj_path"] == str(mmproj)
+                assert llm["draft_model_path"] == str(sidecar)
+                assert llm["spec_draft_n_max"] == 3
+                assert llm["context_length"] == 32768
+
+                r2 = await client.post("/api/llm/preset", headers=hdrs, json={"preset": "ninfer_qwen4_minimax"})
+                assert r2.status == 200
+                llm2 = (await r2.json())["config"]["llm"]
+                assert llm2["backend"] == "ninfer"
+                assert llm2["ninfer_model_path"] == str(art)
+                assert llm2["ninfer_kv_dtype"] == "int8"
+        finally:
+            app_mod.LLM_PRESETS.clear(); app_mod.LLM_PRESETS.update(orig)
+
+    asyncio.run(_run())
+
+
 def test_subdir_discovery_collapses_split_shards_and_preserves_symlinks(tmp_path):
     import struct
 

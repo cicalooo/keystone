@@ -708,6 +708,7 @@ class LLMConfig:
     ninfer_fast_prefill: bool = True  # --fast-prefill-kernel for int8/fp8/rk* KV
     ninfer_prefill_cublas: bool = True  # --prefill-cublas for fast prompt/video prefill
     ninfer_mlp_a8_decode: bool = False  # --mlp-a8-decode
+    ninfer_no_prefill_a8: bool = False  # --no-prefill-a8: force A16 prefill routes (workaround for non-finite logits on vision prefill)
     # Persist the host prefix-cache tier across restarts (system prompt + guide stay warm).
     ninfer_prefix_cache_file: str = str(Path.home() / ".cache" / "keystone" / "ninfer-prefix.cache")
     # Suspend to host RAM instead of being stopped when ComfyUI needs the GPU.

@@ -74,6 +74,31 @@ def test_mtp_detected_from_metadata_tensors_and_filename(tmp_path):
     assert not detect_speculation(nope).has_mtp
 
 
+def test_mtp_sidecar_detected_as_draft_mtp(tmp_path):
+    sidecar = _write_gguf(
+        tmp_path / "Qwen3.5-9B-MTP-sidecar-Q8_0.gguf",
+        {"general.architecture": "qwen35", "qwen35.block_count": 33, "qwen35.nextn_predict_layers": 1},
+        ["token_embd.weight", "output.weight", "output_norm.weight",
+         "blk.32.nextn.eh_proj.weight", "blk.32.nextn.enorm.weight", "blk.32.nextn.shared_head_norm.weight"],
+    )
+    info = inspect_draft_gguf(sidecar)
+    assert info is not None and info.spec_type == "draft-mtp" and info.default_n_max == 3
+    assert info.embedding_length == 0  # test GGUF carries no embedding_length KV
+    model = _write_gguf(tmp_path / "main.gguf",
+                        {"general.architecture": "qwen35", "qwen35.block_count": 33},
+                        ["blk.0.attn_q.weight"])
+    args, rep = speculation_args(model, "auto", 3, sidecar)
+    assert args == ["--spec-type", "draft-mtp", "-md", str(sidecar), "--spec-draft-n-max", "3"]
+    assert rep["type"] == "draft-mtp"
+    # A full model with in-model MTP tensors is a target, not a sidecar draft
+    full = _write_gguf(
+        tmp_path / "full-mtp.gguf",
+        {"general.architecture": "qwen35", "qwen35.block_count": 33, "qwen35.nextn_predict_layers": 1},
+        ["blk.0.attn_q.weight", "blk.32.nextn.eh_proj.weight"],
+    )
+    assert inspect_draft_gguf(full) is None
+
+
 def test_speculation_args_modes_and_launch_command(tmp_path, monkeypatch=None):
     mtp = _write_gguf(tmp_path / "rvn.gguf", {"general.architecture": "qwen35", "qwen35.nextn_predict_layers": 1}, [])
     plain = _write_gguf(tmp_path / "glimmer.gguf", {"general.architecture": "muse-glimmer"}, [])

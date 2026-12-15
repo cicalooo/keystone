@@ -887,6 +887,145 @@ def test_apply_llm_thinking_change_needs_no_engine_restart(tmp_path):
     asyncio.run(_run())
 
 
+def test_settings_autosave_rewrites_berth_toml_only_on_launch_change(tmp_path):
+    """UI autosave fires on every interaction with an llm dict present; berth.toml
+    (and its llama-server speculation log line) must only regenerate on a real change."""
+    import re
+    import server.app as app_mod
+    from server.app import STREAM_TOKEN_HEADER
+
+    calls = []
+    orig = app_mod.write_berth_toml
+    orig_snap = app_mod._WRITTEN_BERTH_SNAPSHOT
+    app_mod.write_berth_toml = lambda cfg: calls.append(cfg)  # type: ignore[misc]
+
+    async def _run():
+        pipe = load_pipeline(tmp_path / "config.json")
+        pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        st = _make_store(tmp_path)
+        app = create_app(pipeline=pipe, store=st)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                m = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', await (await client.get("/")).text())
+                hdrs = {STREAM_TOKEN_HEADER: m.group(1)}
+                llm = pipe.config.llm
+                same = {"llm": {"max_tokens": llm.max_tokens, "video_fps": llm.video_fps}, "ui": {"theme": "keystone"}}
+                # First save absorbs any apply-time normalization as one write.
+                assert (await client.post("/api/settings", headers=hdrs, json=same)).status == 200
+                calls.clear()
+                app_mod._WRITTEN_BERTH_SNAPSHOT = app_mod._berth_launch_snapshot(pipe.config)
+                assert (await client.post("/api/settings", headers=hdrs, json=same)).status == 200
+                assert calls == []
+                changed = {"llm": {"max_tokens": llm.max_tokens, "video_fps": float(llm.video_fps) + 1.0}}
+                assert (await client.post("/api/settings", headers=hdrs, json=changed)).status == 200
+                assert len(calls) == 1
+        finally:
+            st.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        app_mod.write_berth_toml = orig
+        app_mod._WRITTEN_BERTH_SNAPSHOT = orig_snap
+
+
+def test_settings_autosave_rewrites_berth_toml_when_artifact_file_swapped(tmp_path):
+    """Replacing the .ninfer at the same path (no settings change) must regenerate
+    berth.toml: speculation flags derive from the artifact TOC (e.g. --spec mtp
+    must vanish when the replacement artifact has no mtp component)."""
+    import re
+    import server.app as app_mod
+    from server.app import STREAM_TOKEN_HEADER
+
+    calls = []
+    orig = app_mod.write_berth_toml
+    orig_snap = app_mod._WRITTEN_BERTH_SNAPSHOT
+    app_mod.write_berth_toml = lambda cfg: calls.append(cfg)  # type: ignore[misc]
+
+    async def _run():
+        pipe = load_pipeline(tmp_path / "config.json")
+        pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
+        art = tmp_path / "model.ninfer"
+        art.write_bytes(b"NINFER\x00\x03" + b"x" * 64)
+        pipe.config.llm.ninfer_model_path = str(art)
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        st = _make_store(tmp_path)
+        app = create_app(pipeline=pipe, store=st)
+        app_mod._WRITTEN_BERTH_SNAPSHOT = app_mod._berth_launch_snapshot(pipe.config)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                m = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', await (await client.get("/")).text())
+                hdrs = {STREAM_TOKEN_HEADER: m.group(1)}
+                llm = pipe.config.llm
+                same = {"llm": {"max_tokens": llm.max_tokens, "video_fps": llm.video_fps}}
+                assert (await client.post("/api/settings", headers=hdrs, json=same)).status == 200
+                assert calls == []
+                art.write_bytes(b"NINFER\x00\x03" + b"y" * 128)  # swapped artifact, same path
+                assert (await client.post("/api/settings", headers=hdrs, json=same)).status == 200
+                assert len(calls) == 1
+        finally:
+            st.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        app_mod.write_berth_toml = orig
+        app_mod._WRITTEN_BERTH_SNAPSHOT = orig_snap
+
+
+def test_restart_server_requires_confirm_and_supervisor(tmp_path, monkeypatch):
+    import os
+    import re
+    import signal
+    from unittest.mock import patch
+
+    import server.app as app_mod
+    from server.app import STREAM_TOKEN_HEADER
+
+    monkeypatch.delenv("KEYSTONE_SUPERVISED", raising=False)
+
+    async def _run():
+        pipe = load_pipeline(tmp_path / "config.json")
+        pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
+        pipe.comfy.start_ws_listener = AsyncMock()
+        pipe.comfy.probe_capabilities = AsyncMock(return_value={"reachable": False, "nodes": {}, "ws_connected": False})
+        st = _make_store(tmp_path)
+        app = create_app(pipeline=pipe, store=st)
+        srv = app["studio_server"]
+        marker = tmp_path / "pids" / "studio.restart"
+        try:
+            async with TestClient(TestServer(app)) as client:
+                m = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', await (await client.get("/")).text())
+                hdrs = {STREAM_TOKEN_HEADER: m.group(1)}
+                assert (await client.post("/api/system/restart", headers=hdrs, json={})).status == 400
+                assert (await client.post("/api/system/restart", headers=hdrs, json={"confirm": True})).status == 409
+                assert not marker.exists()
+                monkeypatch.setenv("KEYSTONE_SUPERVISED", "1")
+                srv._active_chat_cancel = asyncio.Event()
+                assert (await client.post("/api/system/restart", headers=hdrs, json={"confirm": True})).status == 409
+                srv._active_chat_cancel = None
+                with patch.object(app_mod.os, "kill") as mock_kill:
+                    r = await client.post("/api/system/restart", headers=hdrs, json={"confirm": True})
+                    assert r.status == 200
+                    assert (await r.json())["restarting"] is True
+                    assert marker.read_text().strip() == str(os.getpid())
+                    await asyncio.sleep(0.8)
+                    mock_kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
+        finally:
+            st.close()
+
+    asyncio.run(_run())
+
+
 def test_i2va_first_last_uses_base_guide_and_llm_cannot_override_mode():
     from pipeline.vision_llm import build_system_prompt
 

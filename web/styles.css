@@ -4225,3 +4225,68 @@ html, body {
   color: var(--text-dim);
 }
 .model-combo-empty { padding: 8px 10px; color: var(--text-dim); }
+
+/* =========================================================================
+   Narrow viewports. html/body are overflow:hidden and most rows are
+   nowrap, so without these the topbar, sidebar and fixed-min grids clip
+   instead of reflowing. Sidebar: collapsed = 46px rail in-flow, expanded
+   = fixed drawer over the stage (its toggle stays reachable in-header).
+   ========================================================================= */
+@media (max-width: 1150px) {
+  .topbar { height: auto; flex-wrap: wrap; padding: 6px 8px; row-gap: 6px; }
+  .topbar-tabs, .topbar-telemetry { flex-wrap: wrap; }
+  .topbar-telemetry { justify-content: flex-end; }
+  .sidebar { width: 190px; }
+  .hf-results-split { grid-template-columns: 1fr; }
+  .hub-installed-grid { grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr)); }
+  .hf-recipes-grid { grid-template-columns: repeat(auto-fill, minmax(min(370px, 100%), 1fr)); }
+  .berth-cards { grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); }
+  .output-grid { grid-template-columns: repeat(auto-fill, minmax(min(236px, 100%), 1fr)); }
+  .cluster-grid { grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr)); }
+  .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); }
+  .ct-toolbar { grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr)); }
+  .ct-color-grid { grid-template-columns: repeat(auto-fill, minmax(min(195px, 100%), 1fr)); }
+  .models-hub, .cluster-hub { padding: 14px 12px; }
+  .comfy-split { flex-direction: column; }
+  .workflow-json { width: 100%; border-left: none; border-top: var(--border-w) solid var(--border); }
+}
+
+@media (max-width: 900px) {
+  .sidebar { width: 46px; padding: 8px 6px; }
+  .sidebar .brand-lockup, .sidebar .sidebar-actions, .sidebar .sidebar-section-label,
+  .sidebar .conv-list, .sidebar #btn-open-settings { display: none; }
+  .sidebar:not(.collapsed) {
+    position: fixed; inset: 0 auto 0 0; width: min(280px, 85vw); padding: 8px;
+    z-index: 120; box-shadow: var(--shadow-flyout);
+  }
+  .sidebar:not(.collapsed) .brand-lockup { display: inline-flex; }
+  .sidebar:not(.collapsed) .sidebar-actions { display: flex; }
+  .sidebar:not(.collapsed) .sidebar-section-label { display: block; }
+  .sidebar:not(.collapsed) .conv-list { display: flex; }
+  .sidebar:not(.collapsed) #btn-open-settings { display: inline-flex; }
+  .queue-drawer {
+    position: fixed; inset: 0 0 0 auto; height: 100dvh;
+    width: min(320px, 92vw); z-index: 110; box-shadow: var(--shadow-flyout);
+  }
+  .app-shell.queue-open .pip-window { right: 12px; }
+  .pip-window { width: min(276px, calc(100vw - 24px)); right: 12px; }
+  .chat-scroll { padding: 12px 10px 8px; }
+  .composer-wrap { padding: 4px 8px 8px; }
+  .modal { width: calc(100vw - 16px); max-height: 94vh; }
+  .pipe-flyout { left: 8px; width: calc(100% - 16px); }
+  .aspect-flyout { right: 8px; }
+  .berth-header { flex-direction: column; }
+}
+
+@media (max-width: 640px) {
+  .tab-btn { padding: 4px 7px; }
+  .meter-group .meter-track { width: 34px; }
+  #theme-btn-label, #vault-btn-label, #restart-btn-label { display: none; }
+  .preset-select { max-width: 120px; }
+  .hf-token-bar input[type="text"], .hf-token-bar input:not([type]),
+  .hf-search-bar input { min-width: 0; flex: 1 1 100%; }
+  .cluster-filters input[type="search"] { min-width: 0; }
+  .hf-file-row, .hf-search-item { flex-wrap: wrap; }
+  .msg-user, .msg-assistant { overflow-wrap: anywhere; }
+  .msg-assistant pre, .msg-assistant table { max-width: 100%; }
+}

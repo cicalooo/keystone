@@ -363,6 +363,24 @@ def _draft_from_header(header: GGUFHeader, p: Path) -> DraftModelInfo | None:
             target_family=fam,
             target_layers=target_layers,
         )
+    _blk_ids = {n.split(".")[1] for n in header.tensor_names if n.startswith("blk.") and n.count(".") > 1}
+    _is_mtp_sidecar = (
+        (int(header.metadata.get(f"{arch}.nextn_predict_layers") or 0) >= 1 or any(".nextn." in n for n in header.tensor_names))
+        and _blk_ids == {str(int(header.arch_value("block_count") or 0) - 1)}
+    )
+    if _is_mtp_sidecar:
+        emb = int(header.arch_value("embedding_length") or 0)
+        fam = _normalize_family(f"{header.metadata.get('general.name') or ''} {p.name}")
+        return DraftModelInfo(
+            spec_type="draft-mtp",
+            source="gguf",
+            arch=header.arch,
+            block_size=0,
+            default_n_max=3,
+            detail=f"draft-mtp (nextn head, blocks={header.arch_value('block_count')})",
+            embedding_length=emb,
+            target_family=fam,
+        )
     if arch == "eagle3" or "eagle3" in arch:
         emb = int(header.arch_value("embedding_length") or 0)
         fam = _normalize_family(f"{header.metadata.get('general.name') or ''} {p.name}")

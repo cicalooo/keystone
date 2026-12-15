@@ -504,7 +504,7 @@ def build_llama_server_command(
     )
     usable_mib = llamacpp_usable_mib(vram_gib, other_apps_mib)
     if use_cpu_mmproj and not llm.cpu_mmproj:
-        LOGGER.info(
+        LOGGER.debug(
             "llama-server: offloading mmproj to CPU (--no-mmproj-offload) so main model + drafter stay on GPU within %d MiB usable VRAM",
             usable_mib,
         )
@@ -570,9 +570,11 @@ def build_llama_server_command(
             # override makes --fit abort ("tensor_buft_overrides already set by user"),
             # which would pin every layer on the GPU however little VRAM is free.
             _EMBED_FIT_NOTE_LOGGED = True
-            LOGGER.info("llama-server: cpu_embed needs no -ot override with --fit (input embedding stays in host memory)")
+            LOGGER.debug("llama-server: cpu_embed needs no -ot override with --fit (input embedding stays in host memory)")
     if spec_args:
-        LOGGER.info("llama-server speculation: %s (%s)", " ".join(spec_args), spec_report.get("detail", spec_report.get("mode")))
+        # DEBUG, not INFO: this builder also runs on every berth.toml regeneration for
+        # both engines (incl. while NInfer is the active backend); the actual launch logs the full command.
+        LOGGER.debug("llama-server speculation: %s (%s)", " ".join(spec_args), spec_report.get("detail", spec_report.get("mode")))
         cmd += spec_args
         if spec_report.get("type") == "ngram-mod" and llama_server_supports(llama_bin, "--spec-ngram-mod-n-match"):
             cmd += ["--spec-ngram-mod-n-match", "12", "--spec-ngram-mod-n-min", "4", "--spec-ngram-mod-n-max", "16"]
@@ -721,6 +723,8 @@ def build_ninfer_serve_command(llm: LLMConfig, vram_gib: float = 24.0, *, level:
         cmd.append("--prefill-cublas")
     if getattr(llm, "ninfer_mlp_a8_decode", False) and has("--mlp-a8-decode"):
         cmd.append("--mlp-a8-decode")
+    if getattr(llm, "ninfer_no_prefill_a8", False) and has("--no-prefill-a8"):
+        cmd.append("--no-prefill-a8")
     pchunk = int(llm.ninfer_prefill_chunk or 0)
     if pchunk > 0:
         cmd += ["--prefill-chunk", str(pchunk)]
@@ -743,9 +747,58 @@ NINFER_LAUNCH_KEYS = (
     "ninfer_kv_dtype", "ninfer_vision", "ninfer_vision_residency", "ninfer_vision_max_merged",
     "ninfer_kv_headroom_mib", "ninfer_host_cache_mib", "ninfer_expert_residency", "ninfer_spec", "ninfer_draft_tokens",
     "ninfer_ngram_draft_tokens", "ninfer_lookup_ngram", "ninfer_draft_model", "ninfer_prefill_chunk",
-    "ninfer_fast_prefill", "ninfer_prefill_cublas", "ninfer_mlp_a8_decode",
+    "ninfer_fast_prefill", "ninfer_prefill_cublas", "ninfer_mlp_a8_decode", "ninfer_no_prefill_a8",
     "ninfer_suspend", "ninfer_stats_port",
 )
+# One-click LLM presets (apply-body fields, POST /api/llm/preset). Paths are this machine's
+# model store layout; a preset whose files are missing fails the same validation as Apply.
+_GGUF_9B_DIR = "/mnt/DATA/llm_gguf/ninfer-build/gguf-source"
+_GGUF_GLIMMER_DIR = "/mnt/DATA/llm_gguf/Glimmer Abliterix"
+_NINFER_35B_DIR = "/mnt/DATA/llm_gguf/ninfer/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-NInfer-v3"
+LLM_PRESETS: dict[str, dict[str, Any]] = {
+    "ninfer_qwen4_minimax": {
+        "backend": "ninfer",
+        "ninfer_model_path": f"{_NINFER_35B_DIR}/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-ninfer-v3.ninfer",
+        "ninfer_ngram_table": f"{_NINFER_35B_DIR}/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer",
+        "ninfer_model_id": "",
+        "ninfer_context_length": 32768,
+        "ninfer_kv_dtype": "int8",
+        "ninfer_spec": "auto",
+        "ninfer_vision": True,
+        "ninfer_native_video": True,
+        "ninfer_vision_residency": "auto",
+        "ninfer_fast_prefill": True,
+        "ninfer_no_prefill_a8": False,
+        "ninfer_prefill_cublas": True,
+        "ninfer_suspend": True,
+    },
+    "llamacpp_minimax": {
+        "backend": "llamacpp",
+        "model_path": f"{_GGUF_GLIMMER_DIR}/Muse-Glimmer-30B-abliterix.i1-IQ4_XS.gguf",
+        "mmproj_path": f"{_GGUF_GLIMMER_DIR}/Muse-Glimmer-30B-abliterix.mmproj-Q8_0.gguf",
+        "draft_model_path": f"{_GGUF_GLIMMER_DIR}/Muse-Glimmer-30B-DFlash2-Q4_K_M.gguf",
+        "model_alias": "",
+        "speculation": "auto",
+        "spec_draft_n_max": 0,
+        "context_length": 65536,
+        "kv_cache_type": "q8_0",
+    },
+    "llamacpp_krea2": {
+        "backend": "llamacpp",
+        "model_path": f"{_GGUF_9B_DIR}/Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf",
+        "mmproj_path": f"{_GGUF_9B_DIR}/Huihui-Qwen3.5-9B-abliterated.mmproj-f16.gguf",
+        # Stock-Qwen MTP head sidecar (ttindall/Qwen3.5-9B-MTP-Sidecar-GGUF): drafts via
+        # --spec-type draft-mtp -md <sidecar>; verified against this abliterated GGUF.
+        "draft_model_path": f"{_GGUF_9B_DIR}/Qwen3.5-9B-MTP-sidecar-Q8_0.gguf",
+        "model_alias": "",
+        "speculation": "auto",
+        "spec_draft_n_max": 3,
+        "context_length": 32768,
+        "kv_cache_type": "q8_0",
+    },
+}
+
+
 _NINFER_KV_DTYPES = ("auto", "bf16", "int8", "fp8", "rk8v4", "rk4v4", "rk4v4-e8", "k8v4", "nvfp4")
 
 
@@ -777,7 +830,7 @@ def apply_ninfer_settings(llm: LLMConfig, body: dict[str, Any]) -> None:
         llm.ninfer_vision_residency = r if r in ("auto", "resident", "overlay", "cpu") else "auto"
     for key in (
         "ninfer_vision", "ninfer_suspend", "ninfer_native_video",
-        "ninfer_fast_prefill", "ninfer_prefill_cublas", "ninfer_mlp_a8_decode",
+        "ninfer_fast_prefill", "ninfer_prefill_cublas", "ninfer_mlp_a8_decode", "ninfer_no_prefill_a8",
     ):
         if body.get(key) is not None:
             setattr(llm, key, bool(body[key]))
