@@ -213,8 +213,17 @@ KREA2_PROMPT_PRESETS: dict[str, dict[str, str]] = {
     "krea2_auto": {
         "label": "Auto Contract (Krea 2)",
         "guide": "auto",
-        "extra": "",
-        "system_prompt": "Automatically uses Krea 2 T2I or Edit prompt contract based on attached images.",
+        "extra": (
+            "Faithful to the user's prose (this overrides the guide above wherever they conflict): "
+            "keep only the subjects, objects, adjectives, negations, quantities, and order the user stated; "
+            "reword only for grammar or clarity. Do NOT add unrequested props, setting/background, lighting, "
+            "colour palette, lens/camera or framing terms, mood, style, era, materials, textures, or quality "
+            "adjectives (e.g. 'cinematic', 'golden-hour', 'ultra-detailed') unless the user wrote them. "
+            "Add a detail only when the prompt would otherwise be incomplete or ambiguous, and keep it generic "
+            "and minimal. In edit mode, state only the requested change and leave everything else in the "
+            "reference unchanged."
+        ),
+        "system_prompt": "Automatically uses Krea 2 T2I or Edit prompt contract based on attached images; faithful to the user's prose with no unrequested details added.",
     },
     "krea2_photoreal": {
         "label": "Photoreal Editorial (Krea 2)",

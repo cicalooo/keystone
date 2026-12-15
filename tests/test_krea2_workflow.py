@@ -198,6 +198,79 @@ def test_krea2_vlm_contract_and_parser():
     assert parsed.enhanced_prompt == "Change jacket to olive leather."
 
 
+def test_krea2_auto_contract_is_faithful_default():
+    from pipeline.vision_llm import build_system_prompt
+
+    faithful_bits = (
+        "Faithful to the user's prose",
+        "Do NOT add unrequested",
+        "overrides the guide above",
+    )
+
+    sys_t2i, kind_t2i = build_system_prompt(
+        "krea2_auto",
+        mode="KREA2_T2I",
+        duration=0,
+        aspect_ratio="16:9",
+        attachments=[],
+        megapixels=1.0,
+        steps=8,
+        modality="image",
+    )
+    assert kind_t2i == "krea2_t2i"
+    for bit in faithful_bits:
+        assert bit in sys_t2i
+    # Faithful directive must land after the guide so it can override it.
+    assert sys_t2i.index("Faithful to the user's prose") > sys_t2i.index(
+        "Krea 2 Turbo Text-to-Image Prompt Guide"
+    )
+
+    sys_edit, kind_edit = build_system_prompt(
+        "krea2_auto",
+        mode="KREA2_EDIT",
+        duration=0,
+        aspect_ratio="3:4",
+        attachments=[{"kind": "image", "filename": "a.png"}],
+        megapixels=1.0,
+        steps=8,
+        modality="image",
+        edit_profile="identity_v2_restage",
+    )
+    assert kind_edit == "krea2_edit"
+    for bit in faithful_bits:
+        assert bit in sys_edit
+    assert sys_edit.index("Faithful to the user's prose") > sys_edit.index(
+        "Krea 2 Turbo Edit Prompt Guide"
+    )
+
+    # Unknown preset falls back to the (faithful) Auto Contract.
+    sys_fallback, _ = build_system_prompt(
+        "nonexistent_preset",
+        mode="KREA2_T2I",
+        duration=0,
+        aspect_ratio="16:9",
+        attachments=[],
+        megapixels=1.0,
+        steps=8,
+        modality="image",
+    )
+    assert "Faithful to the user's prose" in sys_fallback
+
+    # Other presets are unaffected.
+    sys_photoreal, _ = build_system_prompt(
+        "krea2_photoreal",
+        mode="KREA2_T2I",
+        duration=0,
+        aspect_ratio="16:9",
+        attachments=[],
+        megapixels=1.0,
+        steps=8,
+        modality="image",
+    )
+    assert "Faithful to the user's prose" not in sys_photoreal
+    assert "zero CGI/plastic artifacts" in sys_photoreal
+
+
 def test_krea2_ref_boost_profile_shifts_and_precedence():
     cfg = _cfg_with_krea2_models(with_edit_loras=True)
 
