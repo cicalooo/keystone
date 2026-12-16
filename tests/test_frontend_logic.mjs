@@ -29,6 +29,7 @@ import {
   uploadNameFor,
 } from "../web/cluster.js";
 import { compileLayoutPrompt, remapBoxes, snapCanvas } from "../web/bbox_editor.js";
+import { SEQUENCE_MAX, parseSequenceCount } from "../web/sequence.js";
 import {
   filterModelItems,
   highlightLabel,
@@ -363,4 +364,17 @@ test("MOSS BBOX lockCanvas remap scales boxes proportionally to the new sampling
   const boxes = [{ bbox: [176, 224, 800, 864] }];
   remapBoxes(boxes, 1536, 1024, 768, 1152); // 16:9-ish -> 2:3 at half width
   assert.deepEqual(boxes[0].bbox, [88, 252, 400, 972]);
+});
+
+test("smart sequence reads the item count from prose", () => {
+  assert.equal(parseSequenceCount("Create 10 images of a photoshoot with a red haired woman in Japanese Mall"), 10);
+  assert.equal(parseSequenceCount("ten candid fashion photos, golden hour"), 10);
+  assert.equal(parseSequenceCount("a 6-panel comic of a cat stealing toast"), 6);
+  assert.equal(parseSequenceCount("Twenty-four stills from a heist movie"), 24);
+  assert.equal(parseSequenceCount("a dozen portraits of the same knight"), 12);
+  assert.equal(parseSequenceCount("shot on 35mm film, 8 shots of a rainy street"), 8);
+  assert.equal(parseSequenceCount("a 4k image of a fox"), 0);
+  assert.equal(parseSequenceCount("one image of a fox"), 0);
+  assert.equal(parseSequenceCount("a woman in a mall"), 0);
+  assert.equal(parseSequenceCount("200 images of rain"), SEQUENCE_MAX);
 });

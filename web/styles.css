@@ -2034,6 +2034,7 @@ html, body {
   color: var(--text);
 }
 .media-attach-btn:hover { border-color: var(--accent); color: var(--text-strong); }
+.media-attach-btn[aria-pressed="true"] { border-color: var(--accent); color: var(--text-strong); background: var(--accent-soft); }
 
 .aspect-trigger-btn {
   display: inline-flex;

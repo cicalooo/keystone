@@ -369,6 +369,28 @@ PROMPT_PRESETS: dict[str, dict[str, str]] = {
 }
 
 
+def sequence_turn_text(request: str, index: int, total: int, noun: str = "image") -> str:
+    """The writer's turn for item `index` of a `total`-item sequence asked for in `request`."""
+    if index == 1:
+        place = "This is the first one: establish the subject, look and setting the rest will keep."
+    elif index == total:
+        place = "This is the last one: bring the sequence to a natural close."
+    else:
+        place = "Continue from the earlier ones in this conversation."
+    return (
+        f"{request}\n\n"
+        f"[Sequence: {noun} {index} of {total}] The request above asks for {total} {noun}s that form one "
+        f"logical sequence. Write the prompt for {noun} {index} only, as one complete standalone prompt in "
+        "your usual output format. Work out what kind of sequence it is and progress it sensibly: a "
+        "photoshoot varies pose, camera angle, framing and expression; a story, comic or storyboard moves "
+        "to the next beat; a process or transformation advances one step; a set of variations changes only "
+        "what the request varies. Keep what the request fixes (subject identity, wardrobe, setting, "
+        "lighting, style) consistent with the earlier ones unless the request says it changes, and never "
+        f"repeat an earlier composition. Do not mention the sequence, the count or other {noun}s in the "
+        f"prompt itself. {place}"
+    )
+
+
 def build_system_prompt(
     preset: str,
     *,

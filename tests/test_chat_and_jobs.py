@@ -693,6 +693,48 @@ def test_chat_stream_honours_user_mode_and_migrates_v2v_guide(tmp_path):
     asyncio.run(_run())
 
 
+def test_chat_stream_sequence_turn_briefs_writer_and_tags_thread(tmp_path):
+    import re
+    from server.app import STREAM_TOKEN_HEADER
+
+    async def _run():
+        pipe = load_pipeline(tmp_path / "config.json")
+        pipe.config.state_dir = str(tmp_path)
+        pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+        pipe.config.berth.config_file = str(tmp_path / "berth.toml")
+        pipe.comfy.start_ws_listener = AsyncMock()
+        st = _make_store(tmp_path)
+        seen: list[str] = []
+
+        async def fake_enhance_prompt(**kwargs):
+            seen.append(kwargs["user_text"])
+            yield {
+                "type": "done", "reasoning": "", "content": "ok",
+                "parsed": {"mode": kwargs["default_mode"], "enhanced_prompt": "ok"},
+                "metrics": {"elapsed_s": 0.1, "completion_tokens": 1, "tok_per_s": 10.0},
+            }
+
+        pipe.enhance_prompt = fake_enhance_prompt
+        app = create_app(pipeline=pipe, store=st)
+        ask = "Create 10 images of a photoshoot with a red haired woman in a Japanese mall"
+        async with TestClient(TestServer(app)) as client:
+            m = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', await (await client.get("/")).text())
+            hdrs = {STREAM_TOKEN_HEADER: m.group(1)}
+            body = {"message": ask, "modality": "image", "mode": "KREA2_T2I", "sequence": {"index": 3, "total": 10}}
+            text = await (await client.post("/api/chat/stream", headers=hdrs, json=body)).text()
+            cid = re.search(r'"conversation_id": "([^"]+)"', text).group(1)
+            # Bad sequence values fall back to a plain turn.
+            body2 = {**body, "conversation_id": cid, "sequence": {"index": "x", "total": None}}
+            await (await client.post("/api/chat/stream", headers=hdrs, json=body2)).text()
+            users = [x["content"] for x in st.list_messages(cid) if x["role"] == "user"]
+
+        assert seen[0].startswith(ask) and "image 3 of 10" in seen[0] and "Continue from the earlier" in seen[0]
+        assert seen[1] == ask
+        assert users == [f"[Image 3/10] {ask}", ask]
+
+    asyncio.run(_run())
+
+
 def _watchdog_fixture(tmp_path):
     pipe = load_pipeline(tmp_path / "config.json")
     pipe.config.state_dir = str(tmp_path)

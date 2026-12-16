@@ -89,6 +89,7 @@ from pipeline.vision_llm import (
     PROMPT_PRESETS,
     apply_attachment_trims,
     reference_audio_labels,
+    sequence_turn_text,
 )
 from pipeline.loader import KeystonePipeline
 from server.cluster import ClusterService, kind_for as cluster_kind_for
@@ -1547,9 +1548,24 @@ class StudioServer:
         self.store.update_conversation(cid, **conv_update)
         subject_text = self._subject_prompt_text(plan, all_subjects, explicit)
 
+        # Smart sequence: the composer sends one turn per item; the writer gets the full brief,
+        # the thread shows a short tag.
+        llm_text = shown_text = user_text
+        seq = body.get("sequence")
+        if isinstance(seq, dict) and user_text:
+            try:
+                seq_total = max(2, min(50, int(seq.get("total"))))
+                seq_index = max(1, min(seq_total, int(seq.get("index"))))
+            except (TypeError, ValueError):
+                seq_total = 0
+            if seq_total:
+                noun = "image" if modality == "image" else "clip"
+                llm_text = sequence_turn_text(user_text, seq_index, seq_total, noun)
+                shown_text = f"[{noun.capitalize()} {seq_index}/{seq_total}] {user_text}"
+
         history = self.store.list_messages(cid)
         user_msg = self.store.add_message(
-            cid, "user", user_text, attachments=attachments, h3_meta=self._subject_turn_meta(plan),
+            cid, "user", shown_text, attachments=attachments, h3_meta=self._subject_turn_meta(plan),
         )
         if len(history) == 0 and user_text:
             self.store.update_conversation(cid, title=user_text[:52])
@@ -1592,7 +1608,7 @@ class StudioServer:
                 final_ev: dict[str, Any] | None = None
                 async for ev in self.pipeline.enhance_prompt(
                     history=history,
-                    user_text=user_text,
+                    user_text=llm_text,
                     attachments=llm_attachments,
                     preset=preset,
                     default_mode=run_mode,

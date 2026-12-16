@@ -15,6 +15,7 @@ import { composerSubjectChips, subjectsForRender } from "./cluster.js";
 import { createClusterUI } from "./cluster_ui.js";
 import { enhanceModelSelect, fillModelSelect, modelSlotGroups, schemaFieldGroups } from "./model_combo.js";
 import { compileLayoutPrompt, createBBoxEditor, remapBoxes, snapCanvas } from "./bbox_editor.js";
+import { SEQUENCE_MAX, parseSequenceCount } from "./sequence.js";
 
 const ASPECT_RATIO_GROUPS = [
   {
@@ -330,6 +331,8 @@ const state = {
   cardOpenOverrides: new Map(),
 
   chatStreaming: false,
+  sequenceMode: false,
+  sequenceRun: null,
   chatAbortController: null,
   pendingChatRender: false,
   wsConnectedOnce: false,
@@ -3891,9 +3894,10 @@ function setChatStreamingUI(streaming) {
   state.chatStreaming = !!streaming;
   const sendBtn = $("btn-send");
   if (!sendBtn) return;
-  sendBtn.classList.toggle("streaming", state.chatStreaming);
-  sendBtn.textContent = state.chatStreaming ? "■" : "↑";
-  sendBtn.title = state.chatStreaming
+  const busy = state.chatStreaming || !!state.sequenceRun; // Stop stays up between sequence turns
+  sendBtn.classList.toggle("streaming", busy);
+  sendBtn.textContent = busy ? "■" : "↑";
+  sendBtn.title = busy
     ? "Stop active LLM generation"
     : "Chat with active LLM to form an official MiniMax H3 prompt";
 }
@@ -3915,37 +3919,71 @@ async function cancelActiveGeneration(scope = "all") {
   }
 }
 
-async function sendChatMessage({ autoGenerate = false } = {}) {
-  if (state.chatStreaming) return;
+// Queue the render of a written turn ({ message, meta, fallbackMode }) with the live stack settings.
+function generateFromTurn({ message, meta, fallbackMode }) {
+  const atts = message.attachments?.length ? message.attachments : state.attachments;
+  const mod = state.activeModality;
+  const adapter = mod === "image" ? getActiveImageAdapter() : "minimax_h3";
+  return triggerGenerate({
+    modality: mod,
+    adapter,
+    stack_id: getCurrentActiveStack()?.id || (mod === "image" ? state.activeImageStackId : state.activeVideoStackId),
+    prompt: meta.enhanced_prompt || message.content || "",
+    mode: mapModeToActiveStack(meta.mode || fallbackMode, atts),
+    edit_profile: mod === "image" && adapter === "krea2_turbo_kredit"
+      ? (meta.edit_profile && meta.edit_profile !== "none" ? meta.edit_profile : state.krea2.edit_profile)
+      : undefined,
+    duration: Number(meta.duration || state.duration),
+    aspect_ratio: state.aspectRatio,
+    message_id: message.id,
+    attachment_ids: atts.map((a) => a.id),
+    ...subjectsForRender(meta),
+  });
+}
+
+function composerSubmit(autoGenerate) {
+  if (state.sequenceRun) return;
+  const text = $("composer-input").value.trim();
+  if (state.sequenceMode && text) return sendSequence(text, autoGenerate);
+  return sendChatMessage({ autoGenerate });
+}
+
+// Smart sequence: one writer turn per item (each sees the earlier ones in history), then every
+// render at once, so the GPU swaps LLM -> diffusion once instead of once per item.
+async function sendSequence(text, autoGenerate) {
+  const total = parseSequenceCount(text);
+  if (!total) {
+    alert(`Sequence is on: say how many in the prompt, e.g. "10 images of a photoshoot…" (2–${SEQUENCE_MAX}).`);
+    return;
+  }
+  const run = (state.sequenceRun = { stopped: false });
+  const turns = [];
+  try {
+    for (let index = 1; index <= total && !run.stopped; index++) {
+      const turn = await sendChatMessage({ text, sequence: { index, total } });
+      if (!turn) break;
+      turns.push(turn);
+    }
+  } finally {
+    state.sequenceRun = null;
+    setChatStreamingUI(state.chatStreaming);
+  }
+  // A stopped or failed sequence renders nothing; its written turns keep their own render buttons.
+  if (autoGenerate && turns.length === total) {
+    for (const turn of turns) await generateFromTurn(turn);
+  }
+}
+
+async function sendChatMessage({ autoGenerate = false, text: sequenceText, sequence } = {}) {
+  if (state.chatStreaming) return null;
   const input = $("composer-input");
-  const text = input.value.trim();
+  const text = sequenceText ?? input.value.trim();
   const pickedSubjects = state.activeModality === "image" ? [] : state.subjectIds.slice();
   if (!text && !state.attachments.length && !pickedSubjects.length) {
     if (autoGenerate) {
       const lastAssistant = [...state.messages].reverse().find((m) => m.role === "assistant");
       if (lastAssistant) {
-        const meta = lastAssistant.h3_meta || {};
-        const cardAtts = (lastAssistant.attachments && lastAssistant.attachments.length)
-          ? lastAssistant.attachments
-          : state.attachments;
-        const curMod = state.activeModality;
-        const curStack = getCurrentActiveStack();
-        const curAdapter = curMod === "image" ? getActiveImageAdapter() : "minimax_h3";
-        await triggerGenerate({
-          modality: curMod,
-          adapter: curAdapter,
-          stack_id: curStack?.id || (curMod === "image" ? state.activeImageStackId : state.activeVideoStackId),
-          prompt: meta.enhanced_prompt || lastAssistant.content || "",
-          mode: mapModeToActiveStack(meta.mode || state.mode, cardAtts),
-          edit_profile: curMod === "image" && curAdapter === "krea2_turbo_kredit"
-            ? (meta.edit_profile && meta.edit_profile !== "none" ? meta.edit_profile : state.krea2.edit_profile)
-            : undefined,
-          duration: Number(meta.duration || state.duration),
-          aspect_ratio: state.aspectRatio,
-          message_id: lastAssistant.id,
-          attachment_ids: cardAtts.map((a) => a.id),
-          ...subjectsForRender(meta),
-        });
+        await generateFromTurn({ message: lastAssistant, meta: lastAssistant.h3_meta || {}, fallbackMode: state.mode });
       }
     }
     return;
@@ -3992,6 +4030,7 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
     use_video_audio: !!state.useVideoAudio,
   };
   if (!isImageMod) payload.subject_ids = pickedSubjects;
+  if (sequence) payload.sequence = sequence;
 
   const thread = $("chat-thread");
   const empty = thread.querySelector(".empty-state");
@@ -4088,6 +4127,7 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
         try { ev = JSON.parse(bodyStr); } catch { continue; }
         if (ev.type === "user_message") {
           state.activeConvId = ev.conversation_id;
+          userEl.textContent = ev.message?.content || userEl.textContent;
           // Keep state.attachments pinned in the Reference Media Tray across turns!
           // Subjects (picked + @mentioned) stay with the conversation the same way.
           if (!isImageMod) setSubjectIds(ev.message?.h3_meta?.subject_ids || [], { persist: false });
@@ -4192,29 +4232,10 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
     } catch (err) {
       console.error("Post-turn refresh failed:", err);
     }
-    if (autoGenerate && assistantEvent?.message) {
-      const msg = assistantEvent.message;
-      const meta = assistantEvent.parsed || msg.h3_meta || {};
-      const genAtts = msg.attachments?.length ? msg.attachments : state.attachments;
-      const curMod = state.activeModality;
-      const curStack = getCurrentActiveStack();
-      const curAdapter = curMod === "image" ? getActiveImageAdapter() : "minimax_h3";
-      await triggerGenerate({
-        modality: curMod,
-        adapter: curAdapter,
-        stack_id: curStack?.id || (curMod === "image" ? state.activeImageStackId : state.activeVideoStackId),
-        prompt: meta.enhanced_prompt || msg.content || "",
-        mode: mapModeToActiveStack(meta.mode || effectiveMode, genAtts),
-        edit_profile: curMod === "image" && curAdapter === "krea2_turbo_kredit"
-          ? (meta.edit_profile && meta.edit_profile !== "none" ? meta.edit_profile : state.krea2.edit_profile)
-          : undefined,
-        duration: Number(meta.duration || state.duration),
-        aspect_ratio: state.aspectRatio,
-        message_id: msg.id,
-        attachment_ids: genAtts.map((a) => a.id),
-        ...subjectsForRender(meta),
-      });
-    }
+    const msg = assistantEvent?.message;
+    const turn = msg ? { message: msg, meta: assistantEvent.parsed || msg.h3_meta || {}, fallbackMode: effectiveMode } : null;
+    if (autoGenerate && turn) await generateFromTurn(turn);
+    return turn;
   } else if (state.activeConvId && (streamCancelled || state.pendingChatRender)) {
     state.pendingChatRender = false;
     await refreshConversations().catch(() => {});
@@ -4222,6 +4243,7 @@ async function sendChatMessage({ autoGenerate = false } = {}) {
       renderChat();
     }
   }
+  return null;
 }
 
 function buildWorkflowRequestBody(overrides = {}) {
@@ -6117,7 +6139,7 @@ function wireUI() {
   $("composer-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      sendChatMessage({ autoGenerate: false });
+      composerSubmit(false);
     }
   });
 
@@ -6297,13 +6319,18 @@ function wireUI() {
     },
   });
   $("btn-send").addEventListener("click", () => {
-    if (state.chatStreaming) {
+    if (state.chatStreaming || state.sequenceRun) {
+      if (state.sequenceRun) state.sequenceRun.stopped = true;
       cancelActiveGeneration("chat");
     } else {
-      sendChatMessage({ autoGenerate: false });
+      composerSubmit(false);
     }
   });
-  $("btn-direct-create").addEventListener("click", () => sendChatMessage({ autoGenerate: true }));
+  $("btn-direct-create").addEventListener("click", () => composerSubmit(true));
+  $("btn-sequence").addEventListener("click", (e) => {
+    state.sequenceMode = !state.sequenceMode;
+    e.currentTarget.setAttribute("aria-pressed", String(state.sequenceMode));
+  });
 
   // ComfyUI Workflow Inspector
   $("btn-inspect-workflow").addEventListener("click", async () => {
