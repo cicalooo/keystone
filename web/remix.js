@@ -62,7 +62,6 @@ export function applyRemixToState(remix, state) {
     state.seed = remix.seed;
     state.lastFixedSeed = remix.seed;
   }
-  state.loras = Array.isArray(remix.loras) ? remix.loras.map((r) => ({ ...r })) : [];
   if (remix.aspect_ratio) {
     state.aspectRatio = remix.aspect_ratio;
   }

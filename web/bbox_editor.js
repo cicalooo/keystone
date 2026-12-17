@@ -1,3 +1,4 @@
+import { toast } from "./toast.js";
 // Live BBOX layout editor for MOSS Image (experimental layout prompts).
 // Draft format (author's editable form): absolute px from top-left, xyxy, canvas width/height kept.
 // Model prompt: abs_centralized from canvas center, yxyx, fractional edges enclosed outward.
@@ -208,12 +209,12 @@ export function createBBoxEditor(mount, opts = {}) {
         const type = item.types.find((t) => t.startsWith("image/"));
         if (type) { setBackgroundFile(await item.getType(type)); return; }
       }
-      alert("Clipboard does not contain an image.");
-    } catch { alert("Clipboard image read was denied — use Import instead."); }
+      toast("Clipboard does not contain an image.");
+    } catch { toast("Clipboard access was denied. Use Import instead.", { tone: "error" }); }
   });
   btnLastGen.addEventListener("click", () => {
     const url = opts.getLastGeneratedUrl?.();
-    if (!url) { alert("No generated image in chat yet."); return; }
+    if (!url) { toast("No generated image in chat yet."); return; }
     setBackgroundUrl(url, "generated");
   });
   root.addEventListener("paste", (e) => {

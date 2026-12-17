@@ -149,6 +149,57 @@ def load_moss_guide(kind: str = "moss_t2i") -> str:
     )
 
 
+# Sequence contracts: the composer's Sequence toggle writes one item per turn, and each turn's
+# brief (sequence_turn_text) says which item it is. These blocks say how to plan the whole set.
+SEQUENCE_BATCH_EXTRA = (
+    "Sequence Batch direction (this overrides the guide above wherever they conflict). The user wants a "
+    "series of images that belong together; each turn writes ONE image of it.\n"
+    "1. Plan the set as a whole. On the first image, decide in your reasoning what the series is and lay out "
+    "its arc, then keep to that plan on every later turn. A photoshoot is a shot list that moves through "
+    "wide, medium and close framings, different poses, camera angles and heights, expressions and spots "
+    "within the location. A story, comic or storyboard runs setup, development, turning point and "
+    "resolution, one clear beat per image, with cause and effect visible. A process, transformation or "
+    "before/after advances one visible step per image. A set of variations changes only what the user "
+    "asked to vary.\n"
+    "2. Continuity lock. Restate the fixed elements in full in every prompt, in the same words each time: "
+    "subject identity (age, build, face, skin, hair colour and style), wardrobe and accessories, location, "
+    "time of day, lighting setup, colour grade and medium or style. Change one only when the user's request "
+    "or the story beat calls for it (an outfit change in a lookbook, nightfall in a story).\n"
+    "3. Progression. Each image must differ clearly from every earlier one in pose, action, framing or "
+    "moment; never repeat a composition. In stories keep each character's screen direction and the "
+    "geography of the scene consistent from image to image.\n"
+    "4. Keep every detail the user stated. Add only what makes this one shot specific (pose, gesture, "
+    "framing, camera angle, action, expression), described concretely.\n"
+    "5. With reference images attached, keep the referenced identity and describe only this image's new "
+    "pose, framing and moment.\n"
+    "6. Each prompt stands alone: the renderer sees only this prompt, so never mention the series, its "
+    "count, 'the previous image' or image numbers."
+)
+
+VIDEO_SEQUENCE_EXTRA = (
+    "Video Sequence direction (this overrides the guide above wherever they conflict). The user wants a "
+    "series of clips that play in order and cut together; each turn writes ONE clip of it.\n"
+    "1. Plan the sequence as a whole. On the first clip, decide in your reasoning what the sequence is and "
+    "lay out its arc (establish, develop, peak, resolve; for a photoshoot or fashion film, a run of looks, "
+    "poses and camera moves), then keep to that plan on every later clip.\n"
+    "2. Continuity lock. Restate subject identity, wardrobe, setting, time of day, lighting, colour grade "
+    "and the sound world in full in every clip, in the same words each time. Keep screen direction and "
+    "eyelines consistent (180-degree rule) and let motion carry across each cut.\n"
+    "3. Clean hand-off. Each clip is rendered in order and its final frame becomes the next clip's opening "
+    "frame, so end every clip on a stable, well-framed moment with the subject clearly visible: no hard "
+    "cut, whip pan, flash or motion blur in its last second.\n"
+    "4. Continuing from a frame. When the turn says an attached picture is the previous clip's final "
+    "frame, open this clip exactly on it (I2VA: the first-frame anchor; REF2VA: a standalone <Picture N> "
+    "keyframe anchor at 0.00 seconds) and continue the action from that instant, with no jump in pose, "
+    "position, wardrobe, lighting or camera.\n"
+    "5. Keep every other reference: earlier reference media and Reference Cluster subjects stay bound "
+    "exactly as before; the continuation frame adds to them and never replaces them.\n"
+    "6. Continuous sound. Keep the ambience, score motif, tempo and voices consistent so the clips cut "
+    "together; dialogue picks up where the previous clip left off.\n"
+    "7. Each prompt stands alone: never mention the sequence, its count or clip numbers in the prompt body."
+)
+
+
 _MOSS_IMAGE_OUTPUT_CONTRACT = """
 ## STRICT MOSS IMAGE OUTPUT CONTRACT (MANDATORY)
 You are a MOSS Image text-to-image prompt architect. Turn the user's request and chat history into a single ready-to-render MOSS Image prompt following the guide above. MOSS Image here is T2I only: attached images (e.g. a BBOX-editor background) are context, never edit/reference inputs.
@@ -208,6 +259,12 @@ MOSS_IMAGE_PROMPT_PRESETS: dict[str, dict[str, str]] = {
         "extra": "Creative direction: follow the user's exact phrasing literally without inventing unrequested objects, text, or style flourishes.",
         "system_prompt": "MOSS Image T2I guide with strict literal adherence.",
     },
+    "moss_sequence": {
+        "label": "Sequence Batch (MOSS Image)",
+        "guide": "auto",
+        "extra": SEQUENCE_BATCH_EXTRA,
+        "system_prompt": "MOSS Image T2I guide planned as one consistent, logically progressing image series.",
+    },
 }
 
 
@@ -258,6 +315,12 @@ H3_IMAGE_PROMPT_PRESETS: dict[str, dict[str, str]] = {
         "guide": "auto",
         "extra": "Creative direction: preserve exact user phrasing and reference structure with zero unrequested props or decorative additions.",
         "system_prompt": "MiniMax H3 Image guide with strict literal adherence.",
+    },
+    "h3_img_sequence": {
+        "label": "Sequence Batch (H3 Image)",
+        "guide": "auto",
+        "extra": SEQUENCE_BATCH_EXTRA,
+        "system_prompt": "MiniMax H3 Image guide planned as one consistent, logically progressing image series.",
     },
 }
 
@@ -317,6 +380,12 @@ KREA2_PROMPT_PRESETS: dict[str, dict[str, str]] = {
         "extra": "Creative direction: follow the user's exact phrasing and edit instruction literally without inventing unrequested objects or style flourishes.",
         "system_prompt": "Krea 2 Turbo prompt guide with strict literal adherence.",
     },
+    "krea2_sequence": {
+        "label": "Sequence Batch (Krea 2)",
+        "guide": "auto",
+        "extra": SEQUENCE_BATCH_EXTRA,
+        "system_prompt": "Krea 2 Turbo prompt guide planned as one consistent, logically progressing image series.",
+    },
 }
 
 
@@ -366,12 +435,30 @@ PROMPT_PRESETS: dict[str, dict[str, str]] = {
         "extra": "",
         "system_prompt": "Uses official MiniMax H3 VIDEO_PROMPT_WRITING_GUIDE_ref_en.md with strict H3 output contract.",
     },
+    "video_sequence": {
+        "label": "Video Sequence (H3)",
+        "guide": "auto",
+        "extra": VIDEO_SEQUENCE_EXTRA,
+        "system_prompt": "Official MiniMax H3 Base/Ref guide planned as a continuous multi-clip sequence chained by last frames.",
+    },
 }
 
 
-def sequence_turn_text(request: str, index: int, total: int, noun: str = "image") -> str:
-    """The writer's turn for item `index` of a `total`-item sequence asked for in `request`."""
-    if index == 1:
+def sequence_turn_text(
+    request: str, index: int, total: int, noun: str = "image", continue_label: str = "",
+) -> str:
+    """The writer's turn for item `index` of a `total`-item sequence asked for in `request`.
+
+    ``continue_label`` names the attached picture that is the previous clip's final frame."""
+    if continue_label:
+        place = (
+            f"{continue_label} is the final frame of the previous {noun}: open this {noun} exactly on it "
+            "(same subjects, pose, position, wardrobe, lighting and camera) and continue the action from "
+            "that instant."
+        )
+        if index == total:
+            place += " This is the last one: bring the sequence to a natural close."
+    elif index == 1:
         place = "This is the first one: establish the subject, look and setting the rest will keep."
     elif index == total:
         place = "This is the last one: bring the sequence to a natural close."

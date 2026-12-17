@@ -15,7 +15,9 @@ import { composerSubjectChips, subjectsForRender } from "./cluster.js";
 import { createClusterUI } from "./cluster_ui.js";
 import { enhanceModelSelect, fillModelSelect, modelSlotGroups, schemaFieldGroups } from "./model_combo.js";
 import { compileLayoutPrompt, createBBoxEditor, remapBoxes, snapCanvas } from "./bbox_editor.js";
-import { SEQUENCE_MAX, parseSequenceCount } from "./sequence.js";
+import { SEQUENCE_MAX, groupSequenceTurns, parseSequenceCount } from "./sequence.js";
+import { toast } from "./toast.js";
+import { SVG_ADD_TO_TIMELINE, createTimelineEditor } from "./timeline/editor.js";
 
 const ASPECT_RATIO_GROUPS = [
   {
@@ -312,7 +314,7 @@ const state = {
   scheduler: "flow_turbo",
   megapixels: 0.4,
   loraQuantizedLayers: "auto",
-  loras: [], // CF Loras rows: { on: boolean, lora: string, strength: number }
+  stackLoras: {}, // stack id -> LoRA rows { on, lora, strength }; mirrors stack.defaults.loras
   hardware: {
     profile: "auto",
     gpu_name: "Auto-detected GPU",
@@ -403,6 +405,8 @@ async function api(path, opts = {}) {
   return data;
 }
 
+const timeline = createTimelineEditor({ root: $("panel-timeline"), api, toast });
+
 // ---------- Reference Cluster (composer side) ----------
 const clusterUI = createClusterUI({
   state,
@@ -410,7 +414,7 @@ const clusterUI = createClusterUI({
   escapeHtml,
   $,
   switchTab: (name) => switchTab(name),
-  toast: (msg) => alert(msg),
+  toast: (msg) => toast(msg),
   togglePicked: (sid, on) => setSubjectPicked(sid, on),
   onSubjectsChanged: () => renderSubjectStrip(),
 });
@@ -487,6 +491,8 @@ function messageSubjectsHtml(meta, { reply = false } = {}) {
   return `<div class="msg-subjects">${chips}</div>`;
 }
 
+const isNarrowViewport = () => window.innerWidth <= 900; // matches the 900px drawer breakpoint in styles.css
+
 function escapeHtml(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -555,7 +561,7 @@ function syncAspectToAttachment(att, mediaEl = null) {
   const w = Number(att.width) || Number(mediaEl?.naturalWidth) || Number(mediaEl?.videoWidth) || 0;
   const h = Number(att.height) || Number(mediaEl?.naturalHeight) || Number(mediaEl?.videoHeight) || 0;
   if (!w || !h) {
-    alert("Wait for reference dimensions to finish loading, then click Sync.");
+    toast("Wait for reference dimensions to finish loading, then click Sync.");
     return;
   }
   const ratio = computeSyncedAspectRatio(w, h);
@@ -1205,11 +1211,6 @@ function buildSettingsPayload() {
       hybrid_strength: Number(state.krea2.hybrid_strength ?? 0.6),
       bypass_edit: !!state.krea2.bypass_edit,
       compile_dit: $("set-img-compile-dit")?.value || state.krea2.compile_dit || "off",
-      loras: getActiveLoras().map((r) => ({
-        on: !!r.on,
-        lora: String(r.lora || ""),
-        strength: round2(Number(r.strength ?? 1.0)),
-      })),
     },
     moss_image: {
       mode: "MOSS_T2I",
@@ -1221,11 +1222,6 @@ function buildSettingsPayload() {
       scheduler: state.moss_image.scheduler || "simple",
       prompt_preset: state.moss_image.prompt_preset || "moss_auto",
       compile_dit: $("set-img-compile-dit")?.value || state.moss_image.compile_dit || "off",
-      loras: getActiveLoras().map((r) => ({
-        on: !!r.on,
-        lora: String(r.lora || ""),
-        strength: round2(Number(r.strength ?? 1.0)),
-      })),
     },
     h3_image: {
       mode: state.h3_image.mode || "H3_IMG_T2I",
@@ -1240,11 +1236,6 @@ function buildSettingsPayload() {
       anchor_ref_latents: state.h3_image.anchor_ref_latents !== false,
       match_source_size: !!state.h3_image.match_source_size,
       compile_dit: $("set-img-compile-dit")?.value || state.h3_image.compile_dit || "off",
-      loras: getActiveLoras().map((r) => ({
-        on: !!r.on,
-        lora: String(r.lora || ""),
-        strength: round2(Number(r.strength ?? 1.0)),
-      })),
     },
     hardware: {
       profile: state.hardware.profile || "rtx_3090_24gb",
@@ -1294,11 +1285,6 @@ function buildSettingsPayload() {
       scheduler: state.scheduler,
       use_video_audio: !!state.useVideoAudio,
       lora_quantized_layers: state.loraQuantizedLayers,
-      loras: state.loras.map((r) => ({
-        on: !!r.on,
-        lora: String(r.lora || ""),
-        strength: round2(Number(r.strength ?? 1.0)),
-      })),
     },
     cf3090: {
       megapixels: state.megapixels,
@@ -1319,7 +1305,10 @@ function buildSettingsPayload() {
       theme: state.theme || "keystone",
       custom_theme: normalizeCustomThemeConfig(state.customTheme),
       chat_display: state.chatDisplayMode || "auto",
-      sidebar_collapsed: !!$("sidebar")?.classList.contains("collapsed"),
+      // On a narrow window the rail/drawer state is transient: keep the saved desktop preference.
+      sidebar_collapsed: isNarrowViewport()
+        ? !!state.bootstrap?.config?.ui?.sidebar_collapsed
+        : !!$("sidebar")?.classList.contains("collapsed"),
       video_muted: !!state.videoMuted,
       version: 1,
     },
@@ -1767,9 +1756,67 @@ function getCurrentActiveStack() {
   return state.activeModality === "image" ? getActiveImageStack() : getActiveVideoStack();
 }
 
-function getActiveLoras() {
-  if (!Array.isArray(state.loras)) state.loras = [];
-  return state.loras;
+// Each stack keeps its own LoRA list (stack.defaults.loras), so switching stacks never carries one
+// model's LoRAs into another. The client copy is the source of truth while the page is open.
+function getActiveLoras(stack = getCurrentActiveStack()) {
+  const sid = stack?.id || "";
+  if (!state.stackLoras[sid]) {
+    const saved = stack?.defaults?.loras;
+    state.stackLoras[sid] = Array.isArray(saved) ? saved.map((r) => ({ ...r })) : [];
+  }
+  return state.stackLoras[sid];
+}
+
+function patchStackLoras(stack) {
+  const loras = getActiveLoras(stack).map((r) => ({
+    on: !!r.on,
+    lora: String(r.lora || ""),
+    strength: round2(Number(r.strength ?? 1.0)),
+  }));
+  return api(`/api/stacks/${encodeURIComponent(stack.id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ defaults: { loras } }),
+  });
+}
+
+const loraSaveTimers = {};
+function saveStackLoras(stack = getCurrentActiveStack()) {
+  const sid = stack?.id;
+  if (!sid) return;
+  clearTimeout(loraSaveTimers[sid]); // strength arrows fire fast: one save per burst
+  loraSaveTimers[sid] = setTimeout(() => {
+    patchStackLoras(stack).catch((err) => console.warn(`LoRA save for stack ${sid} failed:`, err));
+  }, 300);
+}
+
+// Before LoRAs were per stack, one global list (generation/krea2/h3_image .loras in config.json) fed
+// every stack. Give it to the stack in use once, then clear it so it never seeds another stack.
+async function migrateLegacyLoras(legacy) {
+  const stack = getCurrentActiveStack();
+  if (!legacy.length || !stack?.id) return;
+  state.stackLoras[stack.id] = legacy;
+  renderLoraRows();
+  try {
+    await patchStackLoras(stack);
+  } catch (err) {
+    console.warn("Moving the legacy LoRA list onto the stack failed; keeping it for next start:", err);
+    return;
+  }
+  try {
+    await api("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ generation: { loras: [] }, krea2: { loras: [] }, h3_image: { loras: [] } }),
+    });
+  } catch (err) {
+    console.warn("Clearing the legacy LoRA list failed:", err);
+  }
+}
+
+function lorasChanged() {
+  saveStackLoras();
+  scheduleAutoSave(true); // badges + VRAM estimate
 }
 
 function _setSelectValueSafe(sel, val) {
@@ -1926,6 +1973,7 @@ function syncModalityUI() {
         ? state.h3_image.prompt_preset
         : (isImage ? state.krea2.prompt_preset : state.promptPreset));
     ps.value = presetMap[targetPreset] ? targetPreset : Object.keys(presetMap)[0];
+    syncSequenceToggle();
   }
 
   const mpMin = isMoss ? "0.25" : isH3Image ? "0.5" : "0.1";
@@ -2056,6 +2104,7 @@ function setModality(mod, { stackId = null, persist = true } = {}) {
   renderAttachments();
   renderFlyoutStacks();
   clusterUI.closePicker();
+  if (!state.messages.length) renderChat(); // the empty-chat starters follow the mode
   if (persist) scheduleAutoSave(true);
 }
 
@@ -2222,7 +2271,7 @@ function openLoraPicker(anchorEl, currentLora, onCommit, onCancel) {
   const names = dm.loras || [];
   const h3Set = new Set(dm.h3_loras || []);
   if (!names.length) {
-    alert("No LoRA .safetensors files found in your configured model folders.");
+    toast("No LoRA .safetensors files found in your configured model folders.");
     if (onCancel) onCancel();
     return;
   }
@@ -2351,9 +2400,7 @@ function renderLoraRows() {
   const host = $("lora-rows");
   if (!host) return;
   const activeLoras = getActiveLoras();
-  const loraLabel = state.activeModality === "image"
-    ? (getActiveImageAdapter() === "minimax_h3_image" ? "MiniMax H3 Image" : "Krea 2")
-    : "MiniMax H3";
+  const loraLabel = getCurrentActiveStack()?.name || "this stack";
   host.innerHTML = "";
   if (!activeLoras.length) {
     host.innerHTML = `<div class="lora-empty">No LoRAs stacked for ${escapeHtml(loraLabel)}. Click <b>Add LoRA</b> to attach via <code>KeystoneLoras</code>.</div>`;
@@ -2377,7 +2424,7 @@ function renderLoraRows() {
       e.stopPropagation();
       row.on = !row.on;
       renderLoraRows();
-      scheduleAutoSave(true);
+      lorasChanged();
     });
     const nameBtn = el.querySelector(".lora-name-btn");
     nameBtn.addEventListener("click", (e) => {
@@ -2385,7 +2432,7 @@ function renderLoraRows() {
       openLoraPicker(nameBtn, row.lora, (chosen) => {
         row.lora = chosen;
         renderLoraRows();
-        scheduleAutoSave(true);
+        lorasChanged();
       });
     });
     const strInput = el.querySelector(".lora-strength input");
@@ -2393,27 +2440,27 @@ function renderLoraRows() {
       e.stopPropagation();
       row.strength = round2(Number(row.strength ?? 1.0) - 0.05);
       strInput.value = row.strength.toFixed(2);
-      scheduleAutoSave(true);
+      lorasChanged();
     });
     el.querySelector(".btn-str-up").addEventListener("click", (e) => {
       e.stopPropagation();
       row.strength = round2(Number(row.strength ?? 1.0) + 0.05);
       strInput.value = row.strength.toFixed(2);
-      scheduleAutoSave(true);
+      lorasChanged();
     });
     strInput.addEventListener("change", () => {
       const parsed = parseFloat(strInput.value);
       if (!Number.isNaN(parsed)) {
         row.strength = round2(parsed);
         strInput.value = row.strength.toFixed(2);
-        scheduleAutoSave(true);
+        lorasChanged();
       }
     });
     el.querySelector(".lora-remove-btn").addEventListener("click", (e) => {
       e.stopPropagation();
       activeLoras.splice(idx, 1);
       renderLoraRows();
-      scheduleAutoSave(true);
+      lorasChanged();
     });
     host.appendChild(el);
   });
@@ -2462,6 +2509,7 @@ async function refreshConversations(query = "") {
 }
 
 async function selectConversation(cid, { restoreConvSettings = true } = {}) {
+  if (isNarrowViewport()) $("sidebar")?.classList.add("collapsed"); // close the drawer once a chat is picked
   const switching = state.activeConvId !== cid;
   if (switching) {
     state.cardOpenOverrides.clear();
@@ -2644,7 +2692,7 @@ function renderAttachments() {
         try {
           await clusterUI.addFrom(subject.id, { attachment_id: att.id });
           clusterUI.openEditor(subject.id);
-        } catch (err) { alert(`Could not save to @${subject.handle}: ${err.message || err}`); }
+        } catch (err) { toast(`Could not save to @${subject.handle}: ${err.message || err}`, { tone: "error" }); }
       },
     }));
     chip.querySelector(".composer-att-rm").addEventListener("click", () => {
@@ -3162,8 +3210,8 @@ function wireLightboxUI() {
       onPick: async (subject) => {
         try {
           await clusterUI.addFrom(subject.id, { rel_path: cur.relPath });
-          alert(`Saved to ${subject.name} (@${subject.handle}).`);
-        } catch (err) { alert(`Could not save to @${subject.handle}: ${err.message || err}`); }
+          toast(`Saved to ${subject.name} (@${subject.handle}).`);
+        } catch (err) { toast(`Could not save to @${subject.handle}: ${err.message || err}`, { tone: "error" }); }
       },
     });
   });
@@ -3210,7 +3258,7 @@ function createPreviewCardEl(job, outputItem = null) {
             ? `Compiling RefMod (${job.meta.refmod_wait.map((h) => `@${h}`).join(", ")})…`
             : (job.status || "Queued")))));
 
-  if (isErr) card.style.borderColor = "rgba(239, 68, 68, 0.7)";
+  if (isErr) card.style.borderColor = "var(--red-border)";
   const mediaHtml = isDone
     ? (isVideoDone
       ? `<video src="${escapeHtml(targetOut.url)}" preload="metadata" loop playsinline ${state.videoMuted ? "muted" : ""}></video>`
@@ -3219,7 +3267,7 @@ function createPreviewCardEl(job, outputItem = null) {
       ? `<img class="hidden" alt="Live preview" />`
       : `<video class="hidden" loop playsinline muted></video><img class="hidden" alt="" />`);
   const overlayHtml = isErr
-    ? `<div style="padding:36px 10px 30px;font-size:11px;color:#fca5a5;overflow:auto;height:100%;word-break:break-word;">${escapeHtml(job.error || "ComfyUI execution failed")}</div>`
+    ? `<div style="padding:36px 10px 30px;font-size:11px;color:var(--red-text);overflow:auto;height:100%;word-break:break-word;">${escapeHtml(job.error || "ComfyUI execution failed")}</div>`
     : (isCancelled
       ? `<div class="preview-cancelled-msg">${escapeHtml(job.step ? `Stopped at step ${job.step}/${job.total_steps || "?"}` : "Generation stopped")}</div>`
       : (isImgCard
@@ -3229,6 +3277,7 @@ function createPreviewCardEl(job, outputItem = null) {
   const defaultDlName = isImgCard ? "keystone.png" : "keystone.mp4";
   const topToolsHtml = `<div class="preview-top-right-tools">
     ${isVideoDone ? `<button type="button" class="preview-mini-ico btn-card-mute" title="${state.videoMuted ? "Unmute inline videos" : "Mute inline videos"}">${state.videoMuted ? "🔇" : "🔊"}</button>` : ""}
+    ${isVideoDone ? `<button type="button" class="preview-mini-ico btn-card-timeline" title="Add to timeline" aria-label="Add to timeline">${SVG_ADD_TO_TIMELINE}</button>` : ""}
     ${isDone ? `<button type="button" class="preview-mini-ico btn-card-lightbox" title="Open in Lightbox viewer">⛶</button>` : ""}
     <button type="button" class="preview-mini-ico btn-card-resize" title="Cycle size (Compact / Medium / Large)">⤢</button>
     ${isDone ? `<a class="preview-mini-ico btn-card-dl" href="${escapeHtml(targetOut.url)}" download="${escapeHtml(targetOut.filename || defaultDlName)}" title="Download output">⬇</a>` : ""}
@@ -3328,6 +3377,11 @@ function createPreviewCardEl(job, outputItem = null) {
   card.querySelector(".btn-card-lightbox")?.addEventListener("click", (e) => {
     e.stopPropagation();
     openCardInLightbox(videoEl ? (videoEl.currentTime || 0) : 0);
+  });
+
+  card.querySelector(".btn-card-timeline")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    timeline.add({ rel_path: targetOut.rel_path, url: targetOut.url, filename: targetOut.filename });
   });
 
   const muteBtn = card.querySelector(".btn-card-mute");
@@ -3459,280 +3513,443 @@ function scrollChatIfSticky(force = false) {
   }
 }
 
+const EMPTY_STARTERS = {
+  video: [
+    ["A street musician plays a slow saxophone solo in the rain, neon reflecting in the puddles"],
+    ["6 clips of a courier chase across night rooftops in the rain", true],
+    ["A slow orbit around a vintage motorcycle parked in the desert at golden hour"],
+  ],
+  image: [
+    ["Editorial portrait of a ceramicist in her studio, soft window light, 85mm"],
+    ["10 images of a photoshoot with a red-haired woman in a Japanese mall", true],
+    ["Isometric cutaway of a lighthouse, muted palette, clean linework"],
+  ],
+};
+const IMAGE_ADAPTER_NAMES = { krea2_turbo_kredit: "Krea 2", minimax_h3_image: "MiniMax H3 Image", moss_image: "MOSS Image" };
+
+// Empty conversation: say what happens next for the active mode and offer prompts to start from.
+function renderEmptyChat(thread) {
+  const isImage = state.activeModality === "image";
+  const model = isImage ? (IMAGE_ADAPTER_NAMES[getActiveImageAdapter()] || "image") : "MiniMax H3";
+  thread.innerHTML = `
+    <div class="empty-state">
+      <h2 class="empty-title">${isImage ? "Describe an image" : "Describe a video"}</h2>
+      <p class="empty-hint">Keystone turns your idea into a ${escapeHtml(model)} prompt, and <b>Create</b> renders it. Drop in images, video or audio to use as references.</p>
+      <div class="empty-starters">
+        ${EMPTY_STARTERS[isImage ? "image" : "video"].map(([text, seq]) => `
+          <button type="button" class="empty-starter" data-sequence="${seq ? "1" : ""}">
+            <span>${escapeHtml(text)}</span>${seq ? `<span class="empty-starter-tag">Sequence</span>` : ""}
+          </button>`).join("")}
+      </div>
+    </div>
+  `;
+  thread.querySelectorAll(".empty-starter").forEach((btn) => btn.addEventListener("click", () => {
+    const input = $("composer-input");
+    input.value = btn.querySelector("span").textContent;
+    autoResizeComposer();
+    if (btn.dataset.sequence && !state.sequenceMode) setSequenceMode(true);
+    input.focus();
+  }));
+}
+
+// One user bubble; `text` overrides the stored content (a sequence run shows its request once).
+function renderUserMessageEl(m, text = m.content) {
+  const el = document.createElement("div");
+  el.className = "msg-user";
+  if (m.attachments && m.attachments.length) {
+    const attWrap = document.createElement("div");
+    attWrap.className = "msg-attachments";
+    let p = 0;
+    let v = 0;
+    let au = 0;
+    for (const a of m.attachments) {
+      const tag = a.kind === "video" ? `<Video ${++v}>` : (a.kind === "audio" ? `<Audio ${++au}>` : `<Picture ${++p}>`);
+      const chip = document.createElement("div");
+      chip.className = "att-chip";
+      const isVisual = a.kind !== "audio";
+      const isSynced = !!(state.syncedAspectRef && state.syncedAspectRef.attId === a.id);
+      chip.innerHTML = `
+        ${isVisual ? `<img src="${escapeHtml(a.thumb_url || `/api/media/${a.id}/thumb`)}" alt="" />` : "<span>♪</span>"}
+        <span class="att-tag">${escapeHtml(tag)}</span>
+        <span>${escapeHtml(a.filename)}</span>
+        ${isVisual ? `<button type="button" class="composer-att-sync${isSynced ? " active" : ""}" title="${isSynced ? "Aspect ratio synced to this reference" : "Sync output aspect ratio to this reference"}">${SVG_SYNC_AR}</button>` : ""}
+        <button class="att-pin-btn inline-ico-btn" title="Pin this reference back into the active tray">${SVG_PLUS}Pin</button>
+      `;
+      const syncBtn = chip.querySelector(".composer-att-sync");
+      const imgThumb = chip.querySelector("img");
+      if (syncBtn) syncBtn.addEventListener("click", () => syncAspectToAttachment(a, imgThumb));
+      chip.querySelector(".att-pin-btn").addEventListener("click", () => pinAttachmentToTray(a));
+      attWrap.appendChild(chip);
+    }
+    el.appendChild(attWrap);
+  }
+  const txt = document.createElement("div");
+  txt.textContent = text || "(Reference media attached)";
+  el.appendChild(txt);
+  const subjHtml = messageSubjectsHtml(m.h3_meta);
+  if (subjHtml) el.insertAdjacentHTML("beforeend", subjHtml);
+  return el;
+}
+
+// One assistant prompt card (badges, prompt, toolbar). Render cards go in its [data-previews] host,
+// or a sequence run's contact sheet takes them.
+function renderAssistantEl(m, lastAssistantId) {
+  const meta = m.h3_meta || {};
+  const metrics = m.metrics || {};
+  const mode = meta.mode || state.mode;
+  const isImagePromptCard = meta.modality === "image"
+    || String(mode || "").toUpperCase().startsWith("KREA2")
+    || String(mode || "").toUpperCase().startsWith("H3_IMG");
+  const dur = meta.duration || state.duration;
+  const ar = meta.aspect_ratio || state.aspectRatio;
+  const promptBody = meta.enhanced_prompt || m.content || "";
+  const isEdited = !!(meta.original_prompt && meta.original_prompt !== promptBody);
+  const batch = state.batchByMsg.get(m.id) || 1;
+  const msgJobs = state.jobs
+    .filter((j) => j.message_id === m.id)
+    .sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+  const activeJob = msgJobs.find((j) => j.status === "running" || j.status === "queued");
+
+  const override = state.cardOpenOverrides.get(m.id) || {};
+  const reasoningOpen = override.reasoning !== undefined
+    ? !!override.reasoning
+    : (state.chatDisplayMode === "open");
+  const isLatestAssistant = m.id === lastAssistantId;
+  const isLongPrompt = promptBody.length > 360 || promptBody.split("\n").length > 6;
+  const defaultPromptCollapsed = state.chatDisplayMode === "collapsed"
+    || (state.chatDisplayMode === "auto" && !isLatestAssistant && isLongPrompt);
+  const promptCollapsed = override.prompt !== undefined
+    ? !override.prompt
+    : defaultPromptCollapsed;
+  const showPromptToggle = isLongPrompt || state.chatDisplayMode === "collapsed" || promptCollapsed;
+
+  const cardSnapped = snapH3Duration(dur, state.h3SnapMode);
+  const secondBadge = isImagePromptCard
+    ? (meta.edit_profile && meta.edit_profile !== "none" ? `<span class="h3-badge">${escapeHtml(meta.edit_profile)}</span>` : "")
+    : `<span class="h3-badge">${escapeHtml(dur)}s · ${cardSnapped.frames}f</span>`;
+  const el = document.createElement("div");
+  el.className = "msg-assistant";
+  el.dataset.messageId = m.id;
+  el.innerHTML = `
+    ${
+      m.reasoning
+        ? `<details class="reasoning-details"${reasoningOpen ? " open" : ""}><summary>💡 Reasoning <span class="reasoning-char-tag">${escapeHtml(formatCharCount(m.reasoning.length))}</span></summary><div class="reasoning-body">${escapeHtml(m.reasoning)}</div></details>`
+        : ""
+    }
+    <div class="h3-header-badges">
+      <span class="h3-badge h3-badge-mode">${escapeHtml(mode)}</span>
+      ${secondBadge}
+      <span class="h3-badge">${escapeHtml(ar)}</span>
+      ${m.attachments?.length ? `<span class="h3-badge">${m.attachments.length} ref(s)</span>` : ""}
+      ${isEdited ? `<span class="edited-badge">Edited</span>` : ""}
+    </div>
+    ${isImagePromptCard ? "" : messageSubjectsHtml(meta, { reply: true })}
+    <div class="prompt-wrap">
+      <div class="prompt-box${promptCollapsed ? " is-collapsed" : ""}" data-prompt-box>${escapeHtml(promptBody)}</div>
+      ${showPromptToggle ? `<button type="button" class="prompt-collapse-btn" data-act="toggle-prompt">${promptCollapsed ? "Expand prompt ▾" : "Collapse ▴"}</button>` : ""}
+    </div>
+    <div class="msg-toolbar">
+      <span class="metrics-span">
+        <span>◎ ${(metrics.total_tokens || metrics.completion_tokens || 0).toLocaleString()} tokens</span>
+        <span>⏱ ${metrics.elapsed_s || 0}s</span>
+        <span title="${metrics.decode_tok_per_s ? `Generation ${metrics.decode_tok_per_s} t/s · prompt ${metrics.prefill_tokens ?? "?"} tok at ${metrics.prefill_tok_per_s ?? "?"} t/s (wall-clock average ${metrics.tok_per_s || 0} t/s)` : "Wall-clock average"}">⚡ ${metrics.decode_tok_per_s || metrics.tok_per_s || 0} t/s</span>
+        ${metrics.draft_tokens ? `<span title="Speculative decoding: ${metrics.draft_accepted}/${metrics.draft_tokens} drafted tokens accepted">⇉ ${Math.round((metrics.draft_accept_rate || 0) * 100)}% drafts</span>` : ""}
+      </span>
+      <button class="tool-btn" data-act="copy" title="Copy prompt">⧉</button>
+      <button class="tool-btn" data-act="edit" title="Toggle inline prompt edit">✎</button>
+      ${isEdited ? `<button class="tool-btn btn-revert-prompt" data-act="revert" title="Revert to original LLM prompt">↺</button>` : ""}
+      <button class="tool-btn" data-act="branch" title="Branch conversation from here">⑂</button>
+      <button class="tool-btn" data-act="delete" title="Delete message" aria-label="Delete message"><svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg></button>
+      <label class="card-dur-pill${isImagePromptCard ? " hidden" : ""}" title="Custom duration in seconds (snapped to MiniMax H3 17k+5 @ 24fps)">
+        <input type="number" class="card-dur-input" data-act="dur-input" min="0.5" max="60" step="0.5" value="${escapeHtml(dur)}" />
+        <span>s</span>
+        <span class="card-dur-frames" data-dur-frames>${cardSnapped.frames}f</span>
+      </label>
+      <button class="status-pill ${activeJob ? "running" : ""}" data-act="create" data-prompt-id="${escapeHtml(activeJob?.prompt_id || "")}" title="${activeJob ? "Click to stop active generation" : (isImagePromptCard ? "Render image from this prompt" : "Render video from this prompt")}">
+        ${activeJob ? (activeJob.status === "running" ? `■ Stop (${activeJob.step || 0}/${activeJob.total_steps || state.steps})` : "■ Stop (Queued)") : "✦ Create"}
+      </button>
+      <button class="batch-pill" data-act="batch" title="Click to cycle batch count">×${batch}</button>
+    </div>
+    <div class="inline-previews" data-previews></div>
+  `;
+
+  const detailsEl = el.querySelector(".reasoning-details");
+  if (detailsEl) {
+    detailsEl.addEventListener("toggle", () => {
+      const cur = state.cardOpenOverrides.get(m.id) || {};
+      cur.reasoning = detailsEl.open;
+      state.cardOpenOverrides.set(m.id, cur);
+    });
+  }
+
+  const pbox = el.querySelector("[data-prompt-box]");
+  const togglePromptBtn = el.querySelector('[data-act="toggle-prompt"]');
+  if (togglePromptBtn) {
+    togglePromptBtn.addEventListener("click", () => {
+      const nowCollapsed = pbox.classList.toggle("is-collapsed");
+      togglePromptBtn.textContent = nowCollapsed ? "Expand prompt ▾" : "Collapse ▴";
+      const cur = state.cardOpenOverrides.get(m.id) || {};
+      cur.prompt = !nowCollapsed;
+      state.cardOpenOverrides.set(m.id, cur);
+    });
+  }
+
+  el.querySelector('[data-act="copy"]').addEventListener("click", () => {
+    navigator.clipboard?.writeText(pbox.textContent || "");
+  });
+  el.querySelector('[data-act="edit"]').addEventListener("click", async () => {
+    const editing = pbox.getAttribute("contenteditable") === "true";
+    if (!editing) {
+      pbox.classList.remove("is-collapsed");
+      if (togglePromptBtn) togglePromptBtn.textContent = "Collapse ▴";
+      pbox.setAttribute("contenteditable", "true");
+      pbox.focus();
+    } else {
+      pbox.setAttribute("contenteditable", "false");
+      const nextPrompt = pbox.textContent.trim();
+      if (!meta.original_prompt && nextPrompt !== promptBody) {
+        meta.original_prompt = promptBody;
+      }
+      meta.enhanced_prompt = nextPrompt;
+      m.h3_meta = meta;
+      await api(`/api/messages/${m.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ h3_meta: meta }),
+      });
+      renderChat();
+    }
+  });
+  const revertBtn = el.querySelector('[data-act="revert"]');
+  if (revertBtn) {
+    revertBtn.addEventListener("click", async () => {
+      if (!meta.original_prompt) return;
+      meta.enhanced_prompt = meta.original_prompt;
+      m.h3_meta = meta;
+      await api(`/api/messages/${m.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ h3_meta: meta }),
+      });
+      renderChat();
+    });
+  }
+  el.querySelector('[data-act="branch"]').addEventListener("click", async () => {
+    const conv = await api(`/api/messages/${m.id}/branch`, { method: "POST" });
+    await refreshConversations();
+    await selectConversation(conv.id);
+  });
+  el.querySelector('[data-act="delete"]').addEventListener("click", async () => {
+    if (!confirm("Delete this message? Rendered files stay in Output.")) return;
+    await api(`/api/messages/${m.id}`, { method: "DELETE" });
+    await selectConversation(state.activeConvId);
+  });
+  const cardDurInput = el.querySelector('[data-act="dur-input"]');
+  const cardFramesEl = el.querySelector("[data-dur-frames]");
+  cardDurInput.addEventListener("input", () => {
+    const parsed = parseFloat(cardDurInput.value);
+    if (!Number.isNaN(parsed) && parsed > 0) {
+      meta.duration = Math.max(0.5, Math.min(150, parsed));
+      const sn = snapH3Duration(meta.duration, state.h3SnapMode);
+      cardFramesEl.textContent = `${sn.frames}f`;
+    }
+  });
+  cardDurInput.addEventListener("change", async () => {
+    const parsed = parseFloat(cardDurInput.value);
+    if (!Number.isNaN(parsed) && parsed > 0) {
+      meta.duration = Math.max(0.5, Math.min(150, parsed));
+      await api(`/api/messages/${m.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ h3_meta: meta }),
+      }).catch(() => {});
+    }
+  });
+  el.querySelector('[data-act="batch"]').addEventListener("click", () => {
+    const next = (batch % 3) + 1;
+    state.batchByMsg.set(m.id, next);
+    renderChat();
+  });
+  el.querySelector('[data-act="create"]').addEventListener("click", async () => {
+    if (activeJob) {
+      await cancelActiveGeneration("render");
+      return;
+    }
+    const isImageMod = state.activeModality === "image";
+    const curStack = getCurrentActiveStack();
+    const activeAdapter = isImageMod ? getActiveImageAdapter() : "minimax_h3";
+    const cardAtts = (m.attachments && m.attachments.length)
+      ? m.attachments
+      : ((mode !== "T2VA" && mode !== "KREA2_T2I" && mode !== "H3_IMG_T2I") ? state.attachments : []);
+    const durVal = parseFloat(cardDurInput.value) || Number(meta.duration || dur);
+    await triggerGenerate({
+      modality: state.activeModality,
+      adapter: activeAdapter,
+      stack_id: curStack?.id || (isImageMod ? state.activeImageStackId : state.activeVideoStackId),
+      prompt: pbox.textContent.trim(),
+      mode: mapModeToActiveStack(meta.mode || mode, cardAtts),
+      edit_profile: isImageMod && activeAdapter === "krea2_turbo_kredit"
+        ? (meta.edit_profile && meta.edit_profile !== "none" ? meta.edit_profile : state.krea2.edit_profile)
+        : undefined,
+      duration: durVal,
+      aspect_ratio: state.aspectRatio,
+      message_id: m.id,
+      attachment_ids: cardAtts.map((a) => a.id),
+      batch_count: state.batchByMsg.get(m.id) || 1,
+      ...subjectsForRender(meta),
+    });
+  });
+  return { el, msgJobs };
+}
+
+function previewCardsFor(msgJobs) {
+  return msgJobs.flatMap((j) => (j.status === "done" && (j.outputs || []).length > 1
+    ? j.outputs.map((out) => createPreviewCardEl(j, out))
+    : [createPreviewCardEl(j)]));
+}
+
+const videoOutputOf = (job) => (job?.outputs || []).find((o) => /\.(mp4|webm|mkv|mov)$/i.test(o.rel_path || ""));
+
+// Newest finished clip of each written item, in sequence order (items without one are skipped).
+function sequenceClipPaths(assistants) {
+  return assistants.map((m) => {
+    const done = state.jobs.filter((j) => j.message_id === m.id && j.status === "done" && videoOutputOf(j));
+    done.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+    return videoOutputOf(done[0])?.rel_path;
+  }).filter(Boolean);
+}
+
+// Join a video sequence's clips into one MP4 and keep it on the run's last prompt (h3_meta.sequence_cut).
+async function joinSequenceClips(relPaths, assistant) {
+  const data = await api("/api/media/concat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clips: relPaths.map((rel_path) => ({ rel_path })), name: "sequence" }),
+  });
+  const shown = state.messages.find((m) => m.id === assistant.id);
+  const msg = shown || assistant;
+  // PATCH replaces h3_meta whole: without the prompt's own meta in hand, writing would wipe it.
+  if (msg.h3_meta && typeof msg.h3_meta === "object") {
+    msg.h3_meta = { ...msg.h3_meta, sequence_cut: data.output };
+    await api(`/api/messages/${msg.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ h3_meta: msg.h3_meta }),
+    });
+  }
+  if (shown) renderChat();
+  return data.output;
+}
+
+// A sequence run as one turn: the request once, a contact sheet of every render in order (plus the
+// joined cut for video), and the per-item prompt cards folded underneath.
+function renderSequenceRun(run, lastAssistantId) {
+  const userEl = renderUserMessageEl(run.items[0].user, run.request);
+  userEl.insertAdjacentHTML("beforeend", `<div class="seq-user-tag">${run.total}-${escapeHtml(run.noun)} sequence</div>`);
+  const written = run.items.filter((it) => it.assistant);
+  if (!written.length) return [userEl];
+
+  const lastAssistant = written[written.length - 1].assistant;
+  const lastMeta = lastAssistant.h3_meta || {};
+  const isVideo = run.noun === "clip";
+  const clipPaths = isVideo ? sequenceClipPaths(written.map((it) => it.assistant)) : [];
+  const cut = lastMeta.sequence_cut;
+  const key = `seq:${run.items[0].user.id}`;
+  const turn = document.createElement("div");
+  turn.className = "msg-assistant seq-turn";
+  turn.innerHTML = `
+    <div class="h3-header-badges">
+      <span class="h3-badge h3-badge-mode">${escapeHtml(lastMeta.mode || state.mode)}</span>
+      <span class="h3-badge">${escapeHtml(lastMeta.aspect_ratio || state.aspectRatio)}</span>
+      ${written.length < run.total ? `<span class="h3-badge">${written.length} of ${run.total} written</span>` : ""}
+      ${clipPaths.length >= 2 ? `<button type="button" class="mini-action seq-join" title="Join the finished clips, in order, into one video">${cut ? "Join again" : "Join clips"}</button>` : ""}
+    </div>
+    ${cut ? `
+      <figure class="seq-cut">
+        <video src="${escapeHtml(cut.url)}" controls preload="metadata" playsinline></video>
+        <figcaption>
+          <span>Full sequence</span>
+          <button type="button" class="preview-mini-ico seq-cut-timeline" title="Add to timeline" aria-label="Add to timeline">${SVG_ADD_TO_TIMELINE}</button>
+          <a class="preview-mini-ico" href="${escapeHtml(cut.url)}" download="${escapeHtml(cut.filename)}" title="Download" aria-label="Download">⬇</a>
+        </figcaption>
+      </figure>` : ""}
+    <div class="seq-sheet"></div>
+    <details class="seq-prompts"${state.cardOpenOverrides.get(key)?.prompts ? " open" : ""}>
+      <summary>${written.length === 1 ? "1 prompt" : `${written.length} prompts`}</summary>
+      <div class="seq-prompt-list"></div>
+    </details>
+  `;
+  const sheet = turn.querySelector(".seq-sheet");
+  const list = turn.querySelector(".seq-prompt-list");
+  const details = turn.querySelector(".seq-prompts");
+  details.addEventListener("toggle", () => state.cardOpenOverrides.set(key, { prompts: details.open }));
+  for (const it of written) {
+    const { el, msgJobs } = renderAssistantEl(it.assistant, lastAssistantId);
+    list.appendChild(el);
+    const meta = it.assistant.h3_meta || {};
+    const tile = document.createElement("figure");
+    tile.className = "seq-tile";
+    tile.innerHTML = `
+      <div class="seq-tile-media"></div>
+      <figcaption>
+        <span class="seq-tile-num">${it.index}</span>
+        <button type="button" class="seq-tile-text" title="Show this prompt">${escapeHtml(meta.enhanced_prompt || it.assistant.content || "")}</button>
+      </figcaption>`;
+    const media = tile.querySelector(".seq-tile-media");
+    const cards = previewCardsFor(msgJobs);
+    if (cards.length) {
+      media.append(...cards);
+    } else if (state.sequenceRun) {
+      // Mid-run: images render once every prompt is written, so a manual Create here would swap the GPU early.
+      media.innerHTML = `<div class="seq-tile-empty"><span>Renders after writing</span></div>`;
+    } else {
+      media.innerHTML = `<div class="seq-tile-empty"><span>Not rendered</span><button type="button" class="mini-action">✦ Create</button></div>`;
+      media.querySelector("button").addEventListener("click", () => el.querySelector('[data-act="create"]').click());
+    }
+    tile.querySelector(".seq-tile-text").addEventListener("click", () => {
+      details.open = true;
+      el.scrollIntoView({ block: "center" });
+    });
+    sheet.appendChild(tile);
+  }
+  turn.querySelector(".seq-cut-timeline")?.addEventListener("click", () => timeline.add(cut));
+  const joinBtn = turn.querySelector(".seq-join");
+  joinBtn?.addEventListener("click", async () => {
+    joinBtn.disabled = true;
+    joinBtn.textContent = "Joining…";
+    try {
+      await joinSequenceClips(clipPaths, lastAssistant);
+    } catch (err) {
+      toast(`Could not join the clips: ${err.message || err}`, { tone: "error" });
+      joinBtn.disabled = false;
+      joinBtn.textContent = cut ? "Join again" : "Join clips";
+    }
+  });
+  return [userEl, turn];
+}
+
 function renderChat() {
   const thread = $("chat-thread");
   thread.innerHTML = "";
   if (!state.messages.length) {
-    thread.innerHTML = `
-      <div class="empty-state">
-        <div class="empty-title">keystone</div>
-        <div class="empty-sub">llama.cpp ⇄ Berth GPU Broker ⇄ Bundled ComfyUI (Keystone Nodes)</div>
-        <div class="empty-hint">
-          Attach images, videos, or audio via <b>Media</b> (or drop / paste below). Your active LLM analyzes them in <b>thinking</b> as <code>&lt;Picture i&gt;</code> / <code>&lt;Video k&gt;</code> and crafts MiniMax H3 prompts across multi-turn chat.
-        </div>
-      </div>
-    `;
+    renderEmptyChat(thread);
     return;
   }
 
   const lastAssistant = [...state.messages].reverse().find((m) => m.role === "assistant");
   const lastAssistantId = lastAssistant ? lastAssistant.id : null;
 
-  for (const m of state.messages) {
-    if (m.role === "user") {
-      const el = document.createElement("div");
-      el.className = "msg-user";
-      if (m.attachments && m.attachments.length) {
-        const attWrap = document.createElement("div");
-        attWrap.className = "msg-attachments";
-        let p = 0;
-        let v = 0;
-        let au = 0;
-        for (const a of m.attachments) {
-          const tag = a.kind === "video" ? `<Video ${++v}>` : (a.kind === "audio" ? `<Audio ${++au}>` : `<Picture ${++p}>`);
-          const chip = document.createElement("div");
-          chip.className = "att-chip";
-          const isVisual = a.kind !== "audio";
-          const isSynced = !!(state.syncedAspectRef && state.syncedAspectRef.attId === a.id);
-          chip.innerHTML = `
-            ${isVisual ? `<img src="${escapeHtml(a.thumb_url || `/api/media/${a.id}/thumb`)}" alt="" />` : "<span>♪</span>"}
-            <span class="att-tag">${escapeHtml(tag)}</span>
-            <span>${escapeHtml(a.filename)}</span>
-            ${isVisual ? `<button type="button" class="composer-att-sync${isSynced ? " active" : ""}" title="${isSynced ? "Aspect ratio synced to this reference" : "Sync output aspect ratio to this reference"}">${SVG_SYNC_AR}</button>` : ""}
-            <button class="att-pin-btn inline-ico-btn" title="Pin this reference back into the active tray">${SVG_PLUS}Pin</button>
-          `;
-          const syncBtn = chip.querySelector(".composer-att-sync");
-          const imgThumb = chip.querySelector("img");
-          if (syncBtn) syncBtn.addEventListener("click", () => syncAspectToAttachment(a, imgThumb));
-          chip.querySelector(".att-pin-btn").addEventListener("click", () => pinAttachmentToTray(a));
-          attWrap.appendChild(chip);
-        }
-        el.appendChild(attWrap);
-      }
-      const txt = document.createElement("div");
-      txt.textContent = m.content || "(Reference media attached)";
-      el.appendChild(txt);
-      const subjHtml = messageSubjectsHtml(m.h3_meta);
-      if (subjHtml) el.insertAdjacentHTML("beforeend", subjHtml);
-      thread.appendChild(el);
+  for (const item of groupSequenceTurns(state.messages)) {
+    if (item.run) {
+      thread.append(...renderSequenceRun(item, lastAssistantId));
       continue;
     }
-
-    const meta = m.h3_meta || {};
-    const metrics = m.metrics || {};
-    const mode = meta.mode || state.mode;
-    const isImagePromptCard = meta.modality === "image"
-      || String(mode || "").toUpperCase().startsWith("KREA2")
-      || String(mode || "").toUpperCase().startsWith("H3_IMG");
-    const dur = meta.duration || state.duration;
-    const ar = meta.aspect_ratio || state.aspectRatio;
-    const promptBody = meta.enhanced_prompt || m.content || "";
-    const isEdited = !!(meta.original_prompt && meta.original_prompt !== promptBody);
-    const batch = state.batchByMsg.get(m.id) || 1;
-    const msgJobs = state.jobs
-      .filter((j) => j.message_id === m.id)
-      .sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
-    const activeJob = msgJobs.find((j) => j.status === "running" || j.status === "queued");
-
-    const override = state.cardOpenOverrides.get(m.id) || {};
-    const reasoningOpen = override.reasoning !== undefined
-      ? !!override.reasoning
-      : (state.chatDisplayMode === "open");
-    const isLatestAssistant = m.id === lastAssistantId;
-    const isLongPrompt = promptBody.length > 360 || promptBody.split("\n").length > 6;
-    const defaultPromptCollapsed = state.chatDisplayMode === "collapsed"
-      || (state.chatDisplayMode === "auto" && !isLatestAssistant && isLongPrompt);
-    const promptCollapsed = override.prompt !== undefined
-      ? !override.prompt
-      : defaultPromptCollapsed;
-    const showPromptToggle = isLongPrompt || state.chatDisplayMode === "collapsed" || promptCollapsed;
-
-    const cardSnapped = snapH3Duration(dur, state.h3SnapMode);
-    const secondBadge = isImagePromptCard
-      ? (meta.edit_profile && meta.edit_profile !== "none" ? `<span class="h3-badge">${escapeHtml(meta.edit_profile)}</span>` : "")
-      : `<span class="h3-badge">${escapeHtml(dur)}s · ${cardSnapped.frames}f</span>`;
-    const el = document.createElement("div");
-    el.className = "msg-assistant";
-    el.dataset.messageId = m.id;
-    el.innerHTML = `
-      ${
-        m.reasoning
-          ? `<details class="reasoning-details"${reasoningOpen ? " open" : ""}><summary>💡 Reasoning <span class="reasoning-char-tag">${escapeHtml(formatCharCount(m.reasoning.length))}</span></summary><div class="reasoning-body">${escapeHtml(m.reasoning)}</div></details>`
-          : ""
-      }
-      <div class="h3-header-badges">
-        <span class="h3-badge h3-badge-mode">${escapeHtml(mode)}</span>
-        ${secondBadge}
-        <span class="h3-badge">${escapeHtml(ar)}</span>
-        ${m.attachments?.length ? `<span class="h3-badge">${m.attachments.length} ref(s)</span>` : ""}
-        ${isEdited ? `<span class="edited-badge">Edited</span>` : ""}
-      </div>
-      ${isImagePromptCard ? "" : messageSubjectsHtml(meta, { reply: true })}
-      <div class="prompt-wrap">
-        <div class="prompt-box${promptCollapsed ? " is-collapsed" : ""}" data-prompt-box>${escapeHtml(promptBody)}</div>
-        ${showPromptToggle ? `<button type="button" class="prompt-collapse-btn" data-act="toggle-prompt">${promptCollapsed ? "Expand prompt ▾" : "Collapse ▴"}</button>` : ""}
-      </div>
-      <div class="msg-toolbar">
-        <span class="metrics-span">
-          <span>◎ ${(metrics.total_tokens || metrics.completion_tokens || 0).toLocaleString()} tokens</span>
-          <span>⏱ ${metrics.elapsed_s || 0}s</span>
-          <span title="${metrics.decode_tok_per_s ? `Generation ${metrics.decode_tok_per_s} t/s · prompt ${metrics.prefill_tokens ?? "?"} tok at ${metrics.prefill_tok_per_s ?? "?"} t/s (wall-clock average ${metrics.tok_per_s || 0} t/s)` : "Wall-clock average"}">⚡ ${metrics.decode_tok_per_s || metrics.tok_per_s || 0} t/s</span>
-          ${metrics.draft_tokens ? `<span title="Speculative decoding: ${metrics.draft_accepted}/${metrics.draft_tokens} drafted tokens accepted">⇉ ${Math.round((metrics.draft_accept_rate || 0) * 100)}% drafts</span>` : ""}
-        </span>
-        <button class="tool-btn" data-act="copy" title="Copy prompt">⧉</button>
-        <button class="tool-btn" data-act="edit" title="Toggle inline prompt edit">✎</button>
-        ${isEdited ? `<button class="tool-btn btn-revert-prompt" data-act="revert" title="Revert to original LLM prompt">↺</button>` : ""}
-        <button class="tool-btn" data-act="branch" title="Branch conversation from here">⑂</button>
-        <button class="tool-btn" data-act="delete" title="Delete message">🗑</button>
-        <label class="card-dur-pill${isImagePromptCard ? " hidden" : ""}" title="Custom duration in seconds (snapped to MiniMax H3 17k+5 @ 24fps)">
-          <input type="number" class="card-dur-input" data-act="dur-input" min="0.5" max="60" step="0.5" value="${escapeHtml(dur)}" />
-          <span>s</span>
-          <span class="card-dur-frames" data-dur-frames>${cardSnapped.frames}f</span>
-        </label>
-        <button class="status-pill ${activeJob ? "running" : ""}" data-act="create" data-prompt-id="${escapeHtml(activeJob?.prompt_id || "")}" title="${activeJob ? "Click to stop active generation" : (isImagePromptCard ? "Render image from this prompt" : "Render video from this prompt")}">
-          ${activeJob ? (activeJob.status === "running" ? `■ Stop (${activeJob.step || 0}/${activeJob.total_steps || state.steps})` : "■ Stop (Queued)") : "✦ Create"}
-        </button>
-        <button class="batch-pill" data-act="batch" title="Click to cycle batch count">×${batch}</button>
-      </div>
-      <div class="inline-previews" data-previews></div>
-    `;
-
-    const detailsEl = el.querySelector(".reasoning-details");
-    if (detailsEl) {
-      detailsEl.addEventListener("toggle", () => {
-        const cur = state.cardOpenOverrides.get(m.id) || {};
-        cur.reasoning = detailsEl.open;
-        state.cardOpenOverrides.set(m.id, cur);
-      });
+    if (item.role === "user") {
+      thread.appendChild(renderUserMessageEl(item));
+      continue;
     }
-
-    const pbox = el.querySelector("[data-prompt-box]");
-    const togglePromptBtn = el.querySelector('[data-act="toggle-prompt"]');
-    if (togglePromptBtn) {
-      togglePromptBtn.addEventListener("click", () => {
-        const nowCollapsed = pbox.classList.toggle("is-collapsed");
-        togglePromptBtn.textContent = nowCollapsed ? "Expand prompt ▾" : "Collapse ▴";
-        const cur = state.cardOpenOverrides.get(m.id) || {};
-        cur.prompt = !nowCollapsed;
-        state.cardOpenOverrides.set(m.id, cur);
-      });
-    }
-
-    el.querySelector('[data-act="copy"]').addEventListener("click", () => {
-      navigator.clipboard?.writeText(pbox.textContent || "");
-    });
-    el.querySelector('[data-act="edit"]').addEventListener("click", async () => {
-      const editing = pbox.getAttribute("contenteditable") === "true";
-      if (!editing) {
-        pbox.classList.remove("is-collapsed");
-        if (togglePromptBtn) togglePromptBtn.textContent = "Collapse ▴";
-        pbox.setAttribute("contenteditable", "true");
-        pbox.focus();
-      } else {
-        pbox.setAttribute("contenteditable", "false");
-        const nextPrompt = pbox.textContent.trim();
-        if (!meta.original_prompt && nextPrompt !== promptBody) {
-          meta.original_prompt = promptBody;
-        }
-        meta.enhanced_prompt = nextPrompt;
-        m.h3_meta = meta;
-        await api(`/api/messages/${m.id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ h3_meta: meta }),
-        });
-        renderChat();
-      }
-    });
-    const revertBtn = el.querySelector('[data-act="revert"]');
-    if (revertBtn) {
-      revertBtn.addEventListener("click", async () => {
-        if (!meta.original_prompt) return;
-        meta.enhanced_prompt = meta.original_prompt;
-        m.h3_meta = meta;
-        await api(`/api/messages/${m.id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ h3_meta: meta }),
-        });
-        renderChat();
-      });
-    }
-    el.querySelector('[data-act="branch"]').addEventListener("click", async () => {
-      const conv = await api(`/api/messages/${m.id}/branch`, { method: "POST" });
-      await refreshConversations();
-      await selectConversation(conv.id);
-    });
-    el.querySelector('[data-act="delete"]').addEventListener("click", async () => {
-      await api(`/api/messages/${m.id}`, { method: "DELETE" });
-      await selectConversation(state.activeConvId);
-    });
-    const cardDurInput = el.querySelector('[data-act="dur-input"]');
-    const cardFramesEl = el.querySelector("[data-dur-frames]");
-    cardDurInput.addEventListener("input", () => {
-      const parsed = parseFloat(cardDurInput.value);
-      if (!Number.isNaN(parsed) && parsed > 0) {
-        meta.duration = Math.max(0.5, Math.min(150, parsed));
-        const sn = snapH3Duration(meta.duration, state.h3SnapMode);
-        cardFramesEl.textContent = `${sn.frames}f`;
-      }
-    });
-    cardDurInput.addEventListener("change", async () => {
-      const parsed = parseFloat(cardDurInput.value);
-      if (!Number.isNaN(parsed) && parsed > 0) {
-        meta.duration = Math.max(0.5, Math.min(150, parsed));
-        await api(`/api/messages/${m.id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ h3_meta: meta }),
-        }).catch(() => {});
-      }
-    });
-    el.querySelector('[data-act="batch"]').addEventListener("click", () => {
-      const next = (batch % 3) + 1;
-      state.batchByMsg.set(m.id, next);
-      renderChat();
-    });
-    el.querySelector('[data-act="create"]').addEventListener("click", async () => {
-      if (activeJob) {
-        await cancelActiveGeneration("render");
-        return;
-      }
-      const isImageMod = state.activeModality === "image";
-      const curStack = getCurrentActiveStack();
-      const activeAdapter = isImageMod ? getActiveImageAdapter() : "minimax_h3";
-      const cardAtts = (m.attachments && m.attachments.length)
-        ? m.attachments
-        : ((mode !== "T2VA" && mode !== "KREA2_T2I" && mode !== "H3_IMG_T2I") ? state.attachments : []);
-      const durVal = parseFloat(cardDurInput.value) || Number(meta.duration || dur);
-      await triggerGenerate({
-        modality: state.activeModality,
-        adapter: activeAdapter,
-        stack_id: curStack?.id || (isImageMod ? state.activeImageStackId : state.activeVideoStackId),
-        prompt: pbox.textContent.trim(),
-        mode: mapModeToActiveStack(meta.mode || mode, cardAtts),
-        edit_profile: isImageMod && activeAdapter === "krea2_turbo_kredit"
-          ? (meta.edit_profile && meta.edit_profile !== "none" ? meta.edit_profile : state.krea2.edit_profile)
-          : undefined,
-        duration: durVal,
-        aspect_ratio: state.aspectRatio,
-        message_id: m.id,
-        attachment_ids: cardAtts.map((a) => a.id),
-        batch_count: state.batchByMsg.get(m.id) || 1,
-        ...subjectsForRender(meta),
-      });
-    });
-
-    const prevHost = el.querySelector("[data-previews]");
-    for (const j of msgJobs) {
-      if (j.status === "done" && (j.outputs || []).length > 1) {
-        for (const out of j.outputs) {
-          prevHost.appendChild(createPreviewCardEl(j, out));
-        }
-      } else {
-        prevHost.appendChild(createPreviewCardEl(j));
-      }
-    }
+    const { el, msgJobs } = renderAssistantEl(item, lastAssistantId);
+    el.querySelector("[data-previews]").append(...previewCardsFor(msgJobs));
     thread.appendChild(el);
   }
 
@@ -3948,28 +4165,126 @@ function composerSubmit(autoGenerate) {
   return sendChatMessage({ autoGenerate });
 }
 
-// Smart sequence: one writer turn per item (each sees the earlier ones in history), then every
-// render at once, so the GPU swaps LLM -> diffusion once instead of once per item.
+// Writer contract per preset slot: [default, Sequence contract]. The Sequence toggle swaps every
+// slot to its sequence contract and gives the previous ones back when turned off.
+const SEQUENCE_CONTRACTS = {
+  video: ["auto_official", "video_sequence"],
+  krea2: ["krea2_auto", "krea2_sequence"],
+  h3_image: ["h3_img_auto", "h3_img_sequence"],
+  moss_image: ["moss_auto", "moss_sequence"],
+};
+
+function setSequenceMode(on) {
+  const prev = state.presetsBeforeSequence || {};
+  for (const [slot, [auto, seq]] of Object.entries(SEQUENCE_CONTRACTS)) {
+    const cur = slot === "video" ? state.promptPreset : state[slot].prompt_preset;
+    if (on && cur !== seq) prev[slot] = cur;
+    if (!on && cur !== seq) continue; // a slot already moved off its sequence contract keeps that pick
+    const next = on ? seq : (prev[slot] || auto);
+    if (slot === "video") state.promptPreset = next;
+    else state[slot].prompt_preset = next;
+  }
+  state.presetsBeforeSequence = prev;
+  syncModalityUI(); // re-derives the toggle from the contract now shown
+  $("preset-select").dispatchEvent(new Event("change")); // persist + tag the conversation, as a pick would
+}
+
+// The Sequence toggle mirrors the active writer's contract, so a saved or hand-picked
+// Sequence contract lights it and any other contract turns it off.
+function syncSequenceToggle() {
+  const shown = $("preset-select")?.value;
+  state.sequenceMode = Object.values(SEQUENCE_CONTRACTS).some(([, seq]) => seq === shown);
+  $("btn-sequence")?.setAttribute("aria-pressed", String(state.sequenceMode));
+}
+
+// Wait for a render to finish: the finished job, or null if it failed, was cancelled or the run stopped.
+async function waitForJob(job, run) {
+  if (!job?.id) return null;
+  let cur = job;
+  while (!["done", "error", "cancelled"].includes(cur.status)) {
+    if (run.stopped) return null;
+    await new Promise((r) => setTimeout(r, 1000));
+    cur = state.jobs.find((j) => j.id === job.id) || cur;
+  }
+  return cur.status === "done" ? cur : null;
+}
+
+// Wait for a clip's render, then extract its last frame as an image attachment (null if it failed or
+// the sequence was stopped).
+async function lastFrameOf(job, run) {
+  const out = videoOutputOf(await waitForJob(job, run));
+  if (!out) return null;
+  try {
+    const data = await api("/api/media/last-frame", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rel_path: out.rel_path }),
+    });
+    return data.attachment || null;
+  } catch (err) {
+    toast(`Video sequence stopped: could not grab the last frame (${err.message || err}).`, { tone: "error" });
+    return null;
+  }
+}
+
+// Smart sequence: one writer turn per item, each seeing the earlier ones in history.
+// Images: every prompt first, then every render, so the GPU swaps LLM -> diffusion once.
+// Video + Create: each clip renders before the next is written, the next opens on its last frame, and
+// once the last clip is done they are joined into one video.
 async function sendSequence(text, autoGenerate) {
   const total = parseSequenceCount(text);
   if (!total) {
-    alert(`Sequence is on: say how many in the prompt, e.g. "10 images of a photoshoot…" (2–${SEQUENCE_MAX}).`);
+    toast(`Sequence is on: say how many in the prompt, e.g. "10 images of a photoshoot…" (2–${SEQUENCE_MAX}).`);
     return;
   }
   const run = (state.sequenceRun = { stopped: false });
+  const chain = autoGenerate && state.activeModality === "video";
+  const baseAtts = state.attachments.slice();
+  const baseMode = state.mode;
+  // Reference media and subjects stay on every clip; first/last-frame anchors give way to the new frame.
+  const keepRefs = normalizeVideoMode(baseMode, baseAtts.length > 0) === "REF2VA" || state.subjectIds.length > 0;
   const turns = [];
+  let frame = null;
+  let lastClipJob = null;
+  let swapped = false;
   try {
     for (let index = 1; index <= total && !run.stopped; index++) {
-      const turn = await sendChatMessage({ text, sequence: { index, total } });
+      if (frame) {
+        state.attachments = keepRefs ? [...baseAtts, frame] : [frame];
+        state.mode = keepRefs ? "REF2VA" : "I2VA";
+        swapped = true;
+        renderAttachments();
+      }
+      const turn = await sendChatMessage({ text, sequence: { index, total, continues: !!frame } });
       if (!turn) break;
       turns.push(turn);
+      if (!chain) continue;
+      const jobs = await generateFromTurn(turn);
+      lastClipJob = jobs?.[0];
+      if (index === total) break;
+      frame = await lastFrameOf(lastClipJob, run);
+      if (!frame) break;
+    }
+    if (chain && turns.length === total && await waitForJob(lastClipJob, run)) {
+      const paths = sequenceClipPaths(turns.map((t) => t.message));
+      if (paths.length === total) {
+        await joinSequenceClips(paths, turns[total - 1].message)
+          .catch((err) => toast(`The clips rendered, but joining them failed: ${err.message || err}`, { tone: "error" }));
+      }
     }
   } finally {
     state.sequenceRun = null;
     setChatStreamingUI(state.chatStreaming);
+    if (!state.chatStreaming && state.messages.length) renderChat(); // placeholders drop their mid-run wording
+    if (swapped) {
+      state.attachments = baseAtts;
+      state.mode = baseMode;
+      renderAttachments();
+      await syncConversationMeta({ ref_attachments: baseAtts, h3_mode: baseMode });
+    }
   }
-  // A stopped or failed sequence renders nothing; its written turns keep their own render buttons.
-  if (autoGenerate && turns.length === total) {
+  // A stopped or failed image sequence renders nothing; its written turns keep their own render buttons.
+  if (autoGenerate && !chain && turns.length === total) {
     for (const turn of turns) await generateFromTurn(turn);
   }
 }
@@ -4041,7 +4356,7 @@ async function sendChatMessage({ autoGenerate = false, text: sequenceText, seque
   userEl.textContent = text || (state.attachments.length
     ? `(Analyze ${state.attachments.length} reference file(s))`
     : `(Analyze ${pickedSubjects.length} saved subject(s))`);
-  thread.appendChild(userEl);
+  if (!(sequence?.index > 1)) thread.appendChild(userEl); // a run shows its request once
 
   const liveEl = document.createElement("div");
   liveEl.className = "msg-assistant is-streaming";
@@ -4050,6 +4365,7 @@ async function sendChatMessage({ autoGenerate = false, text: sequenceText, seque
     <div class="stream-header">
       <div class="stream-header-left">
         <span class="stream-pulse-dot" data-stream-dot></span>
+        ${sequence ? `<span class="h3-badge">${sequence.index} of ${sequence.total}</span>` : ""}
         <strong data-stream-phase>Connecting…</strong>
         <span class="muted" data-stream-status>Starting LLM stream...</span>
       </div>
@@ -4127,7 +4443,7 @@ async function sendChatMessage({ autoGenerate = false, text: sequenceText, seque
         try { ev = JSON.parse(bodyStr); } catch { continue; }
         if (ev.type === "user_message") {
           state.activeConvId = ev.conversation_id;
-          userEl.textContent = ev.message?.content || userEl.textContent;
+          if (!sequence) userEl.textContent = ev.message?.content || userEl.textContent; // keep a run's request untagged
           // Keep state.attachments pinned in the Reference Media Tray across turns!
           // Subjects (picked + @mentioned) stay with the conversation the same way.
           if (!isImageMod) setSubjectIds(ev.message?.h3_meta?.subject_ids || [], { persist: false });
@@ -4171,7 +4487,7 @@ async function sendChatMessage({ autoGenerate = false, text: sequenceText, seque
           streamCancelled = true;
           phaseEl.textContent = "Stopped";
           statusEl.textContent = "Stopped by user";
-          statusEl.style.color = "#cbd5e1";
+          statusEl.style.color = "var(--text-dim)";
           contentEl.classList.remove("hidden");
           if (!contentEl.textContent.trim()) {
             contentEl.textContent = "(Generation stopped before completion)";
@@ -4180,10 +4496,10 @@ async function sendChatMessage({ autoGenerate = false, text: sequenceText, seque
           streamError = ev.error || "Unknown LLM error";
           phaseEl.textContent = "Error";
           statusEl.textContent = `Error: ${streamError}`;
-          statusEl.style.color = "#fca5a5";
+          statusEl.style.color = "var(--red-text)";
           contentEl.classList.remove("hidden");
           contentEl.textContent = `Chat error: ${streamError}`;
-          contentEl.style.borderColor = "rgba(239, 68, 68, 0.7)";
+          contentEl.style.borderColor = "var(--red-border)";
         } else if (ev.type === "assistant_message") {
           assistantEvent = ev;
           phaseEl.textContent = "Done";
@@ -4199,7 +4515,7 @@ async function sendChatMessage({ autoGenerate = false, text: sequenceText, seque
       streamCancelled = true;
       phaseEl.textContent = "Stopped";
       statusEl.textContent = "Stopped by user";
-      statusEl.style.color = "#cbd5e1";
+      statusEl.style.color = "var(--text-dim)";
       contentEl.classList.remove("hidden");
       if (!contentEl.textContent.trim()) {
         contentEl.textContent = "(Generation stopped before completion)";
@@ -4208,10 +4524,10 @@ async function sendChatMessage({ autoGenerate = false, text: sequenceText, seque
       streamError = err.message || String(err);
       phaseEl.textContent = "Error";
       statusEl.textContent = `Error: ${streamError}`;
-      statusEl.style.color = "#fca5a5";
+      statusEl.style.color = "var(--red-text)";
       contentEl.classList.remove("hidden");
       contentEl.textContent = `Chat error: ${streamError}`;
-      contentEl.style.borderColor = "rgba(239, 68, 68, 0.7)";
+      contentEl.style.borderColor = "var(--red-border)";
     }
   } finally {
     clearInterval(tickTimer);
@@ -4310,7 +4626,7 @@ function buildWorkflowRequestBody(overrides = {}) {
         clip_name: comps.clip || "",
         clip_device: loader.clip_device || "default",
         vae_name: comps.vae || "",
-        loras: getActiveLoras(),
+        loras: getActiveLoras(stack),
         lora_quantized_layers: state.loraQuantizedLayers,
         attachment_ids: overrides.attachment_ids ?? state.attachments.map((x) => x.id),
       };
@@ -4318,7 +4634,7 @@ function buildWorkflowRequestBody(overrides = {}) {
 
     if (activeAdapter === "minimax_h3_image") {
       const h3im = state.h3_image;
-      const imgLoras = getActiveLoras();
+      const imgLoras = getActiveLoras(stack);
       return {
         modality: "image",
         adapter: "minimax_h3_image",
@@ -4358,7 +4674,7 @@ function buildWorkflowRequestBody(overrides = {}) {
       : (state.krea2.ref_boost !== undefined && state.krea2.ref_boost !== null
         ? Number(state.krea2.ref_boost)
         : getKrea2ProfileDefaultBoost(effProfile, imgCount));
-    const k2Loras = getActiveLoras();
+    const k2Loras = getActiveLoras(stack);
     return {
       modality: "image",
       adapter: "krea2_turbo_kredit",
@@ -4461,7 +4777,7 @@ function buildWorkflowRequestBody(overrides = {}) {
     seed: overrides.seed !== undefined ? overrides.seed : state.seed,
     sampler_name: state.samplerName,
     scheduler: state.scheduler,
-    loras: Array.isArray(state.loras) ? state.loras : [],
+    loras: getActiveLoras(vStack),
     lora_quantized_layers: state.loraQuantizedLayers,
     attachment_ids: vidAttIds,
     attachment_trims: overrides.attachment_trims ?? Object.fromEntries(
@@ -4610,7 +4926,7 @@ function showMissingLoraBanner(missingInfo, overrides = {}, opts = {}) {
       if (btn) btn.textContent = "Downloading in background…";
     } catch (err) {
       state.pendingMissingLoraAction = null;
-      alert(`Failed to start LoRA download: ${err.message || err}`);
+      toast(`Failed to start LoRA download: ${err.message || err}`, { tone: "error" });
       if (btn) {
         btn.disabled = false;
         btn.textContent = "Download from Hugging Face & Run";
@@ -4623,7 +4939,7 @@ async function triggerGenerate(overrides = {}) {
   const isDirectComposer = !overrides.message_id;
   const body = buildWorkflowRequestBody(overrides);
   if (!body.prompt) {
-    alert("Enter or enhance a prompt first.");
+    toast("Enter or enhance a prompt first.");
     return;
   }
   const snapOverrides = _snapshotPendingOverrides(overrides, body);
@@ -4672,12 +4988,13 @@ async function triggerGenerate(overrides = {}) {
     await refreshConversations();
     await selectConversation(state.activeConvId);
     renderQueueDrawer();
+    return data.jobs || [];
   } catch (err) {
     if (err?.status === 409 && err?.data?.code === "missing_edit_lora") {
       showMissingLoraBanner(err.data.missing_lora, snapOverrides);
       return;
     }
-    alert(`Render submit failed: ${err.message || err}`);
+    toast(`Render submit failed: ${err.message || err}`, { tone: "error" });
   }
 }
 
@@ -4760,6 +5077,9 @@ function remixFromMeta(jobOrMeta) {
     if (matchStack) state.activeImageStackId = matchStack.id;
   }
   applyRemixToState(remix, state);
+  getActiveLoras().splice(0, Infinity, ...remix.loras.map((r) => ({ ...r })));
+  saveStackLoras();
+  renderLoraRows();
   const input = $("composer-input");
   if (input) {
     input.value = remix.prompt;
@@ -4802,7 +5122,7 @@ function renderQueueDrawer() {
       </div>
       <div class="muted">${escapeHtml(shortModelName(j.meta?.unet || ""))} · ${escapeHtml(j.attention_preset || "")}</div>
       <div class="muted">Step ${j.step || 0}/${j.total_steps || "?"}${!isImg ? ` · Cache: ${escapeHtml(j.cache_preset || "off")}` : ""}${loraCount ? ` · ${loraCount} LoRA(s)` : ""}</div>
-      ${j.error ? `<div style="color:#fca5a5;font-size:11px;word-break:break-word;">${escapeHtml(j.error)}</div>` : ""}
+      ${j.error ? `<div style="color:var(--red-text);font-size:11px;word-break:break-word;">${escapeHtml(j.error)}</div>` : ""}
     `;
     if (hasRemix) {
       el.querySelector(".btn-job-remix")?.addEventListener("click", () => remixFromMeta(j));
@@ -4816,6 +5136,10 @@ async function renderOutputs() {
   const grid = $("output-grid");
   grid.innerHTML = "";
   const rawOutputs = data.outputs || [];
+  if (!rawOutputs.length) {
+    grid.innerHTML = `<div class="output-empty">No renders yet. Images and videos you create in Chat show up here.</div>`;
+    return;
+  }
   const lbItems = rawOutputs.map((it) => ({
     url: it.url,
     relPath: it.rel_path,
@@ -4844,8 +5168,9 @@ async function renderOutputs() {
           <button class="mini-action btn-out-lightbox" title="Open in Lightbox">⛶</button>
           ${hasRemix ? `<button class="mini-action btn-out-remix" title="Restore prompt, seed, sampler, and LoRAs into composer">↺ Remix</button>` : ""}
           ${item.kind === "video" ? `<button class="mini-action btn-out-pip">PiP ⧉</button>` : ""}
-          ${item.kind === "video" ? `<button class="mini-action inline-ico-btn btn-out-frame" title="Extract last frame as <Picture 1> ref">${SVG_PLUS}Last Frame</button>` : ""}
-          <button class="mini-action inline-ico-btn btn-out-ref">${SVG_PLUS}Insert as Ref</button>
+          ${item.kind === "video" ? `<button class="mini-action inline-ico-btn btn-out-timeline" title="Add to timeline" aria-label="Add to timeline">${SVG_ADD_TO_TIMELINE}</button>` : ""}
+          ${item.kind === "video" ? `<button class="mini-action inline-ico-btn btn-out-frame" title="Extract last frame as <Picture 1> ref for shot chaining">${SVG_PLUS}Frame</button>` : ""}
+          <button class="mini-action inline-ico-btn btn-out-ref" title="${item.kind === "video" ? "Insert render as <Video 1> ref" : "Append to composer tray as <Picture i> reference"}">${SVG_PLUS}Ref</button>
           <a class="mini-action" href="${escapeHtml(item.url)}" download="${escapeHtml(item.filename)}" title="Download file">⬇</a>
         </div>
       </div>
@@ -4861,6 +5186,7 @@ async function renderOutputs() {
     if (pipBtn) {
       pipBtn.addEventListener("click", () => { pip.markUserOpened(); pip.openForOutput({ url: item.url, relPath: item.rel_path, title: item.filename, kind: item.kind }); });
     }
+    card.querySelector(".btn-out-timeline")?.addEventListener("click", () => timeline.add(item));
     const frameBtn = card.querySelector(".btn-out-frame");
     if (frameBtn) {
       frameBtn.addEventListener("click", () => extractLastFrameAsRef(item.rel_path));
@@ -4985,13 +5311,18 @@ function setBerthPolling(on) {
 
 function switchTab(name) {
   setBerthPolling(name === "berth");
-  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === name);
+    b.setAttribute("aria-selected", String(b.dataset.tab === name));
+  });
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${name}`));
   if (name === "comfyui") {
     const iframe = $("comfy-iframe");
     if (iframe.src === "about:blank") iframe.src = "http://127.0.0.1:8188";
   } else if (name === "output") {
     renderOutputs();
+  } else if (name === "timeline") {
+    timeline.show();
   } else if (name === "berth") {
     renderBerthTab();
   } else if (name === "references") {
@@ -5225,6 +5556,7 @@ function populateSelectors() {
 
   // Hydrate unified state from saved config.json + stacks.json
   state.stacks = Array.isArray(b.stacks) ? b.stacks : [];
+  state.stackLoras = {};
   state.downloads = Array.isArray(b.downloads) ? b.downloads : [];
   state.activeModality = b.active_modality || cfg.active_modality || "video";
   state.activeVideoStackId = b.active_video_stack_id || cfg.active_video_stack_id || "minimax_h3_default";
@@ -5279,7 +5611,7 @@ function populateSelectors() {
   const legacyImgLoras = Array.isArray(state.krea2.loras) && state.krea2.loras.length
     ? state.krea2.loras.map((r) => ({ ...r }))
     : (Array.isArray(state.h3_image.loras) ? state.h3_image.loras.map((r) => ({ ...r })) : []);
-  state.loras = rawGenLoras.length ? rawGenLoras : legacyImgLoras;
+  migrateLegacyLoras(rawGenLoras.length ? rawGenLoras : legacyImgLoras);
   state.useVideoAudio = gen.use_video_audio ?? true;
   if (gen.use_video_audio === false) {
     state.useVideoAudioTouched = true;
@@ -5303,7 +5635,8 @@ function populateSelectors() {
     }
   } catch {}
   if (typeof uiCfg.sidebar_collapsed === "boolean" && $("sidebar")) {
-    $("sidebar").classList.toggle("collapsed", !!uiCfg.sidebar_collapsed);
+    // A narrow window starts on the rail whatever the desktop preference says (expanded there is a drawer over the stage).
+    $("sidebar").classList.toggle("collapsed", !!uiCfg.sidebar_collapsed || isNarrowViewport());
   }
 
   const initVidStack = getActiveVideoStack();
@@ -5398,7 +5731,7 @@ function wireUI() {
         btn.disabled = false;
         btn.textContent = "Remove Data & Reset";
       }
-      alert(`Reset failed: ${err.message || err}`);
+      toast(`Reset failed: ${err.message || err}`, { tone: "error" });
     }
   });
 
@@ -5902,7 +6235,7 @@ function wireUI() {
     openLoraPicker(e.currentTarget, "", (chosen) => {
       getActiveLoras().push({ on: true, lora: chosen, strength: 1.0 });
       renderLoraRows();
-      scheduleAutoSave(true);
+      lorasChanged();
     });
   });
 
@@ -6020,7 +6353,7 @@ function wireUI() {
         if (Date.now() > deadline) {
           btn.disabled = false;
           $("restart-btn-label").textContent = "Restart";
-          alert("Server has not come back within 90s. Reload the page manually, or check the start_stack terminal.");
+          toast("Server has not come back within 90s. Reload the page manually, or check the start_stack terminal.", { tone: "error", ms: 20000 });
           return;
         }
         try {
@@ -6033,7 +6366,7 @@ function wireUI() {
     } catch (err) {
       console.error("Server restart failed:", err);
       btn.disabled = false;
-      alert(err?.message || "Server restart failed.");
+      toast(err?.message || "Server restart failed.", { tone: "error" });
     }
   });
 
@@ -6099,6 +6432,7 @@ function wireUI() {
       state.promptPreset = e.target.value;
       syncConversationMeta({ preset: state.promptPreset });
     }
+    syncSequenceToggle();
     scheduleAutoSave(true);
   });
   $("btn-attach").addEventListener("click", () => $("file-input").click());
@@ -6327,10 +6661,7 @@ function wireUI() {
     }
   });
   $("btn-direct-create").addEventListener("click", () => composerSubmit(true));
-  $("btn-sequence").addEventListener("click", (e) => {
-    state.sequenceMode = !state.sequenceMode;
-    e.currentTarget.setAttribute("aria-pressed", String(state.sequenceMode));
-  });
+  $("btn-sequence").addEventListener("click", () => setSequenceMode(!state.sequenceMode));
 
   // ComfyUI Workflow Inspector
   $("btn-inspect-workflow").addEventListener("click", async () => {
@@ -7291,7 +7622,7 @@ async function saveStackEditor(activate = false) {
   const modal = $("stack-editor-modal");
   const name = ($("se-name")?.value || "").trim();
   if (!name) {
-    alert("Stack name is required.");
+    toast("Stack name is required.");
     return;
   }
   const adapter = $("se-adapter")?.value || "krea2_turbo_kredit";
@@ -7355,7 +7686,8 @@ async function saveStackEditor(activate = false) {
     },
     activate: !!activate,
   };
-  if (existing?.defaults) payload.defaults = existing.defaults;
+  // The live LoRA list, not the stack's possibly older copy (LoRA edits save on their own).
+  if (existing?.defaults) payload.defaults = { ...existing.defaults, loras: getActiveLoras(existing) };
   if (existing?.edit_defaults) payload.edit_defaults = existing.edit_defaults;
 
   let res;
@@ -7668,7 +8000,7 @@ function renderHfRecipes() {
           flashSettingsApplied();
         }
         if (!(res.downloads || []).length && !Object.keys(res.bound_local || {}).length) {
-          alert("All required files for this recipe are already installed.");
+          toast("All required files for this recipe are already installed.");
         }
       });
     }
@@ -7713,7 +8045,7 @@ async function runHfSearchOrInspect() {
       resHost.appendChild(row);
     }
   } catch (err) {
-    resHost.innerHTML = `<div style="color:#fca5a5;padding:8px;">${escapeHtml(err.message || err)}</div>`;
+    resHost.innerHTML = `<div style="color:var(--red-text);padding:8px;">${escapeHtml(err.message || err)}</div>`;
   }
 }
 
@@ -7811,7 +8143,7 @@ async function inspectHfRepo(repoOrUrl) {
     insp.innerHTML = "";
     renderHfRepoInspectorFiles();
   } catch (err) {
-    insp.innerHTML = `<div style="color:#fca5a5;padding:8px;">${escapeHtml(err.message || err)}</div>`;
+    insp.innerHTML = `<div style="color:var(--red-text);padding:8px;">${escapeHtml(err.message || err)}</div>`;
   }
 }
 
@@ -7835,7 +8167,7 @@ function renderHubDownloads() {
         <span class="muted">${escapeHtml(d.status)} · ${fmtBytes(done)}${total ? ` / ${fmtBytes(total)}` : ""} (${pct}%)${d.speed_bps ? ` · ${fmtBytes(d.speed_bps)}/s` : ""}</span>
       </div>
       <div class="dl-progress-track"><div class="dl-progress-fill" style="width:${pct}%"></div></div>
-      ${d.error ? `<div style="color:#fca5a5;font-size:11px;">${escapeHtml(d.error)}</div>` : ""}
+      ${d.error ? `<div style="color:var(--red-text);font-size:11px;">${escapeHtml(d.error)}</div>` : ""}
       <div class="download-row-actions">
         ${d.status === "downloading" ? `<button type="button" class="mini-action btn-dl-pause">Pause</button>` : ""}
         ${(d.status === "paused" || d.status === "error") ? `<button type="button" class="mini-action btn-dl-resume">Resume</button>` : ""}
@@ -7913,10 +8245,10 @@ async function openSystemPath(target) {
       body: JSON.stringify({ target }),
     });
     if (!res.opened && res.path) {
-      alert(`Folder location: ${res.path}`);
+      toast(`Folder location: ${res.path}`, { ms: 12000 });
     }
   } catch (err) {
-    alert(`Could not open ${target} folder: ${err.message || err}`);
+    toast(`Could not open ${target} folder: ${err.message || err}`, { tone: "error" });
   }
 }
 

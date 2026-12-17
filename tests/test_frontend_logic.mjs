@@ -29,7 +29,11 @@ import {
   uploadNameFor,
 } from "../web/cluster.js";
 import { compileLayoutPrompt, remapBoxes, snapCanvas } from "../web/bbox_editor.js";
-import { SEQUENCE_MAX, parseSequenceCount } from "../web/sequence.js";
+import { SEQUENCE_MAX, groupSequenceTurns, parseSequenceCount, sequenceOf } from "../web/sequence.js";
+import {
+  addClip, clipStarts, emptyProject, exportClips, locate, moveClip, normalizeProject, projectDuration,
+  removeClip, splitClip, trimClip,
+} from "../web/timeline/model.js";
 import {
   filterModelItems,
   highlightLabel,
@@ -118,7 +122,6 @@ test("remix restores video, H3 image, and keeps Krea 2 strictly locked", () => {
     aspectRatio: "16:9",
     attentionPreset: "h3_auto",
     cachePreset: "off",
-    loras: [],
     krea2: { megapixels: 1.0, steps: 8, sampler_name: "euler", scheduler: "simple", aspect_ratio: "16:9", edit_profile: "identity_v2_restage", ref_boost: 2.0 },
     h3_image: { mode: "H3_IMG_T2I", megapixels: 4.0, steps: 6, sampler_name: "euler", scheduler: "simple", aspect_ratio: "16:9", denoise: 0.75 },
   });
@@ -149,7 +152,8 @@ test("remix restores video, H3 image, and keeps Krea 2 strictly locked", () => {
   assert.equal(stV.scheduler, "power_shift");
   assert.equal(stV.steps, 8);
   assert.equal(stV.seed, 12345);
-  assert.equal(stV.loras.length, 1);
+  assert.equal(vidRemix.loras.length, 1); // the app puts these on the remixed stack
+  assert.equal("loras" in stV, false);
 
   // 2. Krea 2 remix keeps euler + simple + 8 steps even if tampered metadata is passed
   const k2Remix = extractRemixPayload({
@@ -248,7 +252,7 @@ test("renders and remix carry a reply's subjects with their labels", () => {
   assert.deepEqual(subjectsForRender({ subject_ids: ["s9"] }), { subject_ids: ["s9"], subjects: [] });
   const remix = extractRemixPayload(meta);
   assert.equal(remix.subjects.length, 2);
-  const st = { loras: [], h3_image: {}, krea2: {}, subjectIds: [], subjectLabels: [] };
+  const st = { h3_image: {}, krea2: {}, subjectIds: [], subjectLabels: [] };
   applyRemixToState(remix, st);
   assert.deepEqual(st.subjectIds, ["s1", "s2"]);
   assert.equal(st.subjectLabels[1].labels.visual[0], "<Picture 2>");
@@ -377,4 +381,52 @@ test("smart sequence reads the item count from prose", () => {
   assert.equal(parseSequenceCount("one image of a fox"), 0);
   assert.equal(parseSequenceCount("a woman in a mall"), 0);
   assert.equal(parseSequenceCount("200 images of rain"), SEQUENCE_MAX);
+});
+
+test("a sequence run folds into one entry; other messages pass through", () => {
+  const ask = "4 images of a photoshoot";
+  const u = (id, k, n = 4, text = ask) => ({ id, role: "user", content: `[Image ${k}/${n}] ${text}`, h3_meta: { sequence: { index: k, total: n, noun: "image", request: text } } });
+  const legacy = (id, k) => ({ id, role: "user", content: `[Clip ${k}/2] chase` }); // written before the meta existed
+  const a = (id) => ({ id, role: "assistant", content: "p" });
+  const msgs = [
+    { id: "p0", role: "user", content: "hello" }, a("p1"),
+    u("u1", 1), a("a1"), u("u2", 2), a("a2"), u("u3", 3), // turn 3 stopped before its reply
+    u("v1", 1, 3, "other"), a("b1"), // a new request starts a new run
+    legacy("l1", 1), a("c1"), legacy("l2", 2), a("c2"),
+    { id: "x", role: "user", content: "next" },
+  ];
+  const out = groupSequenceTurns(msgs);
+  assert.deepEqual(out.map((e) => (e.run ? `run:${e.request}:${e.items.length}` : e.id)),
+    ["p0", "p1", `run:${ask}:3`, "run:other:1", "run:chase:2", "x"]);
+  assert.deepEqual(out[2].items.map((it) => [it.index, it.assistant?.id ?? null]), [[1, "a1"], [2, "a2"], [3, null]]);
+  assert.equal(out[4].noun, "clip");
+  assert.equal(sequenceOf(a("z")), null);
+  assert.equal(sequenceOf({ role: "user", content: "[Image 1/2] x" }).request, "x");
+});
+
+test("timeline model: add, split, trim, move, remove and export stay contiguous", () => {
+  const src = (n, d) => ({ rel_path: `video/${n}.mp4`, url: `/api/outputs/video/${n}.mp4`, filename: `${n}.mp4`, duration: d });
+  let p = addClip(addClip(emptyProject(), src("a", 4)), src("b", 2));
+  assert.equal(projectDuration(p), 6);
+  p = splitClip(p, 1.5); // a -> [0, 1.5) + [1.5, 4)
+  assert.deepEqual(exportClips(p), [
+    { rel_path: "video/a.mp4", in: 0, out: 1.5 }, { rel_path: "video/a.mp4", in: 1.5, out: 4 }, { rel_path: "video/b.mp4", in: 0, out: 2 }]);
+  assert.equal(splitClip(p, 1.52), p); // a cut too close to an edge is a no-op
+  p = trimClip(p, 2, { in: 0.5, out: 99 }); // out clamps to the source length
+  assert.deepEqual([p.tracks[0].clips[2].in, p.tracks[0].clips[2].out], [0.5, 2]);
+  p = trimClip(p, 0, { out: 0 }); // never shorter than MIN_CLIP
+  assert.ok(Math.abs(p.tracks[0].clips[0].out - 0.1) < 1e-9);
+  assert.deepEqual(clipStarts(p).map((t) => +t.toFixed(3)), [0, 0.1, 2.6]);
+  const hit = locate(p, 2.7);
+  assert.equal(hit.index, 2);
+  assert.ok(Math.abs(hit.offset - 0.1) < 1e-9);
+  assert.equal(locate(p, 99).index, 2); // past the end holds the last clip
+  const before = p;
+  p = moveClip(p, 2, 0);
+  assert.equal(p.tracks[0].clips[0].filename, "b.mp4");
+  assert.equal(before.tracks[0].clips[0].filename, "a.mp4"); // operations never mutate their input
+  p = removeClip(p, 0);
+  assert.equal(p.tracks[0].clips.length, 2);
+  assert.deepEqual(normalizeProject({ nope: true }), emptyProject());
+  assert.equal(normalizeProject(p), p);
 });

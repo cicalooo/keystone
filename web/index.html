@@ -14,22 +14,25 @@
     <!-- Top Navigation & Telemetry Bar -->
     <header class="topbar">
       <nav class="topbar-tabs" role="tablist">
-        <button class="tab-btn active" data-tab="chat" role="tab">
+        <button class="tab-btn active" data-tab="chat" role="tab" aria-selected="true">
           <span class="dot dot-green" id="dot-chat"></span> Chat
         </button>
-        <button class="tab-btn" data-tab="comfyui" role="tab">
+        <button class="tab-btn" data-tab="comfyui" role="tab" aria-selected="false">
           <span class="dot dot-amber" id="dot-comfy"></span> ComfyUI
         </button>
-        <button class="tab-btn" data-tab="output" role="tab">
+        <button class="tab-btn" data-tab="output" role="tab" aria-selected="false">
           <span class="icon">▣</span> Output
         </button>
-        <button class="tab-btn" data-tab="references" role="tab" title="Reference Cluster: saved subjects for MiniMax H3 REF2VA">
+        <button class="tab-btn" data-tab="timeline" role="tab" aria-selected="false" title="Arrange renders into one cut and export it">
+          <span class="icon">▤</span> Timeline
+        </button>
+        <button class="tab-btn" data-tab="references" role="tab" aria-selected="false" title="Reference Cluster: saved subjects for MiniMax H3 REF2VA">
           <span class="icon">◎</span> References
         </button>
-        <button class="tab-btn" data-tab="berth" role="tab">
+        <button class="tab-btn" data-tab="berth" role="tab" aria-selected="false">
           <span class="dot dot-amber" id="dot-berth"></span> Berth
         </button>
-        <button class="tab-btn" data-tab="models" role="tab">
+        <button class="tab-btn" data-tab="models" role="tab" aria-selected="false">
           <span class="icon">◫</span> Models
         </button>
       </nav>
@@ -93,11 +96,11 @@
         </div>
 
         <div class="sidebar-actions">
+          <button class="sidebar-action-btn" id="btn-new-chat">✎ New chat</button>
           <button class="sidebar-action-btn sidebar-action-secondary" id="btn-open-output-folder" title="Open Keystone output folder in file manager">
             <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             <span>Open output folder</span>
           </button>
-          <button class="sidebar-action-btn" id="btn-new-chat">✎ New chat</button>
           <div class="search-wrap">
             <span class="search-icon">⌕</span>
             <input type="text" id="conv-search" placeholder="Search" autocomplete="off" />
@@ -111,7 +114,7 @@
       <!-- Main Stage -->
       <main class="main-stage">
         <!-- TAB: CHAT -->
-        <section class="tab-panel active" id="panel-chat">
+        <section class="tab-panel active" id="panel-chat" role="tabpanel">
           <!-- Single-Row Flyout Pill Bar + Floating Flyouts -->
           <div class="pipeline-dock" id="pipeline-dock">
             <div class="pipeline-bar">
@@ -748,15 +751,7 @@
 
           <div class="chat-scroll" id="chat-scroll">
             <div class="chat-thread" id="chat-thread">
-              <div class="empty-state" id="empty-state">
-                <div class="empty-title">keystone</div>
-                <div class="empty-sub">
-                  llama.cpp ⇄ Berth GPU Broker ⇄ Bundled ComfyUI (Keystone Nodes)
-                </div>
-                <div class="empty-hint">
-                  Attach images, videos, or audio via <b>Media</b> (or drop / paste below). Your active LLM analyzes them in <b>thinking</b> as <code>&lt;Picture i&gt;</code> / <code>&lt;Video k&gt;</code> and crafts MiniMax H3 prompts across multi-turn chat.
-                </div>
-              </div>
+              <div class="empty-state" id="empty-state"></div>
             </div>
           </div>
 
@@ -789,7 +784,7 @@
                     <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><rect x="7" y="7" width="7" height="7" stroke-dasharray="3 2"/></svg>
                     <span>BBOX</span><span class="subject-count-badge hidden" id="bbox-count"></span>
                   </button>
-                  <button type="button" class="pill-toggle media-attach-btn" id="btn-sequence" aria-pressed="false" title="Smart sequence: say how many in the prompt (e.g. &quot;10 images of a photoshoot in a Tokyo mall&quot;, 2–50) and Keystone writes each one as the next step of a logical series, then renders them all">
+                  <button type="button" class="pill-toggle media-attach-btn" id="btn-sequence" aria-pressed="false" title="Smart sequence: switches to the Sequence Batch / Video Sequence contract. Say how many in the prompt (e.g. &quot;10 images of a photoshoot in a Tokyo mall&quot;, 2–50) and Keystone writes each one as the next step of a logical series. Images render after all are written; video clips render one by one, each opening on the last frame of the one before">
                     <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16V5a1 1 0 0 1 1-1h11"/></svg>
                     <span>Sequence</span>
                   </button>
@@ -852,7 +847,7 @@
         </section>
 
         <!-- TAB: COMFYUI -->
-        <section class="tab-panel" id="panel-comfyui">
+        <section class="tab-panel" id="panel-comfyui" role="tabpanel">
           <div class="comfy-toolbar">
             <span class="section-title">Local ComfyUI &amp; Built Workflow Inspector</span>
             <div class="toolbar-actions">
@@ -867,15 +862,18 @@
         </section>
 
         <!-- TAB: OUTPUT -->
-        <section class="tab-panel" id="panel-output">
+        <section class="tab-panel" id="panel-output" role="tabpanel">
           <div class="comfy-toolbar">
             <span class="section-title">Rendered Outputs</span>
           </div>
           <div class="output-grid" id="output-grid"></div>
         </section>
 
+        <!-- TAB: TIMELINE (web/timeline/editor.js renders it) -->
+        <section class="tab-panel" id="panel-timeline" role="tabpanel"></section>
+
         <!-- TAB: REFERENCE CLUSTER -->
-        <section class="tab-panel" id="panel-references">
+        <section class="tab-panel" id="panel-references" role="tabpanel">
           <div class="cluster-hub">
             <div class="berth-header">
               <div>
@@ -897,7 +895,7 @@
         </section>
 
         <!-- TAB: BERTH -->
-        <section class="tab-panel" id="panel-berth">
+        <section class="tab-panel" id="panel-berth" role="tabpanel">
           <div class="berth-dashboard" id="berth-dashboard">
             <div class="berth-header">
               <div>
@@ -918,7 +916,7 @@
         </section>
 
         <!-- TAB: MODELS HUB -->
-        <section class="tab-panel" id="panel-models">
+        <section class="tab-panel" id="panel-models" role="tabpanel">
           <div class="models-hub" id="models-hub">
             <div class="berth-header">
               <div>

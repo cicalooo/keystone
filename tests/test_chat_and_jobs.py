@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
@@ -693,6 +696,36 @@ def test_chat_stream_honours_user_mode_and_migrates_v2v_guide(tmp_path):
     asyncio.run(_run())
 
 
+def test_sequence_contracts_reach_every_writer():
+    from pipeline.vision_llm import (
+        H3_IMAGE_PROMPT_PRESETS, KREA2_PROMPT_PRESETS, MOSS_IMAGE_PROMPT_PRESETS, PROMPT_PRESETS,
+        SEQUENCE_BATCH_EXTRA, VIDEO_SEQUENCE_EXTRA, build_system_prompt,
+    )
+
+    # The composer's Sequence toggle switches to these keys (web/app.js SEQUENCE_CONTRACTS).
+    cases = [
+        (KREA2_PROMPT_PRESETS, "krea2_sequence", "KREA2_T2I", "krea2_turbo_kredit", "image", SEQUENCE_BATCH_EXTRA),
+        (H3_IMAGE_PROMPT_PRESETS, "h3_img_sequence", "H3_IMG_T2I", "minimax_h3_image", "image", SEQUENCE_BATCH_EXTRA),
+        (MOSS_IMAGE_PROMPT_PRESETS, "moss_sequence", "MOSS_T2I", "moss_image", "image", SEQUENCE_BATCH_EXTRA),
+        (PROMPT_PRESETS, "video_sequence", "T2VA", None, "video", VIDEO_SEQUENCE_EXTRA),
+    ]
+    for presets, key, mode, adapter, modality, extra in cases:
+        assert "Sequence" in presets[key]["label"]
+        sys_prompt, _ = build_system_prompt(
+            key, mode=mode, duration=5, aspect_ratio="16:9", modality=modality, image_adapter=adapter,
+        )
+        assert sys_prompt.rstrip().endswith(extra), key  # last, so it overrides the guide
+
+    import re
+    from pathlib import Path
+    app_js = (Path(__file__).resolve().parents[1] / "web" / "app.js").read_text(encoding="utf-8")
+    block = app_js[app_js.index("const SEQUENCE_CONTRACTS = {"):]
+    block = block[:block.index("};")]
+    slots = dict(re.findall(r'(\w+): \["\w+", "(\w+)"\]', block))
+    assert slots == {"video": "video_sequence", "krea2": "krea2_sequence",
+                     "h3_image": "h3_img_sequence", "moss_image": "moss_sequence"}
+
+
 def test_chat_stream_sequence_turn_briefs_writer_and_tags_thread(tmp_path):
     import re
     from server.app import STREAM_TOKEN_HEADER
@@ -727,12 +760,98 @@ def test_chat_stream_sequence_turn_briefs_writer_and_tags_thread(tmp_path):
             body2 = {**body, "conversation_id": cid, "sequence": {"index": "x", "total": None}}
             await (await client.post("/api/chat/stream", headers=hdrs, json=body2)).text()
             users = [x["content"] for x in st.list_messages(cid) if x["role"] == "user"]
+            metas = [x["h3_meta"] for x in st.list_messages(cid) if x["role"] == "user"]
+            # A chained video clip opens on the previous clip's last frame: the last attached image.
+            ref = tmp_path / "ref.png"
+            frame = tmp_path / "frame.png"
+            ref.write_bytes(b"fake-png")
+            frame.write_bytes(b"fake-png")
+            ids = [st.save_attachment({"filename": f.name, "kind": "image", "mime": "image/png", "path": str(f)})["id"]
+                   for f in (ref, frame)]
+            body3 = {"message": "6 clips of a chase", "modality": "video", "mode": "REF2VA",
+                     "attachment_ids": ids, "sequence": {"index": 2, "total": 6, "continues": True}}
+            await (await client.post("/api/chat/stream", headers=hdrs, json=body3)).text()
 
         assert seen[0].startswith(ask) and "image 3 of 10" in seen[0] and "Continue from the earlier" in seen[0]
         assert seen[1] == ask
+        assert "<Picture 2> is the final frame of the previous clip" in seen[2] and "clip 2 of 6" in seen[2]
         assert users == [f"[Image 3/10] {ask}", ask]
+        # The chat folds a run into one turn by this meta, not by parsing the tag.
+        assert metas[0]["sequence"] == {"index": 3, "total": 10, "noun": "image", "request": ask}
+        assert not (metas[1] or {}).get("sequence")
 
     asyncio.run(_run())
+
+
+def _sandboxed_app(tmp_path):
+    """App on temp state and a temp ComfyUI root, so nothing touches the real output folder."""
+    pipe = load_pipeline(tmp_path / "config.json")
+    pipe.config.state_dir = str(tmp_path)
+    pipe.config.comfy.comfy_root = str(tmp_path / "comfy")
+    pipe.config.comfy.extra_model_paths_file = str(tmp_path / "extra_model_paths.yaml")
+    pipe.config.berth.config_file = str(tmp_path / "berth.toml")
+    pipe.comfy.start_ws_listener = AsyncMock()
+    return create_app(pipeline=pipe, store=_make_store(tmp_path))
+
+
+async def _stream_headers(client) -> dict[str, str]:
+    import re
+    from server.app import STREAM_TOKEN_HEADER
+
+    m = re.search(r'<meta\s+name="keystone-stream-token"\s+content="([^"]+)"', await (await client.get("/")).text())
+    return {STREAM_TOKEN_HEADER: m.group(1)}
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="needs ffmpeg")
+def test_concat_joins_trimmed_clips_of_mixed_size_and_audio(tmp_path):
+    from server.app import _probe_video
+
+    out = tmp_path / "comfy" / "output" / "video"
+    out.mkdir(parents=True)
+    ff = shutil.which("ffmpeg")
+    lavfi = [ff, "-loglevel", "error", "-f", "lavfi"]
+    subprocess.run([*lavfi, "-i", "testsrc2=s=320x240:r=24:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(out / "a.mp4")], check=True)
+    # Different frame size and rate, and no audio track: still joins (scaled/padded, silence filled in).
+    subprocess.run([*lavfi, "-i", "testsrc2=s=160x240:r=30:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    str(out / "b.mp4")], check=True)
+
+    async def _run():
+        async with TestClient(TestServer(_sandboxed_app(tmp_path))) as client:
+            hdrs = await _stream_headers(client)
+            post = lambda body: client.post("/api/media/concat", headers=hdrs, json=body)  # noqa: E731
+            r = await post({"clips": [{"rel_path": "video/a.mp4"}, {"rel_path": "video/b.mp4", "in": 0.5, "out": 1.5}],
+                            "name": "Sequence!"})
+            assert r.status == 200, await r.text()
+            rel = (await r.json())["output"]["rel_path"]
+            assert (await post({"clips": [{"rel_path": "../config.json"}]})).status == 404
+            assert (await post({"clips": [{"rel_path": "video/a.mp4", "in": "soon"}]})).status == 400
+            assert (await post({"clips": []})).status == 400
+            return rel
+
+    rel = asyncio.run(_run())
+    assert rel.startswith("video/keystone_sequence_") and rel.endswith(".mp4")
+    joined = _probe_video(tmp_path / "comfy" / "output" / rel)
+    assert (joined["width"], joined["height"]) == (320, 240) and joined["has_audio"]
+    assert abs(joined["duration"] - 3.0) < 0.15  # 2 s + the 1 s trimmed range
+    assert not list(out.glob(".*.part"))
+
+
+def test_timeline_project_round_trips(tmp_path):
+    project = {"version": 1, "name": "Cut", "tracks": [{"id": "v1", "kind": "video", "clips": [
+        {"id": "c1", "rel_path": "video/a.mp4", "url": "/api/outputs/video/a.mp4", "filename": "a.mp4",
+         "duration": 2.0, "in": 0.0, "out": 1.5}]}]}
+
+    async def _run():
+        async with TestClient(TestServer(_sandboxed_app(tmp_path))) as client:
+            hdrs = await _stream_headers(client)
+            assert (await (await client.get("/api/timeline", headers=hdrs)).json()) == {"project": None}
+            assert (await client.put("/api/timeline", headers=hdrs, json={"project": project})).status == 200
+            assert (await (await client.get("/api/timeline", headers=hdrs)).json()) == {"project": project}
+            assert (await client.put("/api/timeline", headers=hdrs, json={"project": {"name": "no tracks"}})).status == 400
+
+    asyncio.run(_run())
+    assert (tmp_path / "timeline.json").is_file() and not (tmp_path / "timeline.json.tmp").exists()
 
 
 def _watchdog_fixture(tmp_path):

@@ -307,6 +307,77 @@ def _extract_last_frame_png(src: Path, dest_png: Path) -> tuple[int, int]:
     return img.size
 
 
+def _probe_video(path: Path) -> dict[str, Any]:
+    """Frame size, frame rate, duration and audio presence of a video (ffprobe)."""
+    ffprobe = shutil.which("ffprobe") or "/usr/bin/ffprobe"
+    res = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "stream=codec_type,width,height,r_frame_rate:format=duration",
+         "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"ffprobe failed on {path.name}")
+    info = json.loads(res.stdout or "{}")
+    streams = info.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not video:
+        raise RuntimeError(f"{path.name} has no video stream")
+    num, _, den = str(video.get("r_frame_rate") or "24/1").partition("/")
+    fps = float(num) / float(den) if den and float(den) else float(num or 24)
+    return {
+        "width": int(video.get("width") or 0),
+        "height": int(video.get("height") or 0),
+        "fps": round(fps, 3) or 24.0,
+        "duration": float((info.get("format") or {}).get("duration") or 0.0),
+        "has_audio": any(s.get("codec_type") == "audio" for s in streams),
+    }
+
+
+def _concat_videos(clips: list[tuple[Path, float | None, float | None]], dest: Path) -> None:
+    """Render (source, in, out) clips in order into one H.264/AAC MP4. Each clip is trimmed, then scaled
+    and padded to the first clip's frame size and rate; a clip without audio contributes silence."""
+    probes = [_probe_video(src) for src, _, _ in clips]
+    w, h, fps = probes[0]["width"], probes[0]["height"], probes[0]["fps"]
+    if not w or not h:
+        raise RuntimeError(f"Could not read the frame size of {clips[0][0].name}")
+    inputs: list[str] = []
+    chains: list[str] = []
+    pairs = ""
+    for i, ((src, t_in, t_out), probe) in enumerate(zip(clips, probes)):
+        start = max(0.0, float(t_in or 0.0))
+        end = min(probe["duration"], float(t_out)) if t_out is not None else probe["duration"]
+        if end - start < 0.04:
+            raise ValueError(f"{src.name}: the trimmed range is empty")
+        length = end - start
+        inputs += ["-i", str(src)]
+        chains.append(
+            f"[{i}:v]trim={start:.4f}:{end:.4f},setpts=PTS-STARTPTS,"
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
+            f"setsar=1,fps={fps},format=yuv420p[v{i}]"
+        )
+        # Audio is padded/cut to the video length so every segment stays in sync after concat.
+        audio_src = (
+            f"[{i}:a]atrim={start:.4f}:{end:.4f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo"
+            if probe["has_audio"] else "anullsrc=r=48000:cl=stereo"
+        )
+        chains.append(f"{audio_src},apad,atrim=0:{length:.4f}[a{i}]")
+        pairs += f"[v{i}][a{i}]"
+    graph = ";".join(chains) + f";{pairs}concat=n={len(clips)}:v=1:a=1[v][a]"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(f".{dest.name}.part")  # not .mp4, so the output listing skips it mid-render
+    ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+    res = subprocess.run(
+        [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *inputs, "-filter_complex", graph,
+         "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", str(part)],
+        capture_output=True, text=True, timeout=1800, check=False,
+    )
+    if res.returncode != 0:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "ffmpeg failed")
+    os.replace(part, dest)
+
+
 def _fmt_duration(secs: float) -> str:
     s = max(0.0, float(secs))
     if s < 60.0:
@@ -1368,6 +1439,76 @@ class StudioServer:
         rec["thumb_url"] = f"/api/media/{aid}/thumb" if thumb.is_file() else f"/api/media/{aid}"
         return web.json_response({"attachment": rec})
 
+    async def handle_concat_media(self, request: web.Request) -> web.Response:
+        """Join rendered videos in order (each optionally trimmed to [in, out) seconds) into one MP4 in the
+        output folder. Video-sequence joining and Timeline export both use this."""
+        denied = self._check_stream_access(request)
+        if denied:
+            return denied
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        raw = body.get("clips") if isinstance(body, dict) else None
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 200:
+            return web.json_response({"error": "clips must list 1 to 200 videos"}, status=400)
+        clips: list[tuple[Path, float | None, float | None]] = []
+        for item in raw:
+            item = item if isinstance(item, dict) else {}
+            rel = str(item.get("rel_path") or "").lstrip("/")
+            src = (self.output_root / rel).resolve()
+            if not rel or not src.is_relative_to(self.output_root) or not src.is_file() \
+                    or src.suffix.lower() not in (".mp4", ".webm", ".mkv", ".mov"):
+                return web.json_response({"error": f"Video not found: {rel or '(empty path)'}"}, status=404)
+            try:
+                t_in = None if item.get("in") is None else float(item["in"])
+                t_out = None if item.get("out") is None else float(item["out"])
+            except (TypeError, ValueError):
+                return web.json_response({"error": f"in/out must be seconds for {rel}"}, status=400)
+            clips.append((src, t_in, t_out))
+        name = re.sub(r"[^a-z0-9_-]+", "", str(body.get("name") or "joined").lower())[:24] or "joined"
+        dest = self.output_root / "video" / f"keystone_{name}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}.mp4"
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, _concat_videos, clips, dest)
+        except Exception as exc:
+            LOGGER.warning("Joining %d clip(s) failed: %s", len(clips), exc)
+            return web.json_response({"error": f"Joining failed: {exc}"}, status=422)
+        rel = dest.relative_to(self.output_root).as_posix()
+        return web.json_response(
+            {"output": {"filename": dest.name, "subfolder": "video", "rel_path": rel, "url": f"/api/outputs/{rel}", "kind": "video"}}
+        )
+
+    def _timeline_path(self) -> Path:
+        return Path(self.pipeline.config.state_dir).expanduser() / "timeline.json"
+
+    async def handle_get_timeline(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request, require_unlocked=False)
+        if denied:
+            return denied
+        try:
+            project = json.loads(self._timeline_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            project = None
+        return web.json_response({"project": project})
+
+    async def handle_put_timeline(self, request: web.Request) -> web.Response:
+        denied = self._check_stream_access(request, require_unlocked=False)
+        if denied:
+            return denied
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        project = body.get("project") if isinstance(body, dict) else None
+        if not isinstance(project, dict) or not isinstance(project.get("tracks"), list):
+            return web.json_response({"error": "project with a tracks list is required"}, status=400)
+        path = self._timeline_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(project), encoding="utf-8")
+        os.replace(tmp, path)  # never leave a half-written project behind
+        return web.json_response({"ok": True})
+
     async def handle_get_media(self, request: web.Request) -> web.StreamResponse:
         denied = self._check_stream_access(request, require_token_header=False, require_unlocked=True)
         if denied:
@@ -1551,6 +1692,7 @@ class StudioServer:
         # Smart sequence: the composer sends one turn per item; the writer gets the full brief,
         # the thread shows a short tag.
         llm_text = shown_text = user_text
+        user_meta = self._subject_turn_meta(plan)
         seq = body.get("sequence")
         if isinstance(seq, dict) and user_text:
             try:
@@ -1560,12 +1702,17 @@ class StudioServer:
                 seq_total = 0
             if seq_total:
                 noun = "image" if modality == "image" else "clip"
-                llm_text = sequence_turn_text(user_text, seq_index, seq_total, noun)
+                # A chained video turn carries the previous clip's last frame as its last image.
+                n_img = sum(1 for a in attachments if a.get("kind") == "image")
+                frame = f"<Picture {n_img}>" if seq.get("continues") and modality == "video" and n_img else ""
+                llm_text = sequence_turn_text(user_text, seq_index, seq_total, noun, frame)
                 shown_text = f"[{noun.capitalize()} {seq_index}/{seq_total}] {user_text}"
+                # The chat folds a run's turns into one turn by this; the tagged text stays for the LLM history.
+                user_meta = {**(user_meta or {}), "sequence": {"index": seq_index, "total": seq_total, "noun": noun, "request": user_text}}
 
         history = self.store.list_messages(cid)
         user_msg = self.store.add_message(
-            cid, "user", shown_text, attachments=attachments, h3_meta=self._subject_turn_meta(plan),
+            cid, "user", shown_text, attachments=attachments, h3_meta=user_meta,
         )
         if len(history) == 0 and user_text:
             self.store.update_conversation(cid, title=user_text[:52])
@@ -4125,6 +4272,9 @@ def create_app(
     app.router.add_post("/api/media/upload", srv.handle_media_upload)
     app.router.add_post("/api/media/from-output", srv.handle_stage_output_as_attachment)
     app.router.add_post("/api/media/last-frame", srv.handle_extract_last_frame)
+    app.router.add_post("/api/media/concat", srv.handle_concat_media)
+    app.router.add_get("/api/timeline", srv.handle_get_timeline)
+    app.router.add_put("/api/timeline", srv.handle_put_timeline)
     app.router.add_get("/api/media/{id}", srv.handle_get_media)
     app.router.add_get("/api/media/{id}/thumb", srv.handle_get_media_thumb)
     app.router.add_post("/api/chat/stream", srv.handle_chat_stream)
