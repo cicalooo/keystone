@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import math
+import re
 import secrets
+from dataclasses import replace
 from typing import Any
 
 from .config import (
@@ -14,6 +16,7 @@ from .config import (
     normalize_scheduler_name,
     H3_ASPECT_RATIOS,
     H3GenerationRequest,
+    Keystone3090Config,
     PipelineConfig,
     nearest_h3_aspect_ratio,
     parse_aspect_ratio_wh,
@@ -284,6 +287,16 @@ def build_h3_workflow(
         req, config, megapixels,
         est_tokens=_estimate_h3_tokens(snapped_frames, megapixels, ar_w, ar_h, int(cf.multiple or 32)),
     )
+
+    # A video edit has to know the source video by its label and the new person or object in detail.
+    if req.ref_videos and re.search(r"\[[^\]]*\bvideo editing\b[^\]]*\]", prompt):
+        if cf.ref_qwen_size == "none":  # no <Video N> label reaches the text encoder
+            cf = replace(cf, ref_qwen_size=Keystone3090Config.ref_qwen_size)
+            notes.append(f"Video edit: Qwen Vision Ref Size none -> {cf.ref_qwen_size}, so the prompt can refer to <Video 1>.")
+        # shortcut: two pictures at most, as each can add ~6k tokens to every step; raise it when VRAM allows.
+        if 0 < len(req.ref_images) <= 2 and cf.ref_image_size not in ("max", "native"):
+            notes.append(f"Video edit: Ref Image Size {cf.ref_image_size} -> max, for likeness.")
+            cf = replace(cf, ref_image_size="max")
 
     # 1. Load MiniMax H3 diffusion model via KeystoneDiffusionModelLoader
     unet_id = g.add(

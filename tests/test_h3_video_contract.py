@@ -1,6 +1,7 @@
 """MiniMax H3 video writer: contracts per mode and style, and the format checker that repairs its replies."""
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -44,12 +45,26 @@ def test_each_mode_gets_only_its_own_rules():
 
 def test_style_direction_comes_last_and_old_contracts_fall_back_to_auto():
     assert list(PROMPT_PRESETS) == [
-        "auto_official", "cinematic", "action", "dialogue_story", "music_dance", "product_promo", "video_sequence",
+        "auto_official", "cinematic", "action", "dialogue_story", "music_dance", "product_promo",
+        "swap_element", "video_sequence",
     ]
     for key, info in PROMPT_PRESETS.items():
         assert _system(key)[0].endswith(info["extra"]), key
     for removed in ("dense_inventive", "clean_faithful", "official_base", "official_ref"):
         assert _system(removed) == _system("auto_official")
+
+
+def test_swap_element_edits_the_video_with_or_without_a_picture():
+    assert PROMPT_PRESETS["swap_element"]["label"] == "H3 Swap Element"
+    for atts in ([VID, IMG], [VID]):
+        system, kind = _system("swap_element", mode="REF2VA", attachments=atts)
+        assert kind == "ref" and HEADINGS["REF2VA"] in system
+        assert system.endswith(PROMPT_PRESETS["swap_element"]["extra"])
+    # Small writers copy the example, so it has to be a legal prompt, and its shots must not bring the original back.
+    example = system[system.rindex("subject_definitions:\n"):]
+    assert _check(example, kind="ref", mode="REF2VA", n_img=1, n_vid=1) == (example, [])
+    shots = example[example.index("[Shot 1] A medium"):example.index("overall_soundscape:")]
+    assert not re.search(r"\b(man|his|he|him|suit|beard\w*)\b", shots)
 
 
 def test_frame_anchor_with_audio_uses_the_reference_layout():

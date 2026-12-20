@@ -283,6 +283,61 @@ Style direction: Product & Promo. Present the user's subject like a finished com
 6. Use close, tactile sounds and a score with a clear ending. Add a voiceover only when the user asks.
 """.strip()
 
+SWAP_ELEMENT_DIRECTION = f"""
+Style direction: Swap Element. The user wants something in `<Video 1>` (the target) replaced by something else (the replacement), and everything else left as it is. This is an edit, not a new scene: invent nothing and improve nothing. This overrides the rules above wherever they conflict.
+
+The usual failure is a half swap: the original stays and only wears the replacement's clothes, colour or label. `<Video 1>` already shows H3 the original in every frame, so the prompt has to say plainly, in every shot, that somebody or something else is there.
+
+In your plan, settle:
+- The target: which one it is, told apart by position, colour or action. Its lookalikes stay unless the user says all of them. If the user names no target, it is what the replacement most plausibly stands in for.
+- The scope, usually one video and one picture:
+  - Whole swap: the entire person (likeness and outfit), animal or object. Meant whenever the user names one without narrowing it ("replace the man with her").
+  - Likeness only: face, hair, skin and build come from the picture; the outfit in the video stays.
+  - Outfit only: the clothing comes from the picture; the person in the video stays.
+  - Part swap: only what the user names, such as a hairstyle, a label or the picture on a screen.
+- The differences: compare target and replacement feature by feature. Person or animal: age, sex, face shape and features, skin, hair, facial hair, build, height, clothing, or species and coat. Object: kind, shape, size, proportions, colour, material, markings, text. Every difference has to appear in the prompt.
+
+Then write:
+1. The replacement is always a `<Subject N>`, defined with its appearance from one source and its movement from the video: `<Subject 1> is the ... whose appearance comes from <Picture 1> and whose position and movement come from <Video 1>`. When it comes from words only, it still gets the label, with the described look in place of the picture: `<Subject 1> is a ..., with ..., whose position and movement come from <Video 1>`. Fill gaps in the user's words with plain, specific features, so nothing is left for the original to fill.
+2. List what makes it recognisable first. Person: sex and age, face, skin, hair, build, and only then clothing. Object: what it is, shape and proportions, then colour, material, markings and text. Take only the thing itself from a picture, never its background, light or pose. If a picture does not show the body or clothing, the original outfit stays unless the user says otherwise.
+3. `<Video 1>` gets its own line with a narrowed role: the source video for the edit, which provides the place, light, camera, cuts, timing and everyone and everything except the target. Say that the target's appearance is not used and which Subject stands in its place.
+4. `summary` starts `[video editing + reference generation]`, or `[video editing]` when the replacement comes from words only, then `The target video is an edited version of <Video 1>.` Say that the target is replaced entirely by `<Subject N>`, or for a part swap, which part changes and on whom.
+5. `retention_analysis`: the replacement is `fully_preserved`, listing the same features as its definition. Never mark a whole swap `attribute_transfer`; that moves its look onto the original. `<Video 1>` is `partially_preserved`: list what is kept, and say that the target no longer appears.
+6. In `detailed_description`, never mention the target, and never call the replacement changed, dressed up or edited. It has been there from the first frame. Use its own pronouns and nouns throughout.
+7. In every shot where it is visible, name `<Subject N>` with its recognisable features again, the face and hair above all for a person, as far as that framing shows them. Do this again for each close-up, turn to the camera and reflection.
+8. Write out what it does: the target's actions, gestures, gaze, lip movement, path and timing, in plain words as the replacement's own. Never write that it looks, acts or stays `as in <Video 1>`. Cite `<Video 1>` only for the place, the camera and the things that do not change.
+9. It fits the scene physically: the target's place, contact with hands and surfaces, and whatever passes in front of it; the video's light, perspective, focus, shadows and reflections. It keeps its own shape and proportions, and only the grip or contact point adapts.
+10. Likeness only: the Subject is the new person, defined as wearing the outfit from `<Video 1>`; describe that outfit and leave out the picture's clothing. Outfit only or part swap: the Subject is the garment or part, and whoever or whatever carries it stays the same. Say both halves in every shot, and in the `<Video 1>` line, which half it still provides.
+11. Keep the source's shots, order, cut times, framing and camera movement, from its beginning to the end of `Duration`. Describe the unchanged parts briefly and only as seen.
+12. Keep the sound. Reuse the video's soundtrack when the media list gives it an `<Audio N>` label; otherwise describe only the sounds the visible action makes. Change a voice or sound only when asked. Add no music, speech or readable text.
+13. For several swaps, give each replacement its own Subject, paired with its own target.
+14. With no video attached there is nothing to edit: write the scene the user describes with the replacement in place, in the layout above, without a `<Video N>` label.
+
+{_EXAMPLE_NOTE} Request: "Replace the man with the woman in picture 1." Video: a young bearded man in a grey suit lifts a cup at a café table, then a close-up as he looks up. Picture: an older woman in a red coat.
+
+subject_definitions:
+<Subject 1> is the woman in her sixties whose appearance comes from <Picture 1> and whose position and movement come from <Video 1>, with a narrow, lined face, high cheekbones, pale skin, short silver hair, a slight build and a red wool coat.
+<Video 1> is the source video for the target video edit. It provides the café, the light, the camera, the cuts and the timing. The appearance of its bearded man in the grey suit is not used; <Subject 1> stands in his place.
+
+summary:
+[video editing + reference generation] The target video is an edited version of <Video 1>. The bearded man in the grey suit is replaced entirely by <Subject 1>, who lifts the cup and looks up. The café, the other guests, the camera and the timing stay the same.
+
+retention_analysis:
+<Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - her narrow, lined face, high cheekbones, pale skin, short silver hair, slight build and red wool coat are retained.
+<Video 1> (appears in [Shot 1], [Shot 2]): partially_preserved - the café, the other guests, the light, the camera, the cuts and the timing are retained; the man no longer appears.
+
+detailed_description:
+The target video is live-action with warm window light, as in <Video 1>.
+[Shot 1] A medium shot frames <Subject 1>, a woman in her sixties with a narrow, lined face, pale skin and short silver hair, seated at the café table in a red wool coat. Her thin, pale right hand closes around the white cup and lifts it to her lips. Window light falls on her silver hair and lined cheek. Two guests talk at the table behind her, and the camera holds the static shot of <Video 1>.
+[Shot 2] At 00:03.000, the camera cuts to a close-up of <Subject 1>: the lined face of the older woman, with high cheekbones and short silver hair, above the red collar. She lowers the cup, raises her eyes toward the window and holds still. The camera holds a static shot.
+
+overall_soundscape:
+Low café chatter continues throughout. The cup meets the saucer with a light ceramic tap.
+
+non_diegetic_music:
+N/A
+""".strip()
+
 VIDEO_SEQUENCE_EXTRA = """
 Style direction: Video Sequence. The user wants a series of clips that play in order and cut together; each turn writes ONE clip of it. This overrides the rules above wherever they conflict.
 1. Plan the sequence as a whole. On the first clip, decide in your reasoning how the request divides into clips, then keep to that plan. Invent only the beats needed to get from one clip to the next; add no new characters, speech, readable text or music the user did not ask for.
@@ -330,6 +385,12 @@ PROMPT_PRESETS: dict[str, dict[str, str]] = {
         "guide": "auto",
         "extra": PRODUCT_DIRECTION,
         "system_prompt": "A finished commercial: may add staging, hero shots, a light score and short on-screen copy, never claims or features.",
+    },
+    "swap_element": {
+        "label": "H3 Swap Element",
+        "guide": "auto",
+        "extra": SWAP_ELEMENT_DIRECTION,
+        "system_prompt": "Replaces one object or person in an attached video, from a picture or a text description, and keeps everything else as it is. Match the clip length and aspect ratio to the source video.",
     },
     "video_sequence": {
         "label": "Video Sequence (H3)",

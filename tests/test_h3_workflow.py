@@ -15,7 +15,7 @@ for p in (STUDIO_ROOT, COMFY_ROOT):
         sys.path.insert(0, str(p))
 
 import pipeline.h3_workflow as h3wf
-from pipeline.config import ATTENTION_PRESETS, H3GenerationRequest, load_pipeline_config
+from pipeline.config import ATTENTION_PRESETS, H3GenerationRequest, PipelineConfig, load_pipeline_config
 from pipeline.h3_workflow import build_h3_workflow, validate_workflow_against_object_info
 
 # Graph-shape tests must not depend on the host's torch/Kitchen build: pin the
@@ -579,3 +579,23 @@ def test_h3_guider_and_sampler_rework():
     )
     er = next(n for n in g_er.values() if n["class_type"] == "SamplerER_SDE")
     assert er["inputs"] == {"solver_type": "ODE", "max_stage": 3, "eta": 0.0, "s_noise": 1.0}
+
+
+def test_video_edit_sends_the_video_to_the_text_encoder_and_the_picture_at_full_size():
+    def sizes(prompt, qwen="none", image="0.6MP", pictures=1):
+        cfg = PipelineConfig()
+        cfg.cf3090.ref_qwen_size, cfg.cf3090.ref_image_size = qwen, image
+        wf, meta = build_h3_workflow(
+            H3GenerationRequest(prompt=prompt, mode="REF2VA", ref_videos=["v.mp4"], ref_images=["p.png"] * pictures), cfg,
+        )
+        assert (cfg.cf3090.ref_qwen_size, cfg.cf3090.ref_image_size) == (qwen, image)  # saved settings stay
+        got = {(n["inputs"]["ref_qwen_size"], n["inputs"]["ref_image_size"])
+               for n in wf.values() if n["class_type"].startswith("KeystoneReference")}
+        assert len(got) == 1  # the encode node and the generation node agree
+        return got.pop(), sum("Video edit" in n for n in meta["notes"])
+
+    edit = "summary:\n[video editing + reference generation] The target video is an edited version of <Video 1>."
+    assert sizes(edit) == (("0.1MP", "max"), 2)
+    assert sizes(edit, qwen="0.4MP", image="native") == (("0.4MP", "native"), 0)
+    assert sizes(edit, pictures=3) == (("0.1MP", "0.6MP"), 1)
+    assert sizes("summary:\n[reference generation] A walk.") == (("none", "0.6MP"), 0)
