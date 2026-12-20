@@ -317,8 +317,13 @@ def apply_config_patch(
                     if val is not None:
                         setattr(target, k, val)
                     continue
-                if k == "bypass_edit":
+                if k in ("bypass_edit", "edit_sequence"):
                     setattr(target, k, bool(v))
+                    continue
+                if k == "color_match":
+                    val = clamp_float(v, 0.0, 1.0, decimals=2)
+                    if val is not None:
+                        setattr(target, k, val)
                     continue
 
             if sec_name == "h3_image":

@@ -1,9 +1,11 @@
-"""NInfer v3 artifact inspection and ninfer-serve speculation selection.
+"""NInfer v3/v4 artifact inspection and ninfer-serve speculation selection.
 
 A ``.ninfer`` entry file starts with a 32-byte header (``NINFER\\0\\3`` magic, the JSON
 length as u64 LE, a 16-byte artifact id) followed by the JSON table of contents
 (docs/maintainer/artifact-container.md). Only that JSON is read: components (text, vision,
 mtp, dflash, dflash2, dspark, ngram, ...), the text architecture and public name. No payload.
+v4 (``NINFER\\0\\4``) replaces the JSON with a binary section table; its section 9 is the JSON
+holding the components and metadata (tensor bindings live in other, binary sections).
 """
 from __future__ import annotations
 
@@ -19,6 +21,8 @@ from typing import Any
 LOGGER = logging.getLogger("keystone.ninfer")
 
 NINFER_MAGIC = b"NINFER\x00\x03"
+NINFER_MAGIC_V4 = b"NINFER\x00\x04"
+_V4_CONFIG_SECTION = 9
 _HEADER_BYTES = 32
 _MAX_JSON_BYTES = 256 << 20  # sanity cap; real tables of contents are a few MiB
 
@@ -77,6 +81,8 @@ class NinferArtifact:
             return "deepseek"
         if "flint" in a:
             return "flint"
+        if "glimmer" in a:
+            return "muse-glimmer"
         if "hy4" in a:
             return "hy4"
         return a.split()[0] if a.strip() else ""
@@ -99,17 +105,29 @@ class NinferArtifact:
         return out
 
 
+def _v4_config_json(sections: bytes) -> bytes:
+    """Section table: u32 count, 12 more bytes, then (u32 id, u32 version, u64 offset, u64 size) each."""
+    (count,) = struct.unpack_from("<I", sections, 0)
+    for i in range(count):
+        sec_id, _, offset, size = struct.unpack_from("<IIQQ", sections, 16 + 24 * i)
+        if sec_id == _V4_CONFIG_SECTION:
+            return sections[offset:offset + size]
+    raise ValueError("no configuration section")
+
+
 def read_ninfer_toc(path: str | Path) -> dict[str, Any]:
     with open(path, "rb") as f:
         head = f.read(_HEADER_BYTES)
-        if len(head) < _HEADER_BYTES or head[:8] != NINFER_MAGIC:
-            raise ValueError(f"{path}: not a NInfer v3 entry file")
+        if len(head) < _HEADER_BYTES or head[:8] not in (NINFER_MAGIC, NINFER_MAGIC_V4):
+            raise ValueError(f"{path}: not a NInfer v3/v4 entry file")
         (json_bytes,) = struct.unpack("<Q", head[8:16])
         if not 0 < json_bytes <= _MAX_JSON_BYTES:
             raise ValueError(f"{path}: implausible table-of-contents size {json_bytes}")
         raw = f.read(json_bytes)
         if len(raw) != json_bytes:
             raise ValueError(f"{path}: truncated table of contents")
+    if head[:8] == NINFER_MAGIC_V4:
+        raw = _v4_config_json(raw)
     return json.loads(raw.decode("utf-8"))
 
 
@@ -139,7 +157,7 @@ def _from_toc(path: str, toc: dict[str, Any]) -> NinferArtifact:
         model_type=str(cfg.get("model_type") or ""),
         name=str(meta.get("name") or "") if isinstance(meta, dict) else "",
         names_ngram_table=names_table,
-        is_ngram_table="ngram" in comps and "text" not in comps and has_rows,
+        is_ngram_table="ngram" in comps and "text" not in comps,
         proposal=str(proposal.get("domain") or "") if isinstance(proposal, dict) else "",
         moe=n_experts > 1,
         source="header",
@@ -301,7 +319,7 @@ def ninfer_speculation_args(
         if art.proposal:
             args.append("--lm-head-draft")
     elif mode == "dflash2":
-        if art.family == "qwen4":
+        if art.family in ("qwen4", "muse-glimmer"):  # longer Glimmer drafts are slower on an RTX 3090
             n = int(draft_tokens or 0) or 4
             args = ["--spec", "dflash2", "--draft-tokens", str(n), "--draft-min-p", "0.7"]
         else:
@@ -317,12 +335,15 @@ def ninfer_speculation_args(
             args += ["--draft-tokens", str(int(draft_tokens))]
     elif mode == "lookup":
         n_ctx = int(lookup_ngram) if int(lookup_ngram) > 0 else 8
-        args = ["--lookup-ngram", str(n_ctx)]
+        # Without --spec the engine may still load Muse Glimmer's 2.6 GiB drafter.
+        args = (["--spec", "none"] if art.family == "muse-glimmer" else []) + ["--lookup-ngram", str(n_ctx)]
 
     # n-gram copying rides along with any --spec (engine default 15 when --spec is set),
-    # except Qwen4's DFlash2, which drafts with its drafter only and refuses the flag.
-    if ngram_draft_tokens >= 0 and not (art.family == "qwen4" and mode == "dflash2"):
+    # except Qwen4's DFlash2, which refuses the flag, and Muse Glimmer, which has no copy proposals.
+    if ngram_draft_tokens >= 0 and art.family != "muse-glimmer" and not (art.family == "qwen4" and mode == "dflash2"):
         args += ["--ngram-draft-tokens", str(max(0, min(63 if concurrency <= 1 else 15, ngram_draft_tokens)))]
+    if art.family == "muse-glimmer" and mode == "dflash2" and lookup_ngram < 0:
+        lookup_ngram = 8  # an explicit --spec turns off the engine's own default lookup
     if lookup_ngram >= 0 and mode != "lookup":
         args += ["--lookup-ngram", str(max(0, lookup_ngram))]
     report.update(type=mode, args=" ".join(args))

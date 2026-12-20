@@ -6,7 +6,7 @@ import logging
 from comfy_api.latest import ComfyExtension, io
 
 from .curve_attn import KeystoneCurveAttnCache, KeystoneCurveAttnSparse
-from .krea2_edit import KeystoneKrea2Edit, KeystoneKrea2EditOptions
+from .krea2_edit import KeystoneColorMatch, KeystoneKrea2Edit, KeystoneKrea2EditOptions
 from .live_preview import KeystoneLivePreview
 from .loras.node import KeystoneLoras
 from .loras.sidecars import ensure_load_hook as ensure_h3_adaln_sidecar_hook
@@ -38,6 +38,7 @@ KEYSTONE_NODES: list[type[io.ComfyNode]] = [
     KeystoneSaveVideo,
     KeystoneKrea2Edit,
     KeystoneKrea2EditOptions,
+    KeystoneColorMatch,
     KeystoneRefModCreate,
     KeystoneRefModLoad,
 ]

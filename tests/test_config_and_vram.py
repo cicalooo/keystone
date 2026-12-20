@@ -205,6 +205,10 @@ def test_h3_17k_plus_5_duration_snapping_math():
     assert snap_h3_duration(8.0, "up") == (192, 8.0)
     # 6s = 144f -> nearest=141 (5.88s); 10s = 240f -> nearest=243 (10.12s); 2.5s = 60f -> nearest=56 (2.33s)
     assert snap_h3_duration(6.0, "nearest") == (141, 5.88)
+    # H3 is trained on clips up to 15 s: every longer request renders as the 15 s grid length.
+    assert snap_h3_duration(15.0, "nearest") == (362, 15.08)
+    assert snap_h3_duration(60.0, "up") == (362, 15.08)
+    assert snap_h3_duration(60.0, "down") == (345, 14.38)
     assert snap_h3_duration(10.0, "nearest") == (243, 10.12)
     assert snap_h3_duration(2.5, "nearest") == (56, 2.33)
     # Every snapped value must satisfy n >= 5 and n % 17 == 5
@@ -246,7 +250,7 @@ def test_settings_persist_across_restart_ninfer_tae_and_image_configs(tmp_path):
     cfg.krea2.fit_mode = "crop (legacy)"
     cfg.krea2.ref_position = "beside (right of target)"
     cfg.krea2.bypass_edit = True
-    cfg.h3_image.prompt_preset = "h3_img_editorial"
+    cfg.h3_image.prompt_preset = "h3_img_scene"
     save_pipeline_config(cfg)
 
     reloaded = load_pipeline_config(cfg_file)
@@ -265,7 +269,7 @@ def test_settings_persist_across_restart_ninfer_tae_and_image_configs(tmp_path):
     assert reloaded.krea2.fit_mode == "crop (legacy)"
     assert reloaded.krea2.ref_position == "beside (right of target)"
     assert reloaded.krea2.bypass_edit is True
-    assert reloaded.h3_image.prompt_preset == "h3_img_editorial"
+    assert reloaded.h3_image.prompt_preset == "h3_img_scene"
 
 
 def test_legacy_res4com_migration_and_krea2_sampler_lock(tmp_path):

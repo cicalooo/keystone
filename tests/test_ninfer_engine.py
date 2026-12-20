@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import shutil
 import struct
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 KEYSTONE_ROOT = Path(__file__).resolve().parents[1]
 if str(KEYSTONE_ROOT) not in sys.path:
@@ -24,7 +29,8 @@ from pipeline.ninfer_meta import (  # noqa: E402
     ninfer_speculation_args,
     supported_ninfer_spec_modes,
 )
-from pipeline.vision_llm import VisionLLMClient, conversation_cache_key  # noqa: E402
+from pipeline import vision_llm  # noqa: E402
+from pipeline.vision_llm import VisionLLMClient, conversation_cache_key, ninfer_video_clip  # noqa: E402
 
 _ALL_FLAGS = (
     "--spec none|mtp|dflash|dflash2|dspark|dspine --draft-tokens --adaptive-mtp --ngram-draft-tokens --lookup-ngram "
@@ -63,6 +69,19 @@ def _qwen35_model(d: Path) -> Path:
     comps = {"text": {"config": {"architectures": ["Qwen3_5ForCausalLM"], "model_type": "qwen3_5_text"}},
              "vision": {"config": {}}, "mtp": {"config": {}}}
     return _write_ninfer(d / "Huihui-Qwen3.8-27B-abliterated.ninfer", comps, {"text/embed": {}})
+
+
+def _glimmer_v4_model(d: Path) -> Path:
+    """v4 container: a section table whose section 9 is the component JSON."""
+    cfg = json.dumps({"components": {
+        "text": {"config": {"architectures": ["MuseGlimmerForCausalLM"], "model_type": "muse_glimmer"}},
+        "vision": {"config": {}}, "dflash2": {"config": {"block_size": 16}}}, "metadata": {"name": "Muse Glimmer"}}).encode()
+    start = 16 + 2 * 24
+    body = struct.pack("<IIII", 2, 0, 0, 0) + struct.pack("<IIQQ", 1, 1, start, 4)
+    body += struct.pack("<IIQQ", 9, 1, start + 4, len(cfg)) + b"\x00abc" + cfg
+    path = d / "Glimmer-v4.ninfer"
+    path.write_bytes(b"NINFER\x00\x04" + struct.pack("<Q", len(body)) + b"\x00" * 16 + body + b"\x00" * 64)
+    return path
 
 
 def _fake_serve(d: Path, help_text: str = _ALL_FLAGS) -> Path:
@@ -116,6 +135,29 @@ def test_ninfer_speculation_modes(tmp_path):
     assert args[:4] == ["--spec", "mtp", "--draft-tokens", "4"] and "--adaptive-mtp" in args
     args, _ = ninfer_speculation_args(q35, "mtp", draft_tokens=3, ngram_draft_tokens=99, lookup_ngram=8)
     assert args == ["--spec", "mtp", "--draft-tokens", "3", "--ngram-draft-tokens", "63", "--lookup-ngram", "8"]
+
+
+def test_glimmer_v4_only_gets_flags_the_engine_accepts(tmp_path):
+    model = _glimmer_v4_model(tmp_path)
+    art = inspect_ninfer(model)
+    assert art.source == "header" and art.family == "muse-glimmer" and art.name == "Muse Glimmer"
+    assert art.components == ("dflash2", "text", "vision")
+    assert ninfer_speculation_args(art, "lookup")[0] == ["--spec", "none", "--lookup-ngram", "8"]
+    serve = _fake_serve(tmp_path, _ALL_FLAGS + " --embedding-residency --nvfp4-w4a8-int")
+    for residency in ("auto", "overlay", "cpu"):
+        llm = LLMConfig(backend="ninfer", ninfer_serve_bin=str(serve), ninfer_model_path=str(model),
+                        ninfer_prefix_cache_file=str(tmp_path / "prefix.cache"), ninfer_vision_residency=residency, ninfer_ngram_draft_tokens=8)
+        for level in (0, 1, 2):
+            cmd = build_ninfer_serve_command(llm, 24.0, level=level)
+            assert cmd[cmd.index("--vision-residency") + 1] == "resident"
+            assert "--nvfp4-w4a8-int" in cmd
+            i = cmd.index("--spec")
+            if level == 2:
+                assert cmd[i + 1] == "none" and "--lookup-ngram" not in cmd
+            else:
+                assert cmd[i:i + 8] == ["--spec", "dflash2", "--draft-tokens", "4", "--draft-min-p", "0.7", "--lookup-ngram", "8"]
+            assert not {"--lm-head-draft", "--ngram-draft-tokens", "--embedding-residency", "--model-suspend",
+                        "--prefix-cache-file"} & set(cmd)
 
 
 def test_ninfer_command_flag_detection_and_berth_toml(tmp_path):
@@ -324,3 +366,40 @@ def test_engine_lease_wait_reason_reads_berth_engine_log(tmp_path):
         assert client.engine_lease_wait_reason("missing-engine", since) == ""
     finally:
         os.environ["HOME"] = home or ""
+
+
+def _ninfer_merged_tokens(frames: int, w: int, h: int, limit: int) -> int:
+    """ninfer's smart_resize_video: budgets for the frames it sampled, then pads an odd count to even."""
+    padded, cap = (frames + 1) // 2 * 2, limit * 2048
+    gw, gh = round(w / 32) * 32, round(h / 32) * 32
+    if padded * gw * gh > cap:
+        beta = math.sqrt(frames * w * h / cap)
+        gw, gh = (max(32, math.floor(v / beta / 32) * 32) for v in (w, h))
+    return padded * gw * gh // 2048
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="needs ffmpeg")
+@pytest.mark.parametrize("size,seconds", [("1024x576", 7.5), ("576x1024", 11.5), ("1920x1080", 3), ("640x360", 20)])
+def test_video_clip_fits_the_merged_token_limit(tmp_path, monkeypatch, size, seconds):
+    assert _ninfer_merged_tokens(15, 1024, 576, 4096) > 4096  # what ninfer refused
+    monkeypatch.setattr(vision_llm, "_NINFER_VIDEO_CACHE", tmp_path / "cache")
+    src = tmp_path / "src.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=s={size}:r=24:d={seconds}",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(src)], check=True)
+    w, h, _, dur = vision_llm._probe_video(ninfer_video_clip(src, max_merged=4096))
+    assert dur == pytest.approx(min(seconds, 15), abs=0.3)  # no more than H3 reads of a reference
+    sw, sh = map(int, size.split("x"))
+    assert w % 32 == h % 32 == 0 and abs(w / h / (sw / sh) - 1) < 0.15
+    for frames in range(4, math.ceil(dur * 2) + 1):
+        assert _ninfer_merged_tokens(frames, w, h, 4096) <= 4096
+
+
+def test_video_limit_and_context_warning():
+    vlm = VisionLLMClient(LLMConfig(backend="ninfer", ninfer_model_path="/x/Qwen4.ninfer", ninfer_context_length=32768), None)
+    video, image = [{"kind": "video"}], [{"kind": "image"}]
+    assert vlm._clip_max_merged() == 4096
+    assert "32K" in vlm._video_warning(video) and not vlm._video_warning(image)
+    vlm.config.ninfer_context_length = 65536
+    assert not vlm._video_warning(video)
+    vlm.config.backend = "basalt"
+    assert vlm._clip_max_merged() == 0

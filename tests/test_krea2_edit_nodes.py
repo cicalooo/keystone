@@ -13,6 +13,28 @@ for p in (KEYSTONE_ROOT, COMFY_ROOT):
         sys.path.insert(0, str(p))
 
 
+def test_color_match_pulls_tone_back_to_the_source():
+    import torch
+    from keystone_nodes.krea2_edit import core
+
+    torch.manual_seed(0)
+    source = (0.5 + 0.1 * torch.randn(1, 32, 24, 3)).clamp(0, 1)  # flat, muted
+    burnt = ((source - 0.5) * 2.2 + 0.58).clamp(0, 1)             # contrast blown, brighter
+    burnt[..., 0] = (burnt[..., 0] * 1.15).clamp(0, 1)            # warm cast
+    fixed = core.match_color(burnt, source, 1.0)
+    assert fixed.shape == burnt.shape and fixed.dtype == burnt.dtype
+    err = lambda a: (a.mean(dim=(1, 2)) - source.mean(dim=(1, 2))).abs().max().item()  # noqa: E731
+    assert err(fixed) < 0.01 < err(burnt)
+    assert abs(fixed.std().item() - source.std().item()) < 0.01 < abs(burnt.std().item() - source.std().item())
+    assert torch.equal(core.match_color(burnt, source, 0.0), burnt)
+    half = core.match_color(burnt, source, 0.5)
+    assert err(fixed) < err(half) < err(burnt)
+    # A batch is matched to the first reference; an alpha channel passes through untouched.
+    rgba = torch.cat([burnt.repeat(2, 1, 1, 1), torch.ones(2, 32, 24, 1)], dim=-1)
+    out = core.match_color(rgba, source.repeat(3, 1, 1, 1), 1.0)
+    assert out.shape == rgba.shape and torch.equal(out[..., 3:], rgba[..., 3:])
+
+
 def test_krea2_edit_core_modes_geometry_and_patches():
     import torch
     from keystone_nodes.krea2_edit import core

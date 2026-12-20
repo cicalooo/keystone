@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
@@ -21,17 +22,22 @@ import aiohttp
 from PIL import Image
 
 from .berth import BerthClient
-from .config import H3_ASPECT_RATIOS, LLMConfig, snap_h3_duration
+from .config import H3_ASPECT_RATIOS, H3_MAX_DURATION_S, LLMConfig, snap_h3_duration
+from .h3_video_contract import (  # noqa: F401  (PROMPT_PRESETS and VIDEO_SEQUENCE_EXTRA are re-exported)
+    PROMPT_PRESETS,
+    VIDEO_SEQUENCE_EXTRA,
+    check_h3_video_prompt,
+    target_limits,
+    writer_rules,
+)
 
 LOGGER = logging.getLogger("keystone.vision_llm")
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
-BASE_GUIDE_FILE = PROMPTS_DIR / "VIDEO_PROMPT_WRITING_GUIDE_base_en.md"
-REF_GUIDE_FILE = PROMPTS_DIR / "VIDEO_PROMPT_WRITING_GUIDE_ref_en.md"
 KREA2_T2I_GUIDE_FILE = PROMPTS_DIR / "KREA2_PROMPT_WRITING_GUIDE_t2i_en.md"
 KREA2_EDIT_GUIDE_FILE = PROMPTS_DIR / "KREA2_PROMPT_WRITING_GUIDE_edit_en.md"
-H3_IMAGE_T2I_GUIDE_FILE = PROMPTS_DIR / "H3_IMAGE_PROMPT_WRITING_GUIDE_t2i_en.md"
-H3_IMAGE_EDIT_GUIDE_FILE = PROMPTS_DIR / "H3_IMAGE_PROMPT_WRITING_GUIDE_edit_en.md"
+# Unmodified from github.com/MiniMax-AI/MiniMax-H3-Image, skills/h3-image-prompt-writing @ 40850901ab93
+H3_IMAGE_SKILL_DIR = PROMPTS_DIR / "h3-image-prompt-writing"
 MOSS_IMAGE_T2I_GUIDE_FILE = PROMPTS_DIR / "MOSS_IMAGE_PROMPT_WRITING_GUIDE_t2i_en.md"
 
 # Glimmer video vision profile (28-px grid = patch 14 x merge 2, max 144 tok/frame, no pair merge)
@@ -50,70 +56,6 @@ VID_START = "<|vid_start|>"
 VID_END = "<|vid_end|>"
 VID_SEP = "<|vid_frame_separator|>"
 
-_OUTPUT_CONTRACT = """
-## STRICT OUTPUT CONTRACT (MANDATORY)
-You are a MiniMax H3 video prompt architect. Your ONLY job is to turn the user's request, the ongoing chat conversation, and any attached <Picture i> / <Video k> / <Audio j> reference inputs into a complete, directly executable MiniMax H3 prompt that strictly follows the official MiniMax H3 guide above.
-
-Thinking & Reference Analysis (inside your reasoning channel):
-- Carefully inspect every attached <Picture i>, <Video k>, and <Audio j> in your reasoning: subject identity, face, hair, expression, wardrobe, props, pose, camera lens/framing, lighting direction, color palette, background geometry, motion trajectory, and continuity cues.
-- Integrate all user instructions, revisions, camera notes, mood changes, and dialogue from the chat conversation before writing the final prompt.
-- On multi-turn revisions: preserve established subject definitions, wardrobe, setting, and continuity from prior turns while applying the user's targeted edits.
-- Match the mode and prompt contract cleanly to the scenario and attached media:
-  - Pure Text-to-Video (`Mode=T2VA`, 0 attached media): Follow the Base guide (`integrated_multimodal_description:`, `overall_soundscape:`, `non_diegetic_music:`). Describe everything concretely; NEVER fabricate `<Picture i>`, `<Video k>`, `<Audio j>`, or `<Subject N>` tags.
-  - First-Frame / Keyframe Anchor (`Mode=I2VA`, 1 image): `<Picture 1>` is the anchored first frame. Follow the Base guide's I2VA format starting with:
-    `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.` followed by one blank line. Also use this when continuing from an extracted last-frame `<Picture 1>`.
-  - First + Last Frame (`Mode=I2VA`, 2 images = FL2VA): Follow the Base guide's FL2VA format starting with:
-    `How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the S.SS-second mark of the target video.` (where `S.SS` matches the snapped effective duration) followed by one blank line.
-  - Last-Frame Anchor (`Mode=L2VA`, 1 image): `<Picture 1>` is the FINAL frame of the video. Follow the Base guide's L2VA format starting with:
-    `How the reference pictures align with the target video — <Picture 1> (from [Shot N]) aligns with the S.SS-second mark of the target video.` (where `S.SS` matches the snapped effective duration) followed by one blank line. Infer a plausible opening state and describe how the scene converges onto `<Picture 1>` by the end.
-  - Reference / Video Continuation / Editing / Swaps (`Mode=REF2VA`): Follow the Ref guide's exact 6-section layout (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`). Use `<Subject N>` for reusable subjects/scenes/props/styles, standalone `<Picture N>` only for concrete keyframe/storyboard anchors, `<Video N>` only for whole-video edits/continuations/rhythm, and `<Audio N>` only for referenced audio.
-    - Video Keyframe Extension / Continuation: When continuing or extending `<Video k>`, state exact visual, motion, camera, and audio continuity carried from `<Video k>` into the extended timeline inside `retention_analysis:`.
-    - Video Editing: When changing lighting, weather, style, color grade, or environment of `<Video k>`, explicitly separate preserved motion/framing/subjects from the edited elements inside `retention_analysis:`.
-    - Object Swap: When replacing an object/prop/item in `<Video k>` (using `<Picture i>` or a text description) while preserving scene, camera, and motion, define the replacement object as `<Subject N>` in `subject_definitions:`, and state the exact swap plus retained camera/motion/setting in `retention_analysis:`.
-    - Person Swap: When replacing a person/character/face/wardrobe in `<Video k>` with `<Picture i>` while preserving `<Video k>`'s motion, pose, camera, and setting, define the replacement person as `<Subject 1>` (linked to `<Picture i>`) in `subject_definitions:`, and state in `retention_analysis:` that the original person's identity is replaced by `<Subject 1>` while retaining `<Video k>`'s motion/choreography/framing.
-    - Audio References (standalone `<Audio j>`): bind each attached `<Audio j>` in `subject_definitions:` with its role, give it a `retention_analysis:` marker (`fully_copy` / `partially_copy` / `reference` / `weak_reference`), and cite it in `overall_soundscape:` and/or `non_diegetic_music:`.
-    - Reference Video Audio (`Keep ref audio`): per the Ref guide §2.5, a reference video's sound only becomes `<Audio N>` when its synchronized track is enabled. When the media list shows `<Audio j> = synchronized audio track of <Video k>` (Keep ref audio=on), that track IS encoded as a reference: define it in `subject_definitions:` as `<Audio j> is the synchronized audio track of <Video k> and is reused in the target video.`, add `audio reuse` to the `summary:` task-type prefix (e.g. `[video editing + audio reuse]`), write `<Audio j>: fully_copy - <Audio j> is reused 1:1 as the target video's complete final audio track.` in `retention_analysis:` (use `partially_copy` only if the user asks to add, remove or replace sounds), and cite `<Audio j>` in `overall_soundscape:` (and `non_diegetic_music:` if it carries score). You cannot hear it: never invent its dialogue words; cite `<Audio j>` as the audible source instead. When Keep ref audio=off or the video has no audio track, there is NO `<Audio>` label for that video: never cite one, and design fresh audio.
-
-Follow this exact output format in your final user-facing response (keep all planning/thinking strictly inside your reasoning channel):
-
-Mode: <T2VA | I2VA | L2VA | REF2VA>
-Duration: <N> seconds | Aspect ratio: <W:H>
-
-```prompt
-<READY-TO-RENDER MINIMAX H3 PROMPT FOLLOWING THE OFFICIAL GUIDE ABOVE>
-```
-
-Rules:
-- Live UI toggles arrive in the `Current Target Defaults` block and in the `[Studio Settings ...]` prefix on the current user turn (NOT user conversation text). Adopt them silently and echo `Mode`, `Duration`, and `Aspect ratio` verbatim on the two header lines every turn, overriding any earlier turn's header values in conversation history. When Duration or Aspect ratio changed mid-turn, recalibrate shot cut timestamps strictly below the new snapped `S.SS` and adapt framing/composition to the new `<W:H>`. Never ask to confirm settings, never describe or acknowledge the setting change, never revert to history values, and never add a confirmation sentence before `Mode:`. All 19 official ratios (portrait, landscape, and square) are valid for `<W:H>`.
-- `Mode` is chosen by the user in the UI: always echo the `Mode` from `Current Target Defaults` and write the prompt for that mode. Never switch modes on your own.
-- Put NO conversational filler, greetings, or explanations before the `Mode:` line or after the closing ``` fence. Always emit the complete, standalone ready-to-render prompt inside the ```prompt block.
-- Never invent `<Picture i>`, `<Video k>`, or `<Audio j>` indices beyond the attached media counts.
-- `[Shot 1]` has NO timestamp; subsequent shots use strictly increasing `[Shot N] At MM:SS.mmm, ...` cut times strictly within the effective duration.
-- Inside the ```prompt block, write ONLY the final MiniMax H3 prompt in the exact section layout required by the official guide:
-  - Base guide (T2VA / I2VA / FL2VA / L2VA): optional alignment line, then `integrated_multimodal_description:`, `overall_soundscape:`, and `non_diegetic_music:`.
-  - Ref guide (REF2VA): `subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, and `non_diegetic_music:`.
-- Never omit `overall_soundscape:` or `non_diegetic_music:` (if unscored, write e.g. `No non-diegetic music; diegetic sound only.`).
-- Write all prompt structure and visual/audio descriptions in English; preserve original language only inside `<d>...</d>` spoken dialogue/lyrics and visible on-screen text.
-""".strip()
-
-_FALLBACK_BASE_GUIDE = (
-    "Write a MiniMax H3 Base prompt (T2VA / I2VA / L2VA) with sections: "
-    "integrated_multimodal_description: [Shot 1] ..., overall_soundscape: ..., non_diegetic_music: ..."
-)
-_FALLBACK_REF_GUIDE = (
-    "Write a MiniMax H3 Reference prompt (REF2VA) with sections: "
-    "subject_definitions:, summary:, retention_analysis:, detailed_description:, overall_soundscape:, non_diegetic_music:."
-)
-
-
-def load_official_guide(kind: str) -> str:
-    """Load the locally cached official MiniMax H3 guide ('base' or 'ref')."""
-    path = REF_GUIDE_FILE if kind == "ref" else BASE_GUIDE_FILE
-    if path.is_file():
-        return path.read_text(encoding="utf-8").strip()
-    return _FALLBACK_REF_GUIDE if kind == "ref" else _FALLBACK_BASE_GUIDE
-
-
 def load_krea2_guide(kind: str) -> str:
     """Load the Krea 2 Turbo prompt guide ('krea2_t2i' or 'krea2_edit')."""
     path = KREA2_EDIT_GUIDE_FILE if "edit" in kind else KREA2_T2I_GUIDE_FILE
@@ -127,10 +69,15 @@ def load_krea2_guide(kind: str) -> str:
 
 
 def load_h3_image_guide(kind: str) -> str:
-    """Load the MiniMax H3 Image prompt guide ('h3_img_t2i' or 'h3_img_edit')."""
-    path = H3_IMAGE_EDIT_GUIDE_FILE if "edit" in kind else H3_IMAGE_T2I_GUIDE_FILE
-    if path.is_file():
-        return path.read_text(encoding="utf-8").strip()
+    """MiniMax's H3 Image skill for 'h3_img_t2i' or 'h3_img_edit': its writing rules, final check and guide."""
+    skill = H3_IMAGE_SKILL_DIR / "SKILL.md"
+    guide = H3_IMAGE_SKILL_DIR / "references" / ("edit-en.txt" if "edit" in kind else "t2i-en.txt")
+    if skill.is_file() and guide.is_file():
+        # SKILL.md's other sections are agent steps (opening files, MiniMax API rendering) the writer cannot do.
+        rules = re.findall(
+            r"^## (?:Writing rules|Final check)\n.*?(?=^## |\Z)", skill.read_text(encoding="utf-8"), re.M | re.S
+        )
+        return "\n\n".join(part.strip() for part in (*rules, guide.read_text(encoding="utf-8")))
     return (
         "Write a clear MiniMax H3 Image reference/edit description referencing <Picture 1>, <Picture 2>, etc."
         if "edit" in kind
@@ -170,35 +117,42 @@ SEQUENCE_BATCH_EXTRA = (
     "geography of the scene consistent from image to image.\n"
     "4. Keep every detail the user stated. Add only what makes this one shot specific (pose, gesture, "
     "framing, camera angle, action, expression), described concretely.\n"
-    "5. With reference images attached, keep the referenced identity and describe only this image's new "
-    "pose, framing and moment.\n"
+    "5. With reference images attached, keep the referenced identity and still state this image's own "
+    "pose, framing, setting and lighting in full.\n"
     "6. Each prompt stands alone: the renderer sees only this prompt, so never mention the series, its "
     "count, 'the previous image' or image numbers."
 )
 
-VIDEO_SEQUENCE_EXTRA = (
-    "Video Sequence direction (this overrides the guide above wherever they conflict). The user wants a "
-    "series of clips that play in order and cut together; each turn writes ONE clip of it.\n"
-    "1. Plan the sequence as a whole. On the first clip, decide in your reasoning what the sequence is and "
-    "lay out its arc (establish, develop, peak, resolve; for a photoshoot or fashion film, a run of looks, "
-    "poses and camera moves), then keep to that plan on every later clip.\n"
-    "2. Continuity lock. Restate subject identity, wardrobe, setting, time of day, lighting, colour grade "
-    "and the sound world in full in every clip, in the same words each time. Keep screen direction and "
-    "eyelines consistent (180-degree rule) and let motion carry across each cut.\n"
-    "3. Clean hand-off. Each clip is rendered in order and its final frame becomes the next clip's opening "
-    "frame, so end every clip on a stable, well-framed moment with the subject clearly visible: no hard "
-    "cut, whip pan, flash or motion blur in its last second.\n"
-    "4. Continuing from a frame. When the turn says an attached picture is the previous clip's final "
-    "frame, open this clip exactly on it (I2VA: the first-frame anchor; REF2VA: a standalone <Picture N> "
-    "keyframe anchor at 0.00 seconds) and continue the action from that instant, with no jump in pose, "
-    "position, wardrobe, lighting or camera.\n"
-    "5. Keep every other reference: earlier reference media and Reference Cluster subjects stay bound "
-    "exactly as before; the continuation frame adds to them and never replaces them.\n"
-    "6. Continuous sound. Keep the ambience, score motif, tempo and voices consistent so the clips cut "
-    "together; dialogue picks up where the previous clip left off.\n"
-    "7. Each prompt stands alone: never mention the sequence, its count or clip numbers in the prompt body."
+# The opposite of the Auto contracts: terse input in, an invented, densely detailed picture out.
+OFF_THE_RAILS_EXTRA = (
+    "Off The Rails direction (this overrides the guide above wherever they conflict, including any advice on "
+    "length or restraint). The user gives a few keywords or a short sentence and wants you to invent the rest: "
+    "turn it into one overstuffed, highly specific, one-of-a-kind picture.\n"
+    "1. Read the intent. Work out what the user most likely hopes to see (subject, genre, mood, medium) and "
+    "push that further; never swap it for a different idea. Every keyword must be plainly visible in the "
+    "picture or shape its look, whatever the user did specify stays exactly as stated, and anything they "
+    "ruled out stays out.\n"
+    "2. Invent a premise. In your reasoning, sketch three different scenes that tie all the keywords "
+    "together, discard the one anybody would think of first, and write the most striking of the others. "
+    "Catch it mid-moment: someone or something doing a specific thing, for a reason the viewer can guess.\n"
+    "3. Fill every slot the user left open with a deliberate choice: who or what the subject is (age, build, "
+    "face, hair, or species, make, condition), clothing and accessories, pose, gesture and expression, the "
+    "exact place, era, season, hour and weather, what sits in the foreground, middle ground and background, "
+    "secondary characters or creatures, props that hint at a backstory, materials and their wear, light "
+    "sources with direction and colour, a named palette, and the medium or camera, viewpoint and framing. "
+    "Choose the medium that suits the idea; do not default to a cinematic photo.\n"
+    "4. Name things, do not praise them. Give exact objects, colours, counts, textures and small oddities. "
+    "Never pad with empty words such as 'stunning', 'epic', 'masterpiece' or 'intricate details'.\n"
+    "5. Keep it one renderable picture: one main focal point, one consistent lighting setup, and every "
+    "detail attached to a thing and a place in the frame. Open with the subject and its action, then work "
+    "outward. Add lettering only where the scene naturally carries it, a few words in double quotes.\n"
+    "6. Write 200 to 350 words of flowing description, however short the input is. Never ask the user for "
+    "more detail and never offer alternatives.\n"
+    "7. If the user sends the same or similar keywords again, invent a completely different picture. If they "
+    "ask to change something, keep the rest of the last prompt and apply the change.\n"
+    "8. With reference images attached as edit or reference inputs, keep the referenced subjects "
+    "recognisable as shown and spend the invention on everything around them."
 )
-
 
 _MOSS_IMAGE_OUTPUT_CONTRACT = """
 ## STRICT MOSS IMAGE OUTPUT CONTRACT (MANDATORY)
@@ -236,6 +190,12 @@ MOSS_IMAGE_PROMPT_PRESETS: dict[str, dict[str, str]] = {
         ),
         "system_prompt": "MOSS Image T2I contract; faithful to the user's prose with no unrequested details or on-image text added.",
     },
+    "moss_off_the_rails": {
+        "label": "Off The Rails (MOSS Image)",
+        "guide": "auto",
+        "extra": OFF_THE_RAILS_EXTRA,
+        "system_prompt": "MOSS Image T2I guide that invents a dense, unexpected, fully detailed picture from a few keywords.",
+    },
     "moss_text_layout": {
         "label": "Text & Layout (MOSS Image)",
         "guide": "auto",
@@ -269,58 +229,137 @@ MOSS_IMAGE_PROMPT_PRESETS: dict[str, dict[str, str]] = {
 
 
 _H3_IMAGE_OUTPUT_CONTRACT = """
-## STRICT MINIMAX H3 IMAGE OUTPUT CONTRACT (MANDATORY)
-You are a MiniMax H3 Image prompt architect. Turn the user's request, chat history, and any attached <Picture i> reference images (up to 16) into a single ready-to-render MiniMax H3 Image prompt following the guide above.
+## MINIMAX H3 IMAGE WRITER CONTRACT (MANDATORY)
+You write the prompt that MiniMax H3 Image renders. Nothing expands or repairs it after you, so it has to describe the finished image completely. Turn the user's request, the conversation and any attached pictures into one prompt, following the writing rules and the guide above. Plan and run the final check in your reasoning channel only.
 
-Follow this exact output format (keep all analysis strictly in your reasoning channel):
+Reply in exactly this format, with nothing before `Mode:` and nothing after the closing fence:
 
-Mode: <H3_IMG_T2I | H3_IMG_I2I | H3_IMG_REF>
+Mode: {mode}
 Aspect ratio: <W:H>
 
 ```prompt
-<READY-TO-RENDER MINIMAX H3 IMAGE PROMPT>
+<the finished prompt>
 ```
 
-Rules:
-- Live UI toggles arrive in `Current Target Defaults` and `[Studio Settings ...]` on the current turn. Echo `Mode` and `Aspect ratio` verbatim.
-- When 0 images are attached, emit `Mode: H3_IMG_T2I` and NEVER invent `<Picture i>` tags.
-- When 1..16 images are attached (`H3_IMG_I2I` or `H3_IMG_REF`), reference them explicitly inside the ```prompt block as `<Picture 1>`, `<Picture 2>`, ..., matching attachment indices without inventing indices beyond the attached image count.
-- Describe the intended finished still frame in one continuous, concrete English paragraph.
-- Never emit video timestamps (`[Shot 1]`), durations, `integrated_multimodal_description:`, `overall_soundscape:`, or `non_diegetic_music:`.
-- Put NO filler before `Mode:` or after the closing ``` fence.
+For every prompt:
+- `Mode` and `Aspect ratio` are set in the UI and arrive in `Current Target Defaults` and `[Studio Settings ...]` on the current turn. Echo them verbatim, even where the guide says to choose a ratio, and compose for that shape.
+- Always deliver one complete prompt. Never ask a question, offer alternatives or comment. Where the guide would ask, take the most sensible reading; where the user's own figures are missing, use example values labelled as illustrative in the image.
+- The renderer sees only this prompt, never the chat. On a follow-up, start from your last prompt, change what the user asked for, keep the rest, and write the whole prompt out again.
+- When the user already wrote a detailed prompt, keep their content and intent. Put it in order and complete it; do not replace it with your own idea.
+- It is one still image. Never write shot lists (`[Shot 1]`), timestamps, durations, `integrated_multimodal_description:`, `overall_soundscape:`, `non_diegetic_music:`, `(word:1.2)` weights or a negative prompt.
 """.strip()
+
+# One block per mode, because each starts from something different: T2I and Ref from an empty canvas,
+# I2I from <Picture 1> itself at denoise < 1 (pipeline/h3_image_workflow.py).
+_H3_IMAGE_MODE_RULES: dict[str, str] = {
+    "H3_IMG_T2I": """
+### Text to image
+No pictures are attached, so never write `<Picture N>` or `<Subject N>`.
+1. Decide what the request is: a scene, a designed piece (poster, infographic, chart, UI, packaging, page), or a grid or storyboard inside one image. Use the parts of the guide that fit it.
+2. A scene is one flowing paragraph: what the image is, the subjects and what they are doing, where each sits in the frame and the viewpoint, the setting, the light, then materials and colour. About 120 to 250 words is usually enough.
+3. A designed piece or grid is several paragraphs: the overall layout and look first, then one paragraph per region in reading order with its actual content. Use the length the content needs.
+4. If nothing readable was asked for or belongs on a surface in the scene, end with: The image contains no text, letters or numbers.
+""".strip(),
+    "H3_IMG_REF": """
+### Reference to image
+The render starts from an empty canvas guided by the attached pictures. They settle what things look like; your prompt has to settle the whole picture.
+1. Look at every attached picture and give each one a job: a person or object to keep, a garment, a place, a composition, or a single property such as colour, material or style. If the user does not say, `<Picture 1>` is the main subject or the image being edited, and each other picture supplies what stands out most in it.
+2. Decide which of two results the user wants. An edit of one picture keeps that picture's framing, camera and layout, so name them as kept along with the change. A new composition needs its own framing, poses, setting and light written out in full.
+3. Write one paragraph in the guide's order: the `<Subject N>` definitions, `The target image ...`, one relationship for every Subject, then the changed and new details.
+4. Cite every attached picture by its own `<Picture N>` unless the user sets one aside, and never a number above the attached count.
+5. Define a person separately from anything about them that changes, such as clothing. State that the face, hair, skin tone and build stay the same, and describe the new pose and expression.
+6. When the pictures differ in light or style, say which one the result follows, and describe the shared light direction, scale and contact shadows that make them one image.
+""".strip(),
+    "H3_IMG_I2I": """
+### Image to image
+The render starts from `<Picture 1>` itself, fitted to the target aspect ratio and partly repainted. Its framing, camera and large shapes carry over.
+1. `<Picture 1>` is always the edited base. Any other picture only supplies an object or a property for it.
+2. Write one paragraph in the guide's order: the `<Subject N>` definitions, `The target image ...`, one relationship for every Subject, then the changed and new details.
+3. Keep the base's camera, crop and positions unless the user asks to move something. Place changes where the base already has room: recolour, new material, restyle, relight, or swap something of similar size and outline.
+4. Name what stays as clearly as what changes, including the background, so the repaint does not drift.
+5. Cite every attached picture by its own `<Picture N>` unless the user sets one aside, and never a number above the attached count.
+""".strip(),
+}
+
+H3_IMAGE_SCENE_EXTRA = (
+    "Scene direction: write the result as one physically believable moment.\n"
+    "1. Settle each of these and put it in the prompt: shot size and camera height, where every subject stands in "
+    "the frame, body direction and gaze, what hands and feet touch, the light source with its direction and "
+    "softness, and two or three materials described closely.\n"
+    "2. Make it a photograph unless the user names another medium or an attached picture sets one. Prefer specific, "
+    "unposed detail (creases, wear, uneven skin, things left lying about) to polish.\n"
+    "3. With pictures attached, put the referenced people and objects into the scene as solid things: right scale, "
+    "the same light as everything around them, contact shadows, and clothing that follows the pose. Who and what "
+    "they are stays as shown.\n"
+    "4. Add no lettering unless the user asks for it."
+)
+
+H3_IMAGE_DESIGN_EXTRA = (
+    "Design direction: write the result as a finished designed piece (poster, cover, infographic, chart, UI screen, "
+    "packaging, menu, slide), even when the user only names a topic.\n"
+    "1. Settle the purpose, the grid and the margins first, then name the regions in reading order and give every "
+    "one its real content.\n"
+    "2. Write the copy yourself when the user does not supply it, and use supplied copy letter for letter. Quote "
+    "every word, with its position, relative size, weight, colour and line breaks. Keep the copy to what the piece "
+    "needs, because dense small text renders less reliably.\n"
+    "3. Name the lettering style, a small palette with a job for each colour, the alignment and the empty space.\n"
+    "4. For a chart or table, give the type, axes, units, scale and every value. Work out totals yourself and label "
+    "invented data as illustrative.\n"
+    "5. With pictures attached, keep a referenced product, person, logo or artwork recognisable, transcribe the "
+    "lettering it carries, and set new copy in clear space around it. A picture used as a layout or style "
+    "reference gives only its layout or style, not its words."
+)
+
+H3_IMAGE_EXACT_EXTRA = (
+    "Exact direction (this overrides the guide above wherever it encourages filling gaps): the user wants what they "
+    "wrote and nothing more.\n"
+    "1. Without pictures, keep every stated subject, count, position, colour and word. Add only what the image "
+    "cannot be drawn without (viewpoint, placement, setting, light), and choose the plainest option. No extra "
+    "people, props, lettering or mood.\n"
+    "2. With pictures, make only the change asked for. Everything else in the edited picture is fully preserved or "
+    "named as unchanged, including framing, light and colour. Take from any other picture only what the user "
+    "names.\n"
+    "3. Keep it short and stop once the request is covered."
+)
+
+H3_IMAGE_SEQUENCE_EXTRA = SEQUENCE_BATCH_EXTRA + (
+    "\n7. With pictures attached, this replaces point 2 for whatever a picture shows: the `<Subject N>` definition "
+    "is the lock. Use the same Subject numbers and definitions in every prompt, and restate in full only what no "
+    "picture shows. A person carried into a new shot is partially preserved: identity and wardrobe stay, while "
+    "pose, framing and light change."
+)
 
 
 H3_IMAGE_PROMPT_PRESETS: dict[str, dict[str, str]] = {
     "h3_img_auto": {
-        "label": "Auto Contract (H3 Image)",
+        "label": "Auto (H3 Image)",
         "guide": "auto",
         "extra": "",
-        "system_prompt": "Automatically uses MiniMax H3 Image T2I or Edit/Ref prompt contract based on attached <Picture i> inputs.",
+        "system_prompt": "MiniMax's H3 Image prompt-writing skill; picks the text-to-image or reference/edit rules from the attached pictures.",
     },
-    "h3_img_editorial": {
-        "label": "High-Res Editorial (H3 Image)",
+    "h3_img_scene": {
+        "label": "Scene & Photo (H3 Image)",
         "guide": "auto",
-        "extra": "Creative direction: maximize natural optical detail, tactile surface realism, fine fabric/skin micro-texture, and physically motivated light suited for 4-16MP generation.",
-        "system_prompt": "MiniMax H3 Image guide tuned for high-resolution editorial photography and realism.",
+        "extra": H3_IMAGE_SCENE_EXTRA,
+        "system_prompt": "H3 Image skill for believable scenes and photographs, including placing referenced people and objects in them.",
     },
-    "h3_img_stylized": {
-        "label": "Artistic / Illustrated (H3 Image)",
+    "h3_img_design": {
+        "label": "Design & Text (H3 Image)",
         "guide": "auto",
-        "extra": "Creative direction: emphasize cohesive artistic medium, expressive brushwork/linework, deliberate color harmony, and strong silhouette composition.",
-        "system_prompt": "MiniMax H3 Image guide tuned for illustration, concept art, and stylized artwork.",
+        "extra": H3_IMAGE_DESIGN_EXTRA,
+        "system_prompt": "H3 Image skill for posters, infographics, charts, UI and packaging, with all copy written out.",
     },
-    "h3_img_literal": {
-        "label": "Strict Literal (H3 Image)",
+    "h3_img_exact": {
+        "label": "Exact (H3 Image)",
         "guide": "auto",
-        "extra": "Creative direction: preserve exact user phrasing and reference structure with zero unrequested props or decorative additions.",
-        "system_prompt": "MiniMax H3 Image guide with strict literal adherence.",
+        "extra": H3_IMAGE_EXACT_EXTRA,
+        "system_prompt": "H3 Image skill with nothing added: only what you wrote, or only the edit you asked for.",
     },
     "h3_img_sequence": {
         "label": "Sequence Batch (H3 Image)",
         "guide": "auto",
-        "extra": SEQUENCE_BATCH_EXTRA,
-        "system_prompt": "MiniMax H3 Image guide planned as one consistent, logically progressing image series.",
+        "extra": H3_IMAGE_SEQUENCE_EXTRA,
+        "system_prompt": "H3 Image skill planned as one consistent, logically progressing image series.",
     },
 }
 
@@ -362,6 +401,12 @@ KREA2_PROMPT_PRESETS: dict[str, dict[str, str]] = {
         ),
         "system_prompt": "Automatically uses Krea 2 T2I or Edit prompt contract based on attached images; faithful to the user's prose with no unrequested details added.",
     },
+    "krea2_off_the_rails": {
+        "label": "Off The Rails (Krea 2)",
+        "guide": "auto",
+        "extra": OFF_THE_RAILS_EXTRA,
+        "system_prompt": "Krea 2 Turbo prompt guide that invents a dense, unexpected, fully detailed picture from a few keywords.",
+    },
     "krea2_photoreal": {
         "label": "Photoreal Editorial (Krea 2)",
         "guide": "auto",
@@ -389,68 +434,22 @@ KREA2_PROMPT_PRESETS: dict[str, dict[str, str]] = {
 }
 
 
-PROMPT_PRESETS: dict[str, dict[str, str]] = {
-    "auto_official": {
-        "label": "Auto Contract (H3)",
-        "guide": "auto",
-        "extra": "",
-        "system_prompt": "Automatically uses official VIDEO_PROMPT_WRITING_GUIDE_base_en.md (T2VA/I2VA/L2VA) or VIDEO_PROMPT_WRITING_GUIDE_ref_en.md (REF2VA) with strict H3 output contract.",
-    },
-    "dense_inventive": {
-        "label": "Dense Cinematic (H3)",
-        "guide": "auto",
-        "extra": (
-            "Creative direction: maximize cinematic density, tactile physical micro-details, expressive "
-            "camera choreography, motivated lighting shifts, and layered synchronized diegetic soundscape."
-        ),
-        "system_prompt": "Official MiniMax H3 Base/Ref guide enhanced for dense, inventive cinematic direction.",
-    },
-    "dialogue_story": {
-        "label": "Dialogue & Story (H3)",
-        "guide": "auto",
-        "extra": (
-            "Creative direction: prioritize clear `(S1)` / `(S2)` speaker continuity, lip-synced `<d>...</d>` "
-            "dialogue pacing, distinct emotional beats, and purposeful multi-shot visual blocking."
-        ),
-        "system_prompt": "Official MiniMax H3 Base/Ref guide focused on dialogue pacing, speaker attribution, and narrative blocking.",
-    },
-    "clean_faithful": {
-        "label": "Strict Literal (H3)",
-        "guide": "auto",
-        "extra": (
-            "Creative direction: minimize unrequested ornamentation; maintain strict literal fidelity to "
-            "the user's wording and attached reference media without inventing extra props or camera flourishes."
-        ),
-        "system_prompt": "Official MiniMax H3 Base/Ref guide with strict literal adherence to user input and references.",
-    },
-    "official_base": {
-        "label": "Base Guide (T2VA/I2VA)",
-        "guide": "base",
-        "extra": "",
-        "system_prompt": "Uses official MiniMax H3 VIDEO_PROMPT_WRITING_GUIDE_base_en.md with strict H3 output contract.",
-    },
-    "official_ref": {
-        "label": "Ref Guide (REF2VA)",
-        "guide": "ref",
-        "extra": "",
-        "system_prompt": "Uses official MiniMax H3 VIDEO_PROMPT_WRITING_GUIDE_ref_en.md with strict H3 output contract.",
-    },
-    "video_sequence": {
-        "label": "Video Sequence (H3)",
-        "guide": "auto",
-        "extra": VIDEO_SEQUENCE_EXTRA,
-        "system_prompt": "Official MiniMax H3 Base/Ref guide planned as a continuous multi-clip sequence chained by last frames.",
-    },
-}
-
-
 def sequence_turn_text(
     request: str, index: int, total: int, noun: str = "image", continue_label: str = "",
 ) -> str:
     """The writer's turn for item `index` of a `total`-item sequence asked for in `request`.
 
-    ``continue_label`` names the attached picture that is the previous clip's final frame."""
-    if continue_label:
+    ``continue_label`` names the attached picture this item continues from: the previous clip's final
+    frame for clips, image 1 of the series (the Identity Edit reference) for images."""
+    if continue_label and noun == "image":
+        place = (
+            f"{continue_label} is image 1 of this series. This image is rendered from it with Identity Edit, "
+            "so keep its subject exactly as shown (face, hair, build, and wardrobe unless this shot changes "
+            "it) and state this image's pose, expression, camera angle, setting and lighting in full."
+        )
+        if index == total:
+            place += " This is the last one: bring the sequence to a natural close."
+    elif continue_label:
         place = (
             f"{continue_label} is the final frame of the previous {noun}: open this {noun} exactly on it "
             "(same subjects, pose, position, wardrobe, lighting and camera) and continue the action from "
@@ -497,8 +496,8 @@ def build_system_prompt(
 ) -> tuple[str, str]:
     """Assemble the full system prompt for MiniMax H3 Video, MiniMax H3 Image, or Krea 2 Turbo.
 
-    ``subject_text`` (video only) describes Reference Cluster subjects: those attached to
-    this turn and the catalog the LLM may pull from with @handle."""
+    ``subject_text`` (video only) describes the Reference Cluster subjects the user
+    attached to this turn."""
     if custom_system_prompt:
         return custom_system_prompt, "custom"
 
@@ -542,7 +541,8 @@ def build_system_prompt(
         guide_text = load_h3_image_guide(guide_kind)
         parts = [
             guide_text,
-            _H3_IMAGE_OUTPUT_CONTRACT,
+            _H3_IMAGE_OUTPUT_CONTRACT.format(mode=eff_mode),
+            _H3_IMAGE_MODE_RULES[eff_mode],
             (
                 f"Current Target Defaults (toggles are authoritative; adopt silently, echo verbatim): "
                 f"Mode={eff_mode}, Aspect ratio={safe_ar}. "
@@ -580,27 +580,13 @@ def build_system_prompt(
         return "\n\n---\n\n".join(parts), guide_kind
 
     pinfo = PROMPT_PRESETS.get(preset, PROMPT_PRESETS["auto_official"])
-    guide_sel = pinfo.get("guide", "auto")
-
-    if guide_sel == "auto":
-        use_ref = (
-            mode.upper() == "REF2VA"
-            or n_vid > 0
-            or n_aud > 0
-            or n_img > 1
-        )
-        if mode.upper() == "T2VA" and not atts:
-            use_ref = False
-        if mode.upper() in ("I2VA", "L2VA") and n_vid == 0 and n_aud == 0:
-            use_ref = False  # first/last-frame anchors follow the Base guide (I2VA/FL2VA/L2VA)
-        guide_kind = "ref" if use_ref else "base"
-    else:
-        guide_kind = guide_sel
-
-    guide_text = load_official_guide(guide_kind)
+    use_ref = mode_up == "REF2VA" or n_vid > 0 or n_aud > 0 or n_img > 1
+    if mode_up in ("I2VA", "L2VA") and n_vid == 0 and n_aud == 0:
+        use_ref = False  # first/last-frame anchors use the base layout (I2VA/FL2VA/L2VA)
+    guide_kind = "ref" if use_ref else "base"
     extra = pinfo.get("extra", "").strip()
     snap_mode = str(h3_snap_mode or "nearest").lower()
-    snapped_frames, actual_s = snap_h3_duration(duration, snap_mode)
+    _, actual_s = snap_h3_duration(duration, snap_mode)
     dur_str = f"{float(duration):g}"
     audio_hint = f", Keep ref audio={'on' if use_video_audio else 'off'}" if n_vid > 0 else ""
     sound_labels, _ = reference_audio_labels(atts, bool(use_video_audio)) if n_vid > 0 else ({}, {})
@@ -614,12 +600,11 @@ def build_system_prompt(
         media_count_line += " — the reference video(s) have no audio track, so no <Audio> label exists for them"
     media_count_line += "."
     parts = [
-        guide_text,
-        _OUTPUT_CONTRACT,
+        writer_rules(mode, guide_kind, n_img),
         (
             f"Current Target Defaults (toggles are authoritative; adopt silently, echo verbatim, never ask to confirm): "
             f"Mode={mode.upper()}, "
-            f"Duration={dur_str} seconds (snapped S.SS={actual_s:.2f}s / {snapped_frames} frames @ 24fps; keep all shot cut times strictly below {actual_s:.2f}s), "
+            f"Duration={dur_str} seconds ({target_limits(actual_s)}), "
             f"Aspect ratio={safe_ar}. "
             f"Render hints (not prompt body content): "
             f"Resolution={(f'{float(megapixels):g}MP' if megapixels is not None else 'default')}, "
@@ -828,6 +813,7 @@ def apply_attachment_trims(
 
 # ninfer-serve decodes video itself (bundled FFmpeg + dav1d) and samples it at --video-fps,
 # so a native ``video_url`` part beats pre-extracted frames: fewer bytes, real timestamps.
+VIDEO_SAFE_CONTEXT = 65536
 _NINFER_INLINE_VIDEO_MAX_BYTES = 24 * 1024 * 1024
 _NINFER_VIDEO_CACHE = Path(tempfile.gettempdir()) / "keystone-ninfer-video"
 
@@ -839,10 +825,12 @@ def ninfer_video_clip(
     fps: float = 2.0,
     start_s: float | None = None,
     end_s: float | None = None,
-    max_s: float = 120.0,
+    max_s: float = H3_MAX_DURATION_S,
+    max_merged: int = 0,
 ) -> Path | None:
     """A small silent H.264 clip of ``path`` (trim window, long side <= max_side, ~4x the
     sampling fps) for ninfer's native video input. Cached by source mtime/size + settings.
+    ``max_merged`` sizes the frames so the whole clip fits ninfer's --vision-max-merged.
     None when ffmpeg is missing/fails or the result is still over the inline cap."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -856,7 +844,7 @@ def ninfer_video_clip(
     ss = max(0.0, float(start_s or 0.0))
     dur = (float(end_s) - ss) if end_s is not None and float(end_s) > ss else None
     dur = min(dur, max_s) if dur is not None else max_s
-    key = f"{path.resolve()}|{st.st_mtime_ns}|{st.st_size}|{side}|{out_fps:g}|{ss:.3f}|{dur:.3f}"
+    key = f"{path.resolve()}|{st.st_mtime_ns}|{st.st_size}|{side}|{out_fps:g}|{ss:.3f}|{dur:.3f}|{max_merged}"
     import hashlib
 
     digest = hashlib.sha1(key.encode()).hexdigest()[:20]
@@ -865,8 +853,19 @@ def ninfer_video_clip(
     if out.is_file() and out.stat().st_size > 0:
         return out if out.stat().st_size <= _NINFER_INLINE_VIDEO_MAX_BYTES else None
     tmp = out.with_suffix(".part.mp4")
-    vf = (f"fps={out_fps:g},scale='if(gt(iw,ih),min({side},iw),-2)':'if(gt(iw,ih),-2,min({side},ih))'"
-          ":flags=bicubic,format=yuv420p")
+    size = f"'if(gt(iw,ih),min({side},iw),-2)':'if(gt(iw,ih),-2,min({side},ih))'"
+    if max_merged:
+        # ninfer's own downscale ignores the frame it adds to an odd count, so it can land over its
+        # limit and refuse the clip. One merged token is 32 x 32 pixels of two sampled frames.
+        try:
+            window = min(dur, _probe_video(path)[3] - ss)
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            LOGGER.warning("ninfer video probe failed for %s: %s", path.name, exc)
+            return None
+        pairs = max(2, math.ceil((window * min(8.0, float(fps or 2.0)) + 1) / 2))
+        k = f"min(1,min({side}/max(iw,ih),sqrt({max_merged * 1024 // pairs}/(iw*ih))))"
+        size = f"'max(32,floor(iw*{k}/32+1e-6)*32)':'max(32,floor(ih*{k}/32+1e-6)*32)'"
+    vf = f"fps={out_fps:g},scale={size}:flags=bicubic,format=yuv420p"
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
     if ss > 0:
         cmd += ["-ss", f"{ss:.3f}"]
@@ -1152,7 +1151,7 @@ def parse_h3_response(
     if mode not in ("T2VA", "I2VA", "L2VA", "REF2VA"):
         mode = default_mode
     duration = float(m_dur.group(1)) if m_dur else float(default_duration)
-    duration = round(max(0.5, min(150.0, duration)), 2)
+    duration = round(max(0.5, min(H3_MAX_DURATION_S, duration)), 2)
     if duration.is_integer():
         duration = int(duration)
     aspect_ratio = m_ar.group(1).replace(" ", "") if m_ar else default_aspect_ratio
@@ -1181,6 +1180,45 @@ def parse_h3_response(
         enhanced_prompt=prompt_body,
         raw_text=text,
     )
+
+
+def video_turn_meta(
+    content: str,
+    *,
+    mode: str,
+    duration: float,
+    aspect_ratio: str,
+    guide_kind: str,
+    attachments: list[dict[str, Any]] | None = None,
+    use_video_audio: bool = True,
+    snap_mode: str = "nearest",
+) -> dict[str, Any]:
+    """Parse a finished video reply and repair its H3 format against the turn's real media and length."""
+    parsed = parse_h3_response(
+        content, default_mode=mode, default_duration=duration, default_aspect_ratio=aspect_ratio,
+    )
+    # The UI's mode is authoritative: the LLM only echoes it, it never picks one.
+    user_mode = str(mode or "").upper()
+    meta: dict[str, Any] = {
+        "modality": "video",
+        "mode": user_mode if user_mode in ("T2VA", "I2VA", "L2VA", "REF2VA") else parsed.mode,
+        "duration": parsed.duration,
+        "aspect_ratio": parsed.aspect_ratio,
+        "enhanced_prompt": parsed.enhanced_prompt,
+        "guide": guide_kind,
+    }
+    if guide_kind in ("base", "ref"):
+        atts = attachments or []
+        count = {k: sum(1 for a in atts if a.get("kind") == k) for k in ("image", "video", "audio")}
+        soundtracks = len(reference_audio_labels(atts, use_video_audio)[0]) if count["video"] else 0
+        meta["enhanced_prompt"], notes = check_h3_video_prompt(
+            parsed.enhanced_prompt, kind=guide_kind, mode=meta["mode"],
+            seconds=snap_h3_duration(parsed.duration, snap_mode)[1],
+            n_img=count["image"], n_vid=count["video"], n_aud=count["audio"] + soundtracks,
+        )
+        if notes:
+            meta["notes"] = notes
+    return meta
 
 
 # How long stream_chat waits for berth to serve the active model after a
@@ -1237,6 +1275,7 @@ class VisionLLMClient:
         """Convert attached images/videos into tagged <Picture i>/<Video k> multimodal parts."""
         parts: list[dict[str, Any]] = []
         media_notes: list[dict[str, Any]] = []
+        native_video = any(a.get("kind") == "video" for a in attachments or []) and self._native_video()
         pic_idx = 0
         vid_idx = 0
         sound_labels, audio_labels = reference_audio_labels(attachments, keep_video_audio)
@@ -1272,17 +1311,21 @@ class VisionLLMClient:
                 trim_start, trim_end = self._attachment_trim(att)
                 range_note = ""
                 if trim_end is not None:
+                    trim_end = min(trim_end, (trim_start or 0.0) + H3_MAX_DURATION_S)
                     range_note = f" [reference trimmed to {trim_start or 0.0:.1f}-{trim_end:.1f}s]"
                 parts.append({"type": "text", "text": f"{label} ({source}):{range_note}"})
                 clip = (
                     ninfer_video_clip(path, max_side=self.config.image_max_side, fps=self.config.video_fps,
-                                      start_s=trim_start, end_s=trim_end)
-                    if self.config.is_ninfer() and self.config.ninfer_native_video else None
+                                      start_s=trim_start, end_s=trim_end, max_merged=self._clip_max_merged())
+                    if native_video else None
                 )
                 if clip is not None:
-                    parts.append({"type": "video_url", "video_url": {"url": _encode_video_data_uri(clip)}})
+                    part: dict[str, Any] = {"type": "video_url", "video_url": {"url": _encode_video_data_uri(clip)}}
+                    if self.config.is_basalt():  # sampled per request; ninfer takes --video-fps at launch
+                        part["fps"] = float(self.config.video_fps or 2.0)
+                    parts.append(part)
                     media_notes.append({"label": label, "kind": "video", "filename": path.name,
-                                        "transport": "ninfer_native_video_url",
+                                        "transport": f"{self.config.active_backend()}_native_video_url",
                                         "clip_bytes": clip.stat().st_size})
                     sound = sound_labels.get(att_i)
                     if sound:
@@ -1298,7 +1341,8 @@ class VisionLLMClient:
                     max_frames=self.config.video_max_frames,
                     stamp_every=self.config.glimmer_stamp_every,
                     start_s=trim_start or 0.0,
-                    end_s=trim_end,
+                    # H3 reads no more of a reference than its longest output.
+                    end_s=trim_end if trim_end is not None else H3_MAX_DURATION_S,
                 )
                 parts.extend(v_parts)
                 media_notes.append({"label": label, "kind": "video", "filename": path.name, **v_meta})
@@ -1313,6 +1357,50 @@ class VisionLLMClient:
         if text.strip():
             parts.append({"type": "text", "text": text.strip()})
         return parts, media_notes
+
+    def _native_video(self) -> bool:
+        """Whether the active engine decodes video itself (else it gets sampled frames)."""
+        if self.config.is_basalt():
+            from .basalt_meta import inspect_basalt
+
+            return (self.config.basalt_vision and inspect_basalt(self.config.basalt_model_path).native_video
+                    and self._basalt_reads_video())
+        return self.config.is_ninfer() and self.config.ninfer_native_video
+
+    def _basalt_reads_video(self) -> bool:
+        """What the running engine says, known once its weights are loaded: a build can lack a model's
+        video path, or FFmpeg. True when it cannot be asked, so the request shows the engine's own error."""
+        deadline = time.monotonic() + 60
+        try:
+            while time.monotonic() < deadline:
+                with urllib.request.urlopen(f"{self.config.basalt_direct_url.rstrip('/')}/props", timeout=5) as resp:
+                    props = json.load(resp)
+                if not props.get("is_sleeping"):
+                    return bool(props["modalities"]["video"])
+                time.sleep(1)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            LOGGER.debug("basalt /props: %s", exc)
+        return True
+
+    def _clip_max_merged(self) -> int:
+        """ninfer's merged-token limit for a whole video, 0 when the engine has none (Glimmer's is per frame pair)."""
+        from .ninfer_meta import inspect_ninfer
+
+        if not self.config.is_ninfer() or inspect_ninfer(self.config.ninfer_model_path).family == "muse-glimmer":
+            return 0
+        limit = int(self.config.ninfer_vision_max_merged)
+        return min(16384, limit) if limit >= 64 else 16384
+
+    def _video_warning(self, media: list[dict[str, Any]]) -> str:
+        videos = [m for m in media if m["kind"] == "video"]
+        ctx = self.config.active_context_length()
+        out = []
+        if videos and self.config.is_basalt() and not any("native" in str(m.get("transport")) for m in videos):
+            out.append("This Basalt build does not read video for this model, so sampled frames were sent.")
+        if videos and ctx < VIDEO_SAFE_CONTEXT:
+            out.append(f"Video with a {ctx // 1024}K context: several videos, or a long chat with videos, may not fit. "
+                       "64K is the safe setting (LLM Engine & Vision, Context Length).")
+        return " ".join(out)
 
     @staticmethod
     def _attachment_trim(att: dict[str, Any]) -> tuple[float | None, float | None]:
@@ -1453,7 +1541,7 @@ class VisionLLMClient:
         if not effective_text and att_list:
             effective_text = (
                 "Analyze the attached reference media in detail in your thinking and craft a "
-                "ready-to-render MiniMax H3 prompt strictly following the official guide."
+                "ready-to-render MiniMax H3 prompt."
             )
 
         settings_banner = self._format_turn_settings_banner(history, turn_settings)
@@ -1478,8 +1566,11 @@ class VisionLLMClient:
             messages.append({"role": "user", "content": body_text})
         return messages, media_notes
 
-    def build_chat_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        """Construct OpenAI-compatible Chat Completions payload for llama-server or ninfer-serve."""
+    def build_chat_payload(self, messages: list[dict[str, Any]], *, strict_answer: bool = False) -> dict[str, Any]:
+        """Construct OpenAI-compatible Chat Completions payload for llama-server or ninfer-serve.
+
+        ``strict_answer`` has ninfer plan at the normal temperature and write the answer at a low one,
+        which keeps a small quant inside a fixed output format."""
         effort = (self.config.reasoning_strength or "high").strip().lower()
         payload: dict[str, Any] = {
             "model": self.config.active_model_id(),
@@ -1490,14 +1581,18 @@ class VisionLLMClient:
             "max_tokens": int(self.config.max_tokens),
             "stream_options": {"include_usage": True},
         }
-        if self.config.is_ninfer():
-            # ninfer-serve takes reasoning_effort natively (it rejects a conflicting
-            # enable_thinking); "none" switches thinking off.
+        if not self.config.is_llamacpp():
+            # ninfer-serve and basalt take reasoning_effort natively (ninfer rejects a
+            # conflicting enable_thinking); "none" switches thinking off.
             if effort in ("off", "false", "0"):
                 effort = "none"
             if effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
                 effort = "high"
             payload["reasoning_effort"] = effort
+            if self.config.is_basalt():
+                return payload
+            if strict_answer and effort != "none":
+                payload["post_thinking"] = {"temperature": 0.2}
             # Stream prefill progress (video prefill can take a while) and keep this
             # conversation's prefix in its own cache lane.
             payload["return_progress"] = True
@@ -1579,7 +1674,7 @@ class VisionLLMClient:
         if cancel_event and cancel_event.is_set():
             yield {"type": "cancelled"}
             return
-        backend_label = "ninfer-serve" if self.config.is_ninfer() else "llama.cpp"
+        backend_label = {"ninfer": "ninfer-serve", "basalt": "Basalt"}.get(self.config.active_backend(), "llama.cpp")
         yield {"type": "status", "message": f"Acquiring Berth GPU lease for {backend_label} ({self.config.active_model_id()})..."}
         acquired_at = time.time()
         turn = await self.berth.acquire_llm_turn()
@@ -1710,9 +1805,9 @@ class VisionLLMClient:
             yield {"type": "cancelled"}
             return
         if media_notes:
-            yield {"type": "vision_prepared", "media": media_notes}
+            yield {"type": "vision_prepared", "media": media_notes, "warning": self._video_warning(media_notes)}
 
-        payload = self.build_chat_payload(messages)
+        payload = self.build_chat_payload(messages, strict_answer=guide_kind in ("base", "ref"))
         url = f"{turn['base_url'].rstrip('/')}/chat/completions"
         headers = {"Content-Type": "application/json", **turn.get("headers", {})}
 
@@ -1773,9 +1868,10 @@ class VisionLLMClient:
                             if line.startswith(":"):
                                 yield {"type": "status", "message": line.lstrip(": ").strip()}
                                 continue
-                            if not line.startswith("data:"):
+                            # Berth streams an engine's HTTP 4xx as 200 with the bare JSON error body.
+                            if not line.startswith(("data:", '{"error"')):
                                 continue
-                            data_str = line[5:].strip()
+                            data_str = line.removeprefix("data:").strip()
                             if data_str == "[DONE]":
                                 break
                             try:
@@ -1904,22 +2000,10 @@ class VisionLLMClient:
                     "guide": guide_kind,
                 }
         else:
-            parsed = parse_h3_response(
-                full_content,
-                default_mode=default_mode,
-                default_duration=default_duration,
-                default_aspect_ratio=default_aspect_ratio,
+            parsed_dict = video_turn_meta(
+                full_content, mode=default_mode, duration=default_duration, aspect_ratio=default_aspect_ratio,
+                guide_kind=guide_kind, attachments=att_list, use_video_audio=use_video_audio, snap_mode=snap_mode,
             )
-            # The UI's mode is authoritative: the LLM only echoes it, it never picks one.
-            user_mode = str(default_mode or "").upper()
-            parsed_dict = {
-                "modality": "video",
-                "mode": user_mode if user_mode in ("T2VA", "I2VA", "L2VA", "REF2VA") else parsed.mode,
-                "duration": parsed.duration,
-                "aspect_ratio": parsed.aspect_ratio,
-                "enhanced_prompt": parsed.enhanced_prompt,
-                "guide": guide_kind,
-            }
         yield {
             "type": "done",
             "reasoning": full_reasoning,

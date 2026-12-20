@@ -207,7 +207,7 @@ export function createClusterUI(ctx) {
         (up to 9 images, 3 clips and 3 audio files).</p>
         <p>Its media is compiled into the subject's <b>RefMod</b>, and renders use only the RefMod: compile it here, or
         Keystone compiles it before the first render that uses the subject. Use a subject in chat by picking it under
-        <b>Subjects</b> or typing <code>@handle</code>; the LLM can also pull saved subjects on its own. The LLM knows a
+        <b>Subjects</b> or typing <code>@handle</code>; nothing is added on its own. The LLM knows a
         subject by its name, category and notes, never by its media.</p>
       </div>`;
       return;
@@ -432,7 +432,7 @@ export function createClusterUI(ctx) {
           <label class="field-label">Also known as <input type="text" id="subject-f-aliases" value="${escapeHtml((s.aliases || []).join(", "))}" placeholder="comma-separated names the LLM can match" /></label>
         </div>
         <label class="field-label">Notes for the LLM
-          <textarea id="subject-f-description" rows="3" maxlength="2000" placeholder="What matters about this subject: look, outfit, voice, mannerisms. The LLM reads this when it pulls the subject from the catalog without seeing its media.">${escapeHtml(s.description || "")}</textarea>
+          <textarea id="subject-f-description" rows="3" maxlength="2000" placeholder="What matters about this subject: look, outfit, voice, mannerisms. The LLM reads this when you add the subject to a chat; it never sees the media.">${escapeHtml(s.description || "")}</textarea>
         </label>
       </div>
 

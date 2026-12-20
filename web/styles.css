@@ -1637,6 +1637,11 @@ html, body {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
+.prompt-notes {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--amber-text);
+}
 .edited-badge {
   font-size: 10px;
   font-weight: 700;

@@ -653,6 +653,7 @@ class BerthConfig:
     config_file: str = str(BERTH_CONFIG_DEFAULT)
     llamacpp_engine_name: str = "keystone-llamacpp"
     ninfer_engine_name: str = "keystone-ninfer"
+    basalt_engine_name: str = "keystone-basalt"
     comfy_engine_name: str = "keystone-comfyui"
     min_free_gib_for_llm: float = 17.5
     vram_wait_timeout_s: float = 15.0
@@ -660,6 +661,9 @@ class BerthConfig:
     @property
     def llm_engine_name(self) -> str:
         return self.llamacpp_engine_name
+
+
+LLM_BACKENDS = ("llamacpp", "ninfer", "basalt")
 
 
 @dataclass
@@ -730,8 +734,34 @@ class LLMConfig:
     # off = pre-extracted frames like llama.cpp.
     ninfer_native_video: bool = True
 
+    # ---- Basalt (third engine; backend = "basalt") ----
+    basalt_bin: str = "basalt"
+    basalt_direct_url: str = "http://127.0.0.1:8083"
+    basalt_model_path: str = ""
+    basalt_model_id: str = ""
+    basalt_context_length: int = 32768
+    basalt_kv: str = "int8"  # int8 | fp16
+    basalt_vision: bool = True
+
+    def active_backend(self) -> str:
+        b = str(self.backend or "").lower()
+        return b if b in LLM_BACKENDS else "llamacpp"
+
     def is_ninfer(self) -> bool:
-        return str(self.backend or "").lower() == "ninfer"
+        return self.active_backend() == "ninfer"
+
+    def is_basalt(self) -> bool:
+        return self.active_backend() == "basalt"
+
+    def is_llamacpp(self) -> bool:
+        return self.active_backend() == "llamacpp"
+
+    def effective_basalt_model_id(self) -> str:
+        if self.basalt_model_id and self.basalt_model_id.strip():
+            return self.basalt_model_id.strip()
+        if self.basalt_model_path:
+            return Path(self.basalt_model_path).stem.lower().replace(" ", "-")
+        return "keystone-basalt"
 
     def effective_ninfer_model_id(self) -> str:
         if self.ninfer_model_id and self.ninfer_model_id.strip():
@@ -748,15 +778,23 @@ class LLMConfig:
         return "keystone-llamacpp"
 
     def active_model_id(self) -> str:
+        if self.is_basalt():
+            return self.effective_basalt_model_id()
         return self.effective_ninfer_model_id() if self.is_ninfer() else self.effective_llamacpp_alias()
 
     def active_model_path(self) -> str:
+        if self.is_basalt():
+            return self.basalt_model_path
         return self.ninfer_model_path if self.is_ninfer() else self.model_path
 
     def active_direct_url(self) -> str:
+        if self.is_basalt():
+            return self.basalt_direct_url
         return self.ninfer_direct_url if self.is_ninfer() else self.direct_url
 
     def active_context_length(self) -> int:
+        if self.is_basalt():
+            return int(self.basalt_context_length)
         return int(self.ninfer_context_length if self.is_ninfer() else self.context_length)
 
 
@@ -832,13 +870,17 @@ class AttentionConfig:
     cache_mode: str = "fingerprint"
 
 
+# The longest clip H3 is trained on. Longer videos are chained from several clips (Sequence).
+H3_MAX_DURATION_S = 15.0
+
+
 def snap_h3_duration(
     seconds: float,
     snap_mode: str = "nearest",
     fps: int = 24,
 ) -> tuple[int, float]:
     """Snap seconds to MiniMax H3's exact 17k+5 frame grid @ 24 fps."""
-    sec = max(0.21, min(150.0, float(seconds)))
+    sec = max(0.21, min(H3_MAX_DURATION_S, float(seconds)))
     raw = max(5, int(round(sec * fps)))
     down = raw - ((raw - 5) % 17) if raw >= 5 else 5
     up = raw if (raw >= 5 and raw % 17 == 5) else raw + (17 - ((raw - 5) % 17))
@@ -849,7 +891,7 @@ def snap_h3_duration(
         snapped = up
     else:
         snapped = down if (raw - down) <= (up - raw) else up
-    snapped = max(5, min(3592, int(snapped)))
+    snapped = max(5, int(snapped))
     return snapped, round(snapped / float(fps), 2)
 
 
@@ -939,6 +981,8 @@ class Krea2Config:
     grounding_px: int = 768
     hybrid_strength: float = 0.6
     bypass_edit: bool = False
+    color_match: float = 0.0  # 0..1: match edit output tone to the source (fixes burn from rendered sources)
+    edit_sequence: bool = False  # Sequence runs anchor images 2..N on image 1 via Identity V1.2
     compile_dit: str = "off"
     loras: list[dict[str, Any]] = field(default_factory=list)
 
@@ -1085,6 +1129,7 @@ class Krea2GenerationRequest:
     ref_position: str = "auto (recipe)"
     ref_position_first: str = "auto (recipe)"
     bypass_edit: bool = False
+    color_match: float = 0.0
     ref_images: list[str] = field(default_factory=list)
     loras: list[dict[str, Any]] = field(default_factory=list)
     lora_quantized_layers: str | None = None
@@ -1457,6 +1502,7 @@ def discover_local_models(
     ninfer_items: list[dict[str, Any]] = []
     ninfer_tables: list[dict[str, Any]] = []
     ninfer_drafters: list[dict[str, Any]] = []
+    basalt_items: list[dict[str, Any]] = []
     seen_abs: set[str] = set()
     shard_groups: dict[tuple[str, str], list[tuple[int, str, int]]] = {}
 
@@ -1466,6 +1512,7 @@ def discover_local_models(
         inspect_gguf_model,
         supported_llamacpp_spec_modes,
     )
+    from .basalt_meta import inspect_basalt
     from .ninfer_meta import find_ngram_table, inspect_ninfer, supported_ninfer_spec_modes
 
     llama_bin = resolve_binary(
@@ -1476,6 +1523,7 @@ def discover_local_models(
         llm_config.ninfer_serve_bin if llm_config else "ninfer-serve",
         ("ninfer-serve", "/opt/ninfer/ninfer-serve", "/usr/local/bin/ninfer-serve"),
     )
+    basalt_bin = resolve_binary(llm_config.basalt_bin if llm_config else "basalt", ("basalt", "/opt/basalt/bin/basalt"))
     try:
         from .berth import probe_llamacpp_capabilities, probe_ninfer_capabilities
 
@@ -1543,6 +1591,18 @@ def discover_local_models(
                     ninfer_drafters.append(n_item)
                 else:
                     ninfer_items.append(n_item)
+                continue
+
+            if suf == ".basalt":
+                pack = inspect_basalt(abs_p)
+                if pack.readable:
+                    seen_abs.add(abs_p)
+                    basalt_items.append({
+                        "path": abs_p, "name": p.name, "rel": rel, "dir": str(root), "logical_dir": str(p.parent),
+                        "subdir": subdir, "group": group, "size_gib": round(p.stat().st_size / GIB, 2),
+                        "kind": "basalt", "arch": pack.arch, "context_length": pack.context_length,
+                        "badges": pack.badges(),
+                    })
                 continue
 
             if suf != ".gguf":
@@ -1738,9 +1798,11 @@ def discover_local_models(
         "ninfer_items": ninfer_items,
         "ninfer_ngram_tables": ninfer_tables,
         "ninfer_drafters": ninfer_drafters,
+        "basalt_items": basalt_items,
         "backends": {
             "llamacpp": {"available": bool(llama_bin), "binary": llama_bin or "", **lc_caps},
             "ninfer": {"available": bool(ninfer_bin), "binary": ninfer_bin or "", **ni_caps},
+            "basalt": {"available": bool(basalt_bin), "binary": basalt_bin or ""},
         },
     }
 
@@ -2022,6 +2084,12 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
         cfg.llm.ninfer_model_path = discovered["ninfer_items"][0]["path"]
     if cfg.llm.is_ninfer() and not cfg.llm.ninfer_model_path:
         cfg.llm.backend = "llamacpp"
+    if cfg.llm.basalt_model_path and not Path(cfg.llm.basalt_model_path).is_file():
+        cfg.llm.basalt_model_path = ""
+    if not cfg.llm.basalt_model_path and discovered.get("basalt_items"):
+        cfg.llm.basalt_model_path = discovered["basalt_items"][0]["path"]
+    if cfg.llm.is_basalt() and not cfg.llm.basalt_model_path:
+        cfg.llm.backend = "llamacpp"
     if cfg.llm.model_path and not (cfg.llm.mmproj_path and Path(cfg.llm.mmproj_path).is_file()):
         # Prefer companion mmproj paired during discovery, else same-dir / any mmproj
         matched_gguf = next(
@@ -2038,7 +2106,7 @@ def load_pipeline_config(path: str | Path | None = None) -> PipelineConfig:
     if cfg.llm.draft_model_path and not Path(cfg.llm.draft_model_path).is_file():
         cfg.llm.draft_model_path = ""
 
-    if cfg.llm.backend not in ("llamacpp", "ninfer"):
+    if cfg.llm.backend not in LLM_BACKENDS:
         cfg.llm.backend = "llamacpp"
 
     raw_llm = raw.get("llm") if isinstance(raw.get("llm"), dict) else {}

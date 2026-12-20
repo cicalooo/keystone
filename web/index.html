@@ -495,6 +495,10 @@
                     <span>Grounding px</span>
                     <input type="number" step="64" min="0" max="2048" id="samp-krea2-grounding-px" />
                   </label>
+                  <label class="tune-field" title="Match each edit's brightness, contrast and saturation to its source image. Fixes the burnt look when the source is itself a render; 0 = off. Edit Sequence always uses 1.">
+                    <span>Color match</span>
+                    <input type="number" step="0.1" min="0" max="1" id="samp-krea2-color-match" />
+                  </label>
                 </div>
               </div>
 
@@ -562,10 +566,14 @@
                 <button type="button" class="seg-btn" id="btn-backend-ninfer" role="radio" aria-checked="false">
                   <span class="dot dot-amber" id="dot-bin-ninfer"></span> NInfer (.ninfer)
                 </button>
+                <button type="button" class="seg-btn" id="btn-backend-basalt" role="radio" aria-checked="false">
+                  <span class="dot dot-amber" id="dot-bin-basalt"></span> Basalt (.basalt)
+                </button>
               </div>
 
               <div class="field-span-2" style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;">
                 <button type="button" class="mini-action" data-llm-preset="ninfer_qwen4_minimax" title="NInfer · Qwen4-35B GSQ artifact + n-gram table, auto speculation, vision">Preset: NInfer Qwen4 Minimax</button>
+                <button type="button" class="mini-action" data-llm-preset="basalt_minimax" title="Basalt · Muse Glimmer 1.5 30B Uncensored NVFP4, DFlash2, vision (images + native video)">Preset: Basalt Minimax</button>
                 <button type="button" class="mini-action" data-llm-preset="llamacpp_minimax" title="llama.cpp · Glimmer-30B IQ4_XS + mmproj + DFlash2 draft">Preset: llama.cpp Minimax</button>
                 <button type="button" class="mini-action" data-llm-preset="llamacpp_krea2" title="llama.cpp · Huihui-Qwen3.5-9B Q4_K_M + mmproj + MTP sidecar draft">Preset: llama.cpp Krea 2</button>
               </div>
@@ -725,6 +733,34 @@
                 </label>
               </div>
 
+              <!-- Basalt Pane -->
+              <div class="form-grid hidden" id="llm-pane-basalt">
+                <label class="field-label field-span-2">Basalt Model
+                  <select id="sel-basalt-model"></select>
+                </label>
+                <label class="field-label">Context Length
+                  <input type="number" step="4096" min="4096" max="262144" id="llm-ctx-ba" />
+                </label>
+                <label class="field-label">KV Cache
+                  <select id="llm-kv-ba">
+                    <option value="int8">int8</option>
+                    <option value="fp16">fp16</option>
+                  </select>
+                </label>
+                <label class="field-label">Thinking Strength
+                  <select id="llm-think-ba">
+                    <option value="high">high</option>
+                    <option value="medium">medium</option>
+                    <option value="low">low</option>
+                    <option value="none">none</option>
+                  </select>
+                </label>
+                <label class="field-label checkbox-row">
+                  <input type="checkbox" id="llm-vision-ba" />
+                  Vision (images + video)
+                </label>
+              </div>
+
               <!-- Shared LLM Output & Video Vision Sampling -->
               <div class="form-grid flyout-subsection">
                 <label class="field-label">Max Output Tokens
@@ -790,6 +826,7 @@
                   </button>
                   <select class="preset-select hidden" id="krea2-profile-select" title="Krea 2 Turbo mode & Edit LoRA profile">
                     <option value="t2i">T2I (No Edit LoRA)</option>
+                    <option value="edit_sequence" title="Sequence: image 1 renders first, then every later image is edited from it with Identity V1.2 so the same person carries through">Edit Sequence</option>
                     <option value="identity_v2_restage">Edit · Identity V2 Restage</option>
                     <option value="identity_v2_facelock">Edit · Identity V2 Face-Lock</option>
                     <option value="general_v2">Edit · General Edit V2</option>
@@ -823,7 +860,7 @@
                     <span class="dur-unit">st</span>
                   </label>
                   <label class="duration-input-pill wheel-pill" id="duration-pill-wrap" title="Video duration in seconds (scroll to adjust, Shift for 2s · snapped to H3 17k+5 @ 24fps)">
-                    <input type="number" id="composer-duration" min="0.5" max="150" step="0.5" value="8" />
+                    <input type="number" id="composer-duration" min="0.5" max="15" step="0.5" value="8" />
                     <span class="dur-unit">s</span>
                     <span class="duration-grid-hint" id="duration-grid-hint">192f</span>
                   </label>
@@ -878,7 +915,7 @@
             <div class="berth-header">
               <div>
                 <h2 class="section-title">Reference Cluster</h2>
-                <p class="muted">Saved subjects (people, objects, places, concepts) with their reference media. Chat attaches them to MiniMax H3 REF2VA renders when you pick one or type <code>@handle</code>, and the LLM can pull them in from your request.</p>
+                <p class="muted">Saved subjects (people, objects, places, concepts) with their reference media. Chat attaches them to MiniMax H3 REF2VA renders only when you pick one or type <code>@handle</code>.</p>
               </div>
               <div class="toolbar-actions">
                 <span class="muted" id="cluster-count"></span>

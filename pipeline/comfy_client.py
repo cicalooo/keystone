@@ -209,6 +209,7 @@ class ComfyAPIClient:
             "KeystoneSaveVideo",
             "KeystoneKrea2Edit",
             "KeystoneKrea2EditOptions",
+            "KeystoneColorMatch",
             "BasicGuider",
             "SaveImage",
             "MiniMaxH3ImageConditioning",

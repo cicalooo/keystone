@@ -955,3 +955,35 @@ def install_krea2_patches(model, position_patch=None, attention_patch=None):
                     mask_cols=getattr(attention_patch, "_keystone_krea2_mask_cols", ()),
                 )
     return patched
+
+
+# ---------------------------------------------------------------------------
+# Colour match (counters tone drift when the source is itself a Krea 2 render)
+# ---------------------------------------------------------------------------
+
+# BT.601 full-range RGB <-> YCbCr: brightness/contrast live in Y, cast/saturation in Cb/Cr.
+_RGB_TO_YCC = torch.tensor([[0.299, 0.587, 0.114], [-0.168736, -0.331264, 0.5], [0.5, -0.418688, -0.081312]])
+
+
+def match_color(image: torch.Tensor, reference: torch.Tensor, strength: float = 1.0) -> torch.Tensor:
+    """Give ``image`` (B,H,W,C in 0..1) the per-channel YCbCr mean and spread of ``reference``.
+
+    An aligned identity edit re-renders its source through Krea 2 Turbo, so a source that is already a
+    Turbo render picks up the model's contrast and saturation a second time ("burn"). Matching the
+    output's luma/chroma statistics to the source undoes that global drift; ``strength`` blends.
+    """
+    strength = float(max(0.0, min(1.0, strength)))
+    if strength <= 0.0:
+        return image
+    m = _RGB_TO_YCC.to(device=image.device, dtype=torch.float32)
+    src = image[..., :3].float() @ m.T
+    ref = reference[:1, ..., :3].float().to(image.device) @ m.T
+    dims = (1, 2)
+    mu_s, sd_s = src.mean(dim=dims, keepdim=True), src.std(dim=dims, keepdim=True).clamp_min(1e-5)
+    mu_r, sd_r = ref.mean(dim=dims, keepdim=True), ref.std(dim=dims, keepdim=True)
+    matched = (src - mu_s) / sd_s * sd_r + mu_r
+    out = torch.lerp(src, matched, strength) @ torch.linalg.inv(m).T
+    out = out.clamp(0.0, 1.0).to(image.dtype)
+    if image.shape[-1] > 3:
+        out = torch.cat([out, image[..., 3:]], dim=-1)
+    return out

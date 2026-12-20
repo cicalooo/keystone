@@ -155,6 +155,34 @@ class KeystoneKrea2EditOptions(io.ComfyNode):
         })
 
 
+class KeystoneColorMatch(io.ComfyNode):
+    """Pull an edited image's tone back to its source image."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="KeystoneColorMatch",
+            display_name="Keystone Color Match",
+            category="Keystone/Krea2",
+            search_aliases=["color match", "colour match", "burn fix", "tone match"],
+            description=(
+                "Matches the image's brightness, contrast, colour cast and saturation (YCbCr mean and "
+                "spread) to the reference. Fixes the burnt look when the edit source is itself a render."
+            ),
+            inputs=[
+                io.Image.Input("image", tooltip="The decoded edit result."),
+                io.Image.Input("reference", tooltip="The edit's source image (first item is used)."),
+                io.Float.Input("strength", default=1.0, min=0.0, max=1.0, step=0.05,
+                               tooltip="1 = full match, 0 = unchanged."),
+            ],
+            outputs=[io.Image.Output()],
+        )
+
+    @classmethod
+    def execute(cls, image, reference, strength=1.0) -> io.NodeOutput:
+        return io.NodeOutput(core.match_color(image, reference, strength))
+
+
 class KeystoneKrea2Edit(io.ComfyNode):
     """Krea 2 edit/T2I all-in-one: grounded encode, native reference path, model patch, latent."""
 

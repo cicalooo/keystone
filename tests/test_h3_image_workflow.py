@@ -23,7 +23,12 @@ from pipeline.stacks import (
     evaluate_stack_readiness,
     load_stacks,
 )
-from pipeline.vision_llm import build_system_prompt, parse_h3_image_response
+from pipeline.vision_llm import (
+    H3_IMAGE_PROMPT_PRESETS,
+    H3_IMAGE_SKILL_DIR,
+    build_system_prompt,
+    parse_h3_image_response,
+)
 
 
 def _touch(p: Path, data: bytes | None = None) -> Path:
@@ -308,3 +313,55 @@ def test_h3_custom_synced_aspect_ratio_image_and_video():
     assert frameset["inputs"]["size_by"] == "scale dimensions"
     assert frameset["inputs"]["size_by.width"] > frameset["inputs"]["size_by.height"]
     assert meta_vid["aspect_ratio"] == "9:7"
+
+
+def _h3_image_system(preset: str, mode: str, n_images: int) -> str:
+    return build_system_prompt(
+        preset, mode=mode, duration=0, aspect_ratio="4:3", modality="image", image_adapter="minimax_h3_image",
+        attachments=[{"kind": "image", "filename": f"p{i}.png"} for i in range(n_images)],
+    )[0]
+
+
+def test_h3_image_contracts_are_built_on_the_minimax_skill():
+    t2i_guide = (H3_IMAGE_SKILL_DIR / "references" / "t2i-en.txt").read_text(encoding="utf-8").strip()
+    edit_guide = (H3_IMAGE_SKILL_DIR / "references" / "edit-en.txt").read_text(encoding="utf-8").strip()
+
+    assert list(H3_IMAGE_PROMPT_PRESETS) == [
+        "h3_img_auto", "h3_img_scene", "h3_img_design", "h3_img_exact", "h3_img_sequence",
+    ]
+    for key, info in H3_IMAGE_PROMPT_PRESETS.items():
+        for mode, n_images, guide, other in (
+            ("H3_IMG_T2I", 0, t2i_guide, edit_guide),
+            ("H3_IMG_REF", 2, edit_guide, t2i_guide),
+            ("H3_IMG_I2I", 1, edit_guide, t2i_guide),
+        ):
+            system = _h3_image_system(key, mode, n_images)
+            assert guide in system and other not in system, (key, mode)
+            assert "## Writing rules" in system and "## Final check" in system
+            # The skill's agent-only steps (MiniMax API rendering, its own reply format) must not reach the writer.
+            assert "MINIMAX_API_KEY" not in system and "## Output format" not in system
+            assert system.endswith(info["extra"])  # last, so a contract's own direction overrides the guide
+
+
+def test_h3_image_contract_carries_only_the_active_modes_rules():
+    headings = {
+        "H3_IMG_T2I": "### Text to image",
+        "H3_IMG_REF": "### Reference to image",
+        "H3_IMG_I2I": "### Image to image",
+    }
+    for mode, n_images in (("H3_IMG_T2I", 0), ("H3_IMG_REF", 3), ("H3_IMG_I2I", 1)):
+        system = _h3_image_system("h3_img_auto", mode, n_images)
+        assert [m for m, h in headings.items() if h in system] == [mode]
+        assert f"Mode: {mode}\n" in system  # the reply template names the live mode
+    # No attachments always means text to image, whatever the toggle still says.
+    assert headings["H3_IMG_T2I"] in _h3_image_system("h3_img_auto", "H3_IMG_REF", 0)
+
+
+def test_removed_h3_image_contract_falls_back_to_auto():
+    assert _h3_image_system("h3_img_editorial", "H3_IMG_T2I", 0) == _h3_image_system("h3_img_auto", "H3_IMG_T2I", 0)
+
+
+def test_h3_image_multi_paragraph_prompt_survives_parsing():
+    body = 'A clean poster.\n\nAcross the top, the title "Open Late".\n\nBelow it, a street at night.'
+    parsed = parse_h3_image_response(f"Mode: H3_IMG_T2I\nAspect ratio: 3:4\n\n```prompt\n{body}\n```")
+    assert parsed.enhanced_prompt == body

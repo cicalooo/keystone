@@ -143,8 +143,11 @@ function solveH3Dimensions(ar, megapixels = state.megapixels || 0.4, multiple = 
 const SVG_PLUS = `<svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>`;
 const SVG_SYNC_AR = `<svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 9h3v3M16 15h-3v-3M11 9l-3 3M13 15l3-3"/></svg>`;
 
+// The longest clip H3 is trained on (pipeline/config.py H3_MAX_DURATION_S); Sequence chains longer videos.
+const H3_MAX_SECONDS = 15;
+
 function snapH3Duration(seconds, snapMode = state.h3SnapMode || "nearest", fps = 24) {
-  const sec = Math.max(0.21, Math.min(150, Number(seconds) || 8));
+  const sec = Math.max(0.21, Math.min(H3_MAX_SECONDS, Number(seconds) || 8));
   const raw = Math.max(5, Math.round(sec * fps));
   const down = raw >= 5 ? raw - ((raw - 5) % 17) : 5;
   const up = raw >= 5 && raw % 17 === 5 ? raw : raw + (17 - ((raw - 5) % 17));
@@ -153,7 +156,7 @@ function snapH3Duration(seconds, snapMode = state.h3SnapMode || "nearest", fps =
   if (mode === "down") snapped = down;
   else if (mode === "up") snapped = up;
   else snapped = (raw - down) <= (up - raw) ? down : up;
-  snapped = Math.max(5, Math.min(3592, snapped));
+  snapped = Math.max(5, snapped);
   return { frames: snapped, seconds: Math.round((snapped / fps) * 100) / 100 };
 }
 
@@ -217,6 +220,8 @@ const state = {
     },
     ref_position: "auto (recipe)",
     ref_position_first: "auto (recipe)",
+    color_match: 0,
+    edit_sequence: false,
     fit_mode: "fit",
     grounding_px: 768,
     prompt_preset: "krea2_auto",
@@ -474,8 +479,8 @@ function renderSubjectStrip() {
   }
 }
 
-/** Subject chips for a chat message (user turn: what was attached; reply: pulls, drops). Subjects
- *  render from their RefMods, so no reference labels are shown. */
+/** Subject chips for a chat message (user turn: what was attached). Subjects render from their
+ *  RefMods, so no reference labels are shown. "pulled" marks older replies whose subjects the LLM added. */
 function messageSubjectsHtml(meta, { reply = false } = {}) {
   const subjects = Array.isArray(meta?.subjects) ? meta.subjects : [];
   if (!subjects.length) return "";
@@ -1210,6 +1215,8 @@ function buildSettingsPayload() {
       grounding_px: Number(state.krea2.grounding_px ?? 768),
       hybrid_strength: Number(state.krea2.hybrid_strength ?? 0.6),
       bypass_edit: !!state.krea2.bypass_edit,
+      color_match: Number(state.krea2.color_match || 0),
+      edit_sequence: !!state.krea2.edit_sequence,
       compile_dit: $("set-img-compile-dit")?.value || state.krea2.compile_dit || "off",
     },
     moss_image: {
@@ -1609,6 +1616,7 @@ function syncKrea2ProfileBoostUI({ resetToDefault = false } = {}) {
   }
   if ($("samp-krea2-fit-mode")) $("samp-krea2-fit-mode").value = state.krea2.fit_mode || "fit";
   if ($("samp-krea2-grounding-px")) $("samp-krea2-grounding-px").value = Number(state.krea2.grounding_px || 768);
+  if ($("samp-krea2-color-match")) $("samp-krea2-color-match").value = Number(state.krea2.color_match || 0).toFixed(1);
 
   const rec = Array.isArray(profInfo.recommended_range) ? `${profInfo.recommended_range[0].toFixed(1)}–${profInfo.recommended_range[1].toFixed(1)}` : "1.0–4.0";
   const label = profInfo.label || profKey;
@@ -2039,7 +2047,12 @@ function syncModalityUI() {
   } else if (isImage) {
     const kp = $("krea2-profile-select");
     if (kp) {
-      kp.value = state.krea2.bypass_edit || !hasImg ? "t2i" : (state.krea2.edit_profile || "identity_v2_restage");
+      // Edit Sequence anchors on its own render, so it applies with Sequence on and an empty tray.
+      const editSeq = kp.querySelector('option[value="edit_sequence"]');
+      if (editSeq) editSeq.disabled = hasImg;
+      kp.value = !hasImg && state.sequenceMode && state.krea2.edit_sequence
+        ? "edit_sequence"
+        : (state.krea2.bypass_edit || !hasImg ? "t2i" : (state.krea2.edit_profile || "identity_v2_restage"));
     }
     syncKrea2ProfileBoostUI();
     state.krea2.sampler_name = "euler";
@@ -3648,6 +3661,7 @@ function renderAssistantEl(m, lastAssistantId) {
       <div class="prompt-box${promptCollapsed ? " is-collapsed" : ""}" data-prompt-box>${escapeHtml(promptBody)}</div>
       ${showPromptToggle ? `<button type="button" class="prompt-collapse-btn" data-act="toggle-prompt">${promptCollapsed ? "Expand prompt ▾" : "Collapse ▴"}</button>` : ""}
     </div>
+    ${meta.notes?.length && !isEdited ? `<div class="prompt-notes" role="note">⚠ ${meta.notes.map(escapeHtml).join("<br>⚠ ")}</div>` : ""}
     <div class="msg-toolbar">
       <span class="metrics-span">
         <span>◎ ${(metrics.total_tokens || metrics.completion_tokens || 0).toLocaleString()} tokens</span>
@@ -3661,7 +3675,7 @@ function renderAssistantEl(m, lastAssistantId) {
       <button class="tool-btn" data-act="branch" title="Branch conversation from here">⑂</button>
       <button class="tool-btn" data-act="delete" title="Delete message" aria-label="Delete message"><svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg></button>
       <label class="card-dur-pill${isImagePromptCard ? " hidden" : ""}" title="Custom duration in seconds (snapped to MiniMax H3 17k+5 @ 24fps)">
-        <input type="number" class="card-dur-input" data-act="dur-input" min="0.5" max="60" step="0.5" value="${escapeHtml(dur)}" />
+        <input type="number" class="card-dur-input" data-act="dur-input" min="0.5" max="${H3_MAX_SECONDS}" step="0.5" value="${escapeHtml(dur)}" />
         <span>s</span>
         <span class="card-dur-frames" data-dur-frames>${cardSnapped.frames}f</span>
       </label>
@@ -3749,7 +3763,7 @@ function renderAssistantEl(m, lastAssistantId) {
   cardDurInput.addEventListener("input", () => {
     const parsed = parseFloat(cardDurInput.value);
     if (!Number.isNaN(parsed) && parsed > 0) {
-      meta.duration = Math.max(0.5, Math.min(150, parsed));
+      meta.duration = Math.max(0.5, Math.min(H3_MAX_SECONDS, parsed));
       const sn = snapH3Duration(meta.duration, state.h3SnapMode);
       cardFramesEl.textContent = `${sn.frames}f`;
     }
@@ -3757,7 +3771,7 @@ function renderAssistantEl(m, lastAssistantId) {
   cardDurInput.addEventListener("change", async () => {
     const parsed = parseFloat(cardDurInput.value);
     if (!Number.isNaN(parsed) && parsed > 0) {
-      meta.duration = Math.max(0.5, Math.min(150, parsed));
+      meta.duration = Math.max(0.5, Math.min(H3_MAX_SECONDS, parsed));
       await api(`/api/messages/${m.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -4136,8 +4150,9 @@ async function cancelActiveGeneration(scope = "all") {
   }
 }
 
-// Queue the render of a written turn ({ message, meta, fallbackMode }) with the live stack settings.
-function generateFromTurn({ message, meta, fallbackMode }) {
+// Queue the render of a written turn ({ message, meta, fallbackMode }) with the live stack settings;
+// `extra` overrides individual request fields.
+function generateFromTurn({ message, meta, fallbackMode }, extra = {}) {
   const atts = message.attachments?.length ? message.attachments : state.attachments;
   const mod = state.activeModality;
   const adapter = mod === "image" ? getActiveImageAdapter() : "minimax_h3";
@@ -4155,6 +4170,7 @@ function generateFromTurn({ message, meta, fallbackMode }) {
     message_id: message.id,
     attachment_ids: atts.map((a) => a.id),
     ...subjectsForRender(meta),
+    ...extra,
   });
 }
 
@@ -4227,8 +4243,37 @@ async function lastFrameOf(job, run) {
   }
 }
 
+// Edit Sequence renders: Identity V1.2 at neutral boost, and the source's tone so a render-of-a-render
+// does not burn.
+const ANCHORED_RENDER = { edit_profile: "identity_v1_2", ref_boost: 1.0, color_match: 1.0, bypass_edit: false };
+
+// Render a written Krea 2 image turn and stage its result as the Identity Edit reference for the rest of
+// the run (null if the render failed or the run stopped).
+async function identityAnchorOf(turn, run) {
+  const jobs = await generateFromTurn(turn);
+  const done = await waitForJob(jobs?.[0], run);
+  const out = (done?.outputs || []).find((o) => /\.(png|jpe?g|webp)$/i.test(o.rel_path || ""));
+  if (!out) {
+    if (!run.stopped) toast("Sequence stopped: image 1 did not render, so there is no reference for the rest.", { tone: "error" });
+    return null;
+  }
+  try {
+    const { attachment: att } = await api("/api/media/from-output", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rel_path: out.rel_path }),
+    });
+    return att ? { ...att, url: att.url || `/api/media/${att.id}`, thumb_url: att.thumb_url || `/api/media/${att.id}/thumb` } : null;
+  } catch (err) {
+    toast(`Sequence stopped: could not use image 1 as the reference (${err.message || err}).`, { tone: "error" });
+    return null;
+  }
+}
+
 // Smart sequence: one writer turn per item, each seeing the earlier ones in history.
 // Images: every prompt first, then every render, so the GPU swaps LLM -> diffusion once.
+// Krea 2 Edit Sequence: image 1 renders first and every later image is edited from it, so one person
+// carries through the set.
 // Video + Create: each clip renders before the next is written, the next opens on its last frame, and
 // once the last clip is done they are joined into one video.
 async function sendSequence(text, autoGenerate) {
@@ -4243,8 +4288,13 @@ async function sendSequence(text, autoGenerate) {
   const baseMode = state.mode;
   // Reference media and subjects stay on every clip; first/last-frame anchors give way to the new frame.
   const keepRefs = normalizeVideoMode(baseMode, baseAtts.length > 0) === "REF2VA" || state.subjectIds.length > 0;
+  // Edit Sequence needs an empty tray: references of your own already anchor every image.
+  const editSequence = autoGenerate && state.activeModality === "image" && state.krea2.edit_sequence
+    && getActiveImageAdapter() === "krea2_turbo_kredit" && !baseAtts.some((a) => a.kind === "image");
+  const baseKrea2 = { bypass_edit: state.krea2.bypass_edit, edit_profile: state.krea2.edit_profile };
   const turns = [];
   let frame = null;
+  let anchorTurn = null; // image 1, already rendered as the anchor
   let lastClipJob = null;
   let swapped = false;
   try {
@@ -4255,9 +4305,25 @@ async function sendSequence(text, autoGenerate) {
         swapped = true;
         renderAttachments();
       }
-      const turn = await sendChatMessage({ text, sequence: { index, total, continues: !!frame } });
+      const turn = await sendChatMessage({
+        text,
+        sequence: { index, total, continues: !!(frame || anchorTurn) },
+      });
       if (!turn) break;
       turns.push(turn);
+      if (editSequence && index === 1) {
+        if (getActiveImageStack()?.readiness?.edit_lora_status?.identity_v1_2?.present === false) {
+          toast("Edit Sequence needs the Krea 2 Identity Edit V1.2 LoRA, which is not installed, so each image is written on its own. Install it from Models → Curated Recipes.");
+        } else {
+          const anchor = await identityAnchorOf(turn, run);
+          if (!anchor) break;
+          anchorTurn = turn;
+          state.attachments = [anchor];
+          Object.assign(state.krea2, { bypass_edit: false, edit_profile: ANCHORED_RENDER.edit_profile });
+          swapped = true;
+          renderAttachments();
+        }
+      }
       if (!chain) continue;
       const jobs = await generateFromTurn(turn);
       lastClipJob = jobs?.[0];
@@ -4272,6 +4338,14 @@ async function sendSequence(text, autoGenerate) {
           .catch((err) => toast(`The clips rendered, but joining them failed: ${err.message || err}`, { tone: "error" }));
       }
     }
+    // A stopped or failed image sequence renders nothing; its written turns keep their own render buttons.
+    // Queued inside the run so anchored images render with Identity Edit on, whatever the composer had.
+    if (autoGenerate && !chain && turns.length === total) {
+      for (const turn of turns) {
+        if (run.stopped) break;
+        if (turn !== anchorTurn) await generateFromTurn(turn, anchorTurn ? ANCHORED_RENDER : {});
+      }
+    }
   } finally {
     state.sequenceRun = null;
     setChatStreamingUI(state.chatStreaming);
@@ -4279,13 +4353,11 @@ async function sendSequence(text, autoGenerate) {
     if (swapped) {
       state.attachments = baseAtts;
       state.mode = baseMode;
+      Object.assign(state.krea2, baseKrea2);
+      syncModalityUI(); // the edit-profile picker follows the restored tray
       renderAttachments();
       await syncConversationMeta({ ref_attachments: baseAtts, h3_mode: baseMode });
     }
-  }
-  // A stopped or failed image sequence renders nothing; its written turns keep their own render buttons.
-  if (autoGenerate && !chain && turns.length === total) {
-    for (const turn of turns) await generateFromTurn(turn);
   }
 }
 
@@ -4447,22 +4519,12 @@ async function sendChatMessage({ autoGenerate = false, text: sequenceText, seque
           // Keep state.attachments pinned in the Reference Media Tray across turns!
           // Subjects (picked + @mentioned) stay with the conversation the same way.
           if (!isImageMod) setSubjectIds(ev.message?.h3_meta?.subject_ids || [], { persist: false });
-        } else if (ev.type === "restart") {
-          // The reply pulled saved subjects: the server re-reads with their media.
-          phaseEl.textContent = "Re-reading…";
-          statusEl.textContent = ev.message || "Re-reading with Reference Cluster subjects...";
-          reasonEl.textContent = "";
-          contentEl.textContent = "";
-          contentEl.classList.add("hidden");
-          rcharsEl.textContent = formatCharCount(0);
-          charsEl.textContent = formatCharCount(0);
-          hasCollapsedOnContent = false;
-          if (!isImageMod) setSubjectIds(ev.user_message?.h3_meta?.subject_ids || state.subjectIds, { persist: false });
         } else if (ev.type === "status") {
           statusEl.textContent = ev.message || "";
         } else if (ev.type === "vision_prepared") {
           const labels = (ev.media || []).map((x) => x.label).join(", ");
           if (labels) statusEl.textContent = `Vision encoded: ${labels}`;
+          if (ev.warning) toast(ev.warning, { ms: 10000 });
         } else if (ev.type === "reasoning_delta") {
           phaseEl.textContent = "Thinking…";
           reasonEl.textContent += ev.delta || "";
@@ -4503,9 +4565,6 @@ async function sendChatMessage({ autoGenerate = false, text: sequenceText, seque
         } else if (ev.type === "assistant_message") {
           assistantEvent = ev;
           phaseEl.textContent = "Done";
-          if (!isImageMod && Array.isArray(ev.parsed?.subject_ids)) {
-            setSubjectIds(ev.parsed.subject_ids, { persist: false });
-          }
         }
         scrollChatIfSticky(false);
       }
@@ -4706,7 +4765,8 @@ function buildWorkflowRequestBody(overrides = {}) {
       fit_mode: state.krea2.fit_mode || "fit",
       ref_position: state.krea2.ref_position || "auto (recipe)",
       ref_position_first: state.krea2.ref_position_first || "auto (recipe)",
-      bypass_edit: !!state.krea2.bypass_edit,
+      bypass_edit: !!(overrides.bypass_edit ?? state.krea2.bypass_edit),
+      color_match: Number(overrides.color_match ?? state.krea2.color_match ?? 0),
       loras: k2Loras,
       lora_quantized_layers: state.loraQuantizedLayers,
       attachment_ids: attIds,
@@ -5202,9 +5262,10 @@ async function renderBerthTab() {
   const g = b.glimmer_budget || {};
   const v = t.vram || {};
   const llmCfg = state.bootstrap?.config?.llm || {};
-  const isNinfer = (b.active_backend || llmCfg.backend) === "ninfer";
-  const ctxLen = isNinfer ? (llmCfg.ninfer_context_length || 32768) : (llmCfg.context_length || 32768);
-  const kvType = isNinfer ? (llmCfg.ninfer_kv_dtype || "int8") : (llmCfg.kv_cache_type || "q8_0");
+  const [ctxLen, kvType] = {
+    ninfer: [llmCfg.ninfer_context_length || 32768, llmCfg.ninfer_kv_dtype || "int8"],
+    basalt: [llmCfg.basalt_context_length || 32768, llmCfg.basalt_kv || "int8"],
+  }[b.active_backend || llmCfg.backend] || [llmCfg.context_length || 32768, llmCfg.kv_cache_type || "q8_0"];
   const leaseList = (b.leases || [])
     .map((l) => `${l.engine || l.as || l.name || "?"}:${l.state || "?"}`)
     .join(", ");
@@ -5587,7 +5648,7 @@ function populateSelectors() {
   }
   state.mode = normalizeVideoMode(gen.mode, false);
   state.promptPreset = normalizeVideoPreset(gen.prompt_preset);
-  state.duration = Number(gen.duration || 5);
+  state.duration = Math.min(H3_MAX_SECONDS, Number(gen.duration || 5));
   state.h3SnapMode = gen.h3_snap_mode || "nearest";
   state.videoAspectRatio = isValidAspectRatioStr(gen.aspect_ratio) ? gen.aspect_ratio : "9:16";
   const imgAr = getActiveImageAdapter() === "minimax_h3_image" ? state.h3_image.aspect_ratio : getActiveImageAdapter() === "moss_image" ? state.moss_image.aspect_ratio : state.krea2.aspect_ratio;
@@ -5850,7 +5911,10 @@ function wireUI() {
   });
   $("krea2-profile-select")?.addEventListener("change", (e) => {
     const val = e.target.value;
-    if (val === "t2i") {
+    state.krea2.edit_sequence = val === "edit_sequence";
+    if (val === "edit_sequence") {
+      if (!state.sequenceMode) setSequenceMode(true); // the option only means something in a Sequence run
+    } else if (val === "t2i") {
       state.krea2.bypass_edit = true;
     } else {
       state.krea2.bypass_edit = false;
@@ -5939,6 +6003,11 @@ function wireUI() {
   $("samp-krea2-grounding-px")?.addEventListener("change", (e) => {
     const px = Math.max(0, Math.min(2048, Math.round(Number(e.target.value) || 768)));
     state.krea2.grounding_px = px;
+    scheduleAutoSave(true);
+  });
+  $("samp-krea2-color-match")?.addEventListener("change", (e) => {
+    state.krea2.color_match = Math.round(Math.max(0, Math.min(1, Number(e.target.value) || 0)) * 100) / 100;
+    e.target.value = state.krea2.color_match.toFixed(1);
     scheduleAutoSave(true);
   });
   $("btn-reset-krea2-profile")?.addEventListener("click", () => {
@@ -6588,7 +6657,7 @@ function wireUI() {
   $("composer-duration").addEventListener("input", () => {
     const parsed = parseFloat($("composer-duration").value);
     if (!Number.isNaN(parsed) && parsed > 0) {
-      state.duration = Math.max(0.5, Math.min(150, parsed));
+      state.duration = Math.max(0.5, Math.min(H3_MAX_SECONDS, parsed));
       updateDurationReadout();
       const fly = $("aspect-flyout");
       if (fly && !fly.classList.contains("hidden")) renderAspectFlyout();
@@ -6601,7 +6670,7 @@ function wireUI() {
       $("composer-duration").value = state.duration;
       return;
     }
-    state.duration = Math.max(0.5, Math.min(150, parsed));
+    state.duration = Math.max(0.5, Math.min(H3_MAX_SECONDS, parsed));
     $("composer-duration").value = state.duration;
     updateDurationReadout();
     scheduleAutoSave(true);
@@ -6629,7 +6698,7 @@ function wireUI() {
     step: 0.5,
     shiftStep: 2.0,
     min: 0.5,
-    max: 150,
+    max: H3_MAX_SECONDS,
     decimals: 1,
     onChange: (next) => {
       state.duration = next;
@@ -6748,7 +6817,7 @@ let _fsTargetKind = "comfy"; // "comfy" | "llm"
 function shortLlmName(p) {
   if (!p) return "none";
   const base = String(p).split("/").pop() || p;
-  return base.replace(/\.(gguf|ninfer)$/i, "");
+  return base.replace(/\.(gguf|ninfer|basalt)$/i, "");
 }
 
 function updateSidebarLlmBadge() {
@@ -6756,6 +6825,8 @@ function updateSidebarLlmBadge() {
   const llm = state.bootstrap.config.llm;
   const shortText = llm.backend === "ninfer"
     ? `NInfer · ${shortLlmName(llm.ninfer_model_path)}`
+    : llm.backend === "basalt"
+    ? `Basalt · ${shortLlmName(llm.basalt_model_path)}`
     : `llama.cpp · ${shortLlmName(llm.model_path)}`;
   const sum = $("summary-llm");
   if (sum) {
@@ -6837,12 +6908,12 @@ function fillSelectWithItems(selId, items, currentPath, allowNoneLabel = "") {
 let _llmPaneBackend = "";
 
 function setLlmBackendPane(backend) {
-  _llmPaneBackend = backend === "ninfer" ? "ninfer" : "llamacpp";
+  _llmPaneBackend = ["ninfer", "basalt"].includes(backend) ? backend : "llamacpp";
   const ni = _llmPaneBackend === "ninfer";
-  $("llm-pane-llamacpp")?.classList.toggle("hidden", ni);
-  $("llm-pane-ninfer")?.classList.toggle("hidden", !ni);
-  for (const [id, on] of [["btn-backend-llamacpp", !ni], ["btn-backend-ninfer", ni]]) {
-    const b = $(id);
+  for (const name of ["llamacpp", "ninfer", "basalt"]) {
+    const on = name === _llmPaneBackend;
+    $(`llm-pane-${name}`)?.classList.toggle("hidden", !on);
+    const b = $(`btn-backend-${name}`);
     if (!b) continue;
     b.classList.toggle("active", on);
     b.setAttribute("aria-checked", on ? "true" : "false");
@@ -6953,8 +7024,9 @@ function renderModelStoresModal() {
 
   const niOk = Boolean(be.ninfer?.available);
   if ($("dot-bin-ninfer")) $("dot-bin-ninfer").className = `dot ${niOk ? "dot-green" : "dot-amber"}`;
+  if ($("dot-bin-basalt")) $("dot-bin-basalt").className = `dot ${be.basalt?.available ? "dot-green" : "dot-amber"}`;
   if ($("llm-bin-status")) {
-    $("llm-bin-status").textContent = `llama-server: ${be.llamacpp?.binary || "not found"} · ninfer-serve: ${be.ninfer?.binary || "not found"}`;
+    $("llm-bin-status").textContent = `llama-server: ${be.llamacpp?.binary || "not found"} · ninfer-serve: ${be.ninfer?.binary || "not found"} · basalt: ${be.basalt?.binary || "not found"}`;
   }
   fillNinferSelect("sel-ninfer-model", disc.ninfer_items || [], llm.ninfer_model_path || "");
   fillNinferSelect("sel-ninfer-ngram", disc.ninfer_ngram_tables || [], llm.ninfer_ngram_table || "", "auto (beside the model)");
@@ -6974,6 +7046,11 @@ function renderModelStoresModal() {
   if ($("llm-no-prefill-a8-ni")) $("llm-no-prefill-a8-ni").checked = llm.ninfer_no_prefill_a8 === true;
   if ($("llm-prefill-cublas-ni")) $("llm-prefill-cublas-ni").checked = llm.ninfer_prefill_cublas !== false;
   if ($("llm-suspend-ni")) $("llm-suspend-ni").checked = llm.ninfer_suspend !== false;
+  fillNinferSelect("sel-basalt-model", disc.basalt_items || [], llm.basalt_model_path || "");
+  if ($("llm-ctx-ba")) $("llm-ctx-ba").value = llm.basalt_context_length ?? 32768;
+  if ($("llm-kv-ba")) $("llm-kv-ba").value = llm.basalt_kv || "int8";
+  if ($("llm-think-ba")) $("llm-think-ba").value = llm.reasoning_strength || "high";
+  if ($("llm-vision-ba")) $("llm-vision-ba").checked = llm.basalt_vision !== false;
   setLlmBackendPane(_llmPaneBackend || llm.backend || "llamacpp");
   updateNinferBadges();
 
@@ -7066,6 +7143,7 @@ function bindKeystoneStoresUI() {
 
   $("btn-backend-llamacpp")?.addEventListener("click", () => setLlmBackendPane("llamacpp"));
   $("btn-backend-ninfer")?.addEventListener("click", () => setLlmBackendPane("ninfer"));
+  $("btn-backend-basalt")?.addEventListener("click", () => setLlmBackendPane("basalt"));
   document.querySelectorAll("[data-llm-preset]").forEach((b) => {
     b.addEventListener("click", async () => {
       const statusEl = $("llm-apply-status");
@@ -7111,8 +7189,9 @@ function bindKeystoneStoresUI() {
     const btn = $("btn-apply-llm");
     const statusEl = $("llm-apply-status");
     const ni = _llmPaneBackend === "ninfer";
+    const ba = _llmPaneBackend === "basalt";
     btn.disabled = true;
-    if (statusEl) statusEl.textContent = `Applying ${ni ? "NInfer" : "llama.cpp"} config & syncing Berth…`;
+    if (statusEl) statusEl.textContent = `Applying ${ni ? "NInfer" : ba ? "Basalt" : "llama.cpp"} config & syncing Berth…`;
     try {
       const maxTokens = Number($("set-llm-max-tokens")?.value || 8192);
       const videoFps = Number($("set-llm-vfps")?.value || 2.0);
@@ -7138,6 +7217,17 @@ function bindKeystoneStoresUI() {
             ninfer_no_prefill_a8: $("llm-no-prefill-a8-ni")?.checked ?? false,
             ninfer_prefill_cublas: $("llm-prefill-cublas-ni")?.checked ?? true,
             ninfer_suspend: $("llm-suspend-ni").checked,
+          }
+        : ba
+        ? {
+            backend: "basalt",
+            basalt_model_path: $("sel-basalt-model").value,
+            basalt_context_length: parseInt($("llm-ctx-ba").value || "32768", 10),
+            basalt_kv: $("llm-kv-ba").value,
+            basalt_vision: $("llm-vision-ba").checked,
+            reasoning_strength: $("llm-think-ba").value,
+            max_tokens: maxTokens,
+            video_fps: videoFps,
           }
         : {
             backend: "llamacpp",
@@ -7176,7 +7266,7 @@ function bindKeystoneStoresUI() {
           : (sp.detail ? ` · speculation off (${sp.detail})` : "");
         const label = ni
           ? `NInfer · ${shortLlmName(payload.ninfer_model_path)}${specTag}${sp.expert_residency ? ` · experts: ${sp.expert_residency}` : ""}${sp.suspend ? " · suspends on render" : ""}`
-          : `llama.cpp · ${shortLlmName(payload.model_path)}${specTag}`;
+          : `${ba ? "Basalt" : "llama.cpp"} · ${shortLlmName(payload.basalt_model_path || payload.model_path)}${specTag}`;
         statusEl.textContent = res.ok
           ? (res.note
               ? `${label} · ${res.note}`

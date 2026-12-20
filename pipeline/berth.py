@@ -25,6 +25,7 @@ from .gguf_meta import (
     speculation_args,
     supported_llamacpp_spec_modes,
 )
+from .basalt_meta import inspect_basalt
 from .ninfer_meta import (
     NINFER_SPEC_MODES,
     find_ngram_table,
@@ -142,8 +143,8 @@ def read_gpu_telemetry(device_index: int = 0, default_vram_gib: float = 24.0) ->
         }
 
 
-_KEYSTONE_GPU_MARKERS = ("llama-server", "ninfer", "comfyui/main.py", "keystone", "berth")
-_LLM_GPU_MARKERS = ("llama-server", "ninfer")
+_KEYSTONE_GPU_MARKERS = ("llama-server", "ninfer", "basalt", "comfyui/main.py", "keystone", "berth")
+_LLM_GPU_MARKERS = ("llama-server", "ninfer", "basalt")
 LLM_RESIDUAL_MIB = 512
 
 
@@ -415,6 +416,8 @@ LLM_START_FLOOR_GIB = 2.0
 #              2: + no draft model, +2 GiB slack
 #   NInfer     1: MoE experts in host memory, Vision overlay, +1 GiB KV headroom
 #              2: + Vision on CPU, no speculation, embedding in host memory, +2 GiB
+#   Basalt     1: MoE: +1 GiB VRAM reserve; dense: no speculation
+#              2: MoE: +2 GiB VRAM reserve, no speculation
 # A rung holds for FIT_LEVEL_TTL_S; the next cold start after that tries the full plan
 # again. Applying LLM settings resets it.
 MAX_FIT_LEVEL = 2
@@ -454,6 +457,8 @@ def describe_fit_level(backend: str, level: int) -> str:
         if level == 1:
             return "MoE experts in host memory, Vision overlay, +1 GiB headroom"
         return "Vision on CPU, no speculation, embedding in host memory, +2 GiB headroom"
+    if backend == "basalt":
+        return "a smaller GPU expert cache (MoE) or no speculation (dense)" if level == 1 else "no speculation"
     if level == 1:
         return "vision projector on CPU, +1 GiB fit slack"
     return "vision projector on CPU, no draft model, +2 GiB fit slack"
@@ -639,6 +644,8 @@ def ninfer_effective_vision_residency(
     *,
     level: int | None = None,
 ) -> str:
+    if inspect_ninfer(llm.ninfer_model_path).family == "muse-glimmer":
+        return "resident"  # the engine refuses overlay and cpu for it
     level = _resolve_fit_level("ninfer", level)
     res = (llm.ninfer_vision_residency or "auto").strip().lower()
     if level >= 2:
@@ -713,7 +720,8 @@ def build_ninfer_serve_command(llm: LLMConfig, vram_gib: float = 24.0, *, level:
     if "--adaptive-mtp" in spec_args and not has("--adaptive-mtp"):
         spec_args = [a for a in spec_args if a != "--adaptive-mtp"]
     cmd += spec_args
-    if level >= 2 and has("--embedding-residency"):
+    # The engine refuses host embeddings for the other families.
+    if level >= 2 and art.family in ("qwen3", "qwen4") and has("--embedding-residency"):
         cmd += ["--embedding-residency", "host"]
     fast_prefill_kv = kv_dt in ("auto", "int8", "fp8", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8")
     if getattr(llm, "ninfer_fast_prefill", True) and fast_prefill_kv and has("--fast-prefill-kernel"):
@@ -725,12 +733,16 @@ def build_ninfer_serve_command(llm: LLMConfig, vram_gib: float = 24.0, *, level:
         cmd.append("--mlp-a8-decode")
     if getattr(llm, "ninfer_no_prefill_a8", False) and has("--no-prefill-a8"):
         cmd.append("--no-prefill-a8")
+    if art.family == "muse-glimmer" and has("--nvfp4-w4a8-int"):
+        # shortcut: measured faster on an RTX 3090, slower on an RTX 5090; check the GPU if one is used.
+        cmd.append("--nvfp4-w4a8-int")
     pchunk = int(llm.ninfer_prefill_chunk or 0)
     if pchunk > 0:
         cmd += ["--prefill-chunk", str(pchunk)]
     elif use_cublas and residency != "host" and has("--prefill-chunk"):
         cmd += ["--prefill-chunk", "2048"]
-    if llm.ninfer_prefix_cache_file and has("--prefix-cache-file"):
+    # Muse Glimmer has no hybrid prefix cache; the engine refuses to start with the flag.
+    if llm.ninfer_prefix_cache_file and art.family != "muse-glimmer" and has("--prefix-cache-file"):
         pc = Path(llm.ninfer_prefix_cache_file).expanduser()
         pc.parent.mkdir(parents=True, exist_ok=True)
         cmd += ["--prefix-cache-file", str(pc)]
@@ -750,6 +762,119 @@ NINFER_LAUNCH_KEYS = (
     "ninfer_fast_prefill", "ninfer_prefill_cublas", "ninfer_mlp_a8_decode", "ninfer_no_prefill_a8",
     "ninfer_suspend", "ninfer_stats_port",
 )
+
+
+def resolve_basalt_bin(llm: LLMConfig) -> str:
+    return resolve_binary(llm.basalt_bin, ("basalt", "/opt/basalt/bin/basalt")) or ""
+
+
+def _basalt_spec_off(llm: LLMConfig, level: int) -> bool:
+    # A dense pack has no expert cache to shrink, so its drafter goes first.
+    return level >= (2 if inspect_basalt(llm.basalt_model_path).moe else 1)
+
+
+def build_basalt_serve_command(llm: LLMConfig, *, level: int | None = None) -> list[str]:
+    """``basalt serve`` command line. The engine picks the pack's drafter and window itself.
+    ``level`` is the GPU-memory fallback rung (None: the current one)."""
+    level = _resolve_fit_level("basalt", level)
+    pack = inspect_basalt(llm.basalt_model_path)
+    cmd = [
+        resolve_basalt_bin(llm) or llm.basalt_bin or "basalt", "serve", llm.basalt_model_path,
+        "--host", "127.0.0.1",
+        "--port", str(_port_from_url(llm.basalt_direct_url, 8083)),
+        "--alias", llm.effective_basalt_model_id(),
+        "--max-context", str(max(2048, int(llm.basalt_context_length))),
+        "--kv", llm.basalt_kv if llm.basalt_kv in BASALT_KV_TYPES else "int8",
+        "--totals-file", "none",
+    ]
+    if pack.arch in ("qwen4exp", "museglimmer"):
+        # Qwen4 otherwise reserves 3.9 GiB for 64 slots. Models with a single slot refuse the flag.
+        cmd += ["--max-running", "1"]
+    if llm.basalt_vision and pack.has_vision:
+        cmd += ["--vision", "dynamic"]
+    if pack.moe:
+        # Reserves of Basalt's own RTX 3090 / 64 GB config; the expert cache takes the rest.
+        cmd += ["--vram-reserve-mib", str(700 + 1024 * level), "--ram-reserve-mib", "6144"]
+    if _basalt_spec_off(llm, level):
+        cmd += ["--spec", "0"]
+    return cmd
+
+
+_BASALT_REFUSALS: dict[tuple[Any, ...], str] = {}
+
+
+def basalt_pack_refusal(llm: LLMConfig, model_path: str) -> str:
+    """Why the installed Basalt cannot load this pack, '' when it can. Asks the engine itself with
+    the GPU hidden: it checks the pack's header and architecture before it looks for a card."""
+    binary = resolve_basalt_bin(llm)
+    if not binary:
+        return "basalt is not installed (not on PATH or in /opt/basalt/bin)."
+    if not inspect_basalt(model_path).readable:
+        return f"{Path(model_path).name} is not a readable .basalt pack."
+    key = (os.path.realpath(binary), os.stat(binary).st_mtime_ns, model_path, os.stat(model_path).st_mtime_ns)
+    if key not in _BASALT_REFUSALS:
+        try:
+            res = subprocess.run(
+                [binary, "--model", model_path, "--tokens", "1"],
+                capture_output=True, text=True, timeout=20, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOGGER.warning("basalt pack check failed: %s", exc)
+            return ""
+        m = re.search(r"error: --model: ([^\n]*)", res.stdout + res.stderr)
+        _BASALT_REFUSALS[key] = (
+            f"The installed Basalt ({_binary_version_text(binary)}) cannot load {Path(model_path).name}: {m.group(1)}"
+            if m else ""
+        )
+    return _BASALT_REFUSALS[key]
+
+
+BASALT_KV_TYPES = ("int8", "fp16")
+# LLMConfig fields baked into the basalt command line (a change restarts the engine).
+BASALT_LAUNCH_KEYS = (
+    "basalt_bin", "basalt_model_path", "basalt_model_id", "basalt_context_length", "basalt_kv", "basalt_vision",
+)
+
+
+def apply_basalt_settings(llm: LLMConfig, body: dict[str, Any]) -> None:
+    """Validated basalt_* settings from an apply request body (unknown keys ignored)."""
+    if body.get("basalt_model_path"):
+        llm.basalt_model_path = str(body["basalt_model_path"]).strip()
+        llm.basalt_model_id = ""  # derive from the new file
+    if body.get("basalt_model_id") is not None:
+        llm.basalt_model_id = str(body["basalt_model_id"]).strip()
+    if body.get("basalt_kv") in BASALT_KV_TYPES:
+        llm.basalt_kv = body["basalt_kv"]
+    if body.get("basalt_vision") is not None:
+        llm.basalt_vision = bool(body["basalt_vision"])
+    if body.get("basalt_context_length") is not None:
+        try:
+            llm.basalt_context_length = max(2048, min(262144, int(body["basalt_context_length"])))
+        except (TypeError, ValueError):
+            pass
+
+
+def basalt_speculation_report(llm: LLMConfig) -> dict[str, Any]:
+    pack = inspect_basalt(llm.basalt_model_path)
+    level = current_fit_level("basalt")
+    off = _basalt_spec_off(llm, level)
+    return {
+        "engine": "basalt",
+        "mode": "auto",
+        "type": "none" if off or not pack.drafters else pack.drafters[0],
+        "detail": "drafter off (GPU memory fallback)" if off else "" if pack.drafters else "the pack has no drafter",
+        "fit_level": level,
+        "fit_fallback": describe_fit_level("basalt", level) if level else "",
+    }
+
+
+def basalt_needs_mib(llm: LLMConfig) -> int:
+    """Berth's needs_mib: a MoE pack sizes its expert cache to the free VRAM, a dense one needs all its weights."""
+    if inspect_basalt(llm.basalt_model_path).moe:
+        return NINFER_HOST_EXPERTS_LEASE_MIB
+    return int(Path(llm.basalt_model_path).stat().st_size / (1024 ** 2)) + NINFER_RUNTIME_OVERHEAD_MIB
+
+
 # One-click LLM presets (apply-body fields, POST /api/llm/preset). Paths are this machine's
 # model store layout; a preset whose files are missing fails the same validation as Apply.
 _GGUF_9B_DIR = "/mnt/DATA/llm_gguf/ninfer-build/gguf-source"
@@ -771,6 +896,13 @@ LLM_PRESETS: dict[str, dict[str, Any]] = {
         "ninfer_no_prefill_a8": False,
         "ninfer_prefill_cublas": True,
         "ninfer_suspend": True,
+    },
+    "basalt_minimax": {
+        "backend": "basalt",
+        "basalt_model_path": "/mnt/COMFYUI/ninfer/basalt/Muse-Glimmer-1.5-30B-Uncensored-max-NVFP4.basalt",
+        "basalt_context_length": 32768,
+        "basalt_kv": "int8",
+        "basalt_vision": True,
     },
     "llamacpp_minimax": {
         "backend": "llamacpp",
@@ -1006,7 +1138,7 @@ def _llamacpp_weights_gib(model_path: str) -> float:
 
 
 def _active_llamacpp_draft_path(llm: LLMConfig, candidate_drafts: list[str] | None = None) -> str:
-    if llm.is_ninfer() or current_fit_level("llamacpp") >= 2:  # rung 2 launches without a drafter
+    if not llm.is_llamacpp() or current_fit_level("llamacpp") >= 2:  # rung 2 launches without a drafter
         return ""
     _, spec_report = llamacpp_speculation(llm, candidate_drafts=candidate_drafts)
     d_path = str(spec_report.get("draft_model") or "")
@@ -1362,7 +1494,25 @@ def generate_berth_toml(config: PipelineConfig) -> str:
             ]
         lines.append("")
 
-    # 3. Bundled keystone ComfyUI engine
+    # 3. Basalt engine (when basalt and a .basalt pack are configured). Berth has no basalt
+    # type; it is a plain OpenAI server to it.
+    if resolve_basalt_bin(llm) and llm.basalt_model_path and Path(llm.basalt_model_path).is_file():
+        lines += [
+            "[[engine]]",
+            f"name = {_toml_str(berth.basalt_engine_name)}",
+            'type = "openai"',
+            f"url = {_toml_str(llm.basalt_direct_url)}",
+            f"start = {_toml_str_list(build_basalt_serve_command(llm))}",
+            f"serves = [{_toml_str(llm.effective_basalt_model_id())}]",
+            'priority = "foreground"',
+            f"needs_mib = {fit_lease_mib(basalt_needs_mib(llm), float(config.hardware.vram_gib or 24.0))}",
+        ]
+        if not inspect_basalt(llm.basalt_model_path).moe:
+            # A MoE pack can hold a 20 GiB n-gram table: prefetching that would evict ComfyUI.
+            lines.append(f"prefetch = [{_toml_str(llm.basalt_model_path)}]")
+        lines.append("")
+
+    # 4. Bundled keystone ComfyUI engine
     comfy_cmd = build_comfyui_command(config)
     lines += [
         "[[engine]]",
@@ -1446,10 +1596,10 @@ class BerthClient:
         self._status_cache: tuple[float, dict[str, Any] | None] | None = None
 
     def active_llm_engine_name(self) -> str:
-        return self.config.ninfer_engine_name if self.llm_config.is_ninfer() else self.config.llamacpp_engine_name
+        return getattr(self.config, f"{self.llm_config.active_backend()}_engine_name")
 
     def llm_engine_names(self) -> list[str]:
-        return [self.config.llamacpp_engine_name, self.config.ninfer_engine_name]
+        return [self.config.llamacpp_engine_name, self.config.ninfer_engine_name, self.config.basalt_engine_name]
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -1631,13 +1781,15 @@ class BerthClient:
     def _speculation_report(self, card_gib: float, candidate_drafts: list[str], other_apps_mib: int) -> dict[str, Any]:
         llm = self.llm_config
         key = (repr(sorted(vars(llm).items())), round(float(card_gib), 2), tuple(candidate_drafts),
-               current_fit_level("ninfer" if llm.is_ninfer() else "llamacpp"))
+               current_fit_level(llm.active_backend()))
         now = time.monotonic()
         hit = getattr(self, "_spec_report_cache", None)
         if hit is not None and hit[0] == key and now - hit[1] < self.SPEC_REPORT_TTL_S:
             return hit[2]
         report = (
-            ninfer_speculation_report(llm, card_gib)
+            basalt_speculation_report(llm)
+            if llm.is_basalt()
+            else ninfer_speculation_report(llm, card_gib)
             if llm.is_ninfer()
             else llamacpp_speculation_report(llm, card_gib, candidate_drafts=candidate_drafts,
                                              other_apps_mib=other_apps_mib)
@@ -1674,10 +1826,10 @@ class BerthClient:
 
         active_path = Path(self.llm_config.active_model_path()) if self.llm_config.active_model_path() else Path("")
         mmproj_path = (Path(self.llm_config.mmproj_path)
-                       if self.llm_config.mmproj_path and not self.llm_config.is_ninfer() else Path(""))
+                       if self.llm_config.mmproj_path and self.llm_config.is_llamacpp() else Path(""))
         w_gib = (
             _llamacpp_weights_gib(str(active_path))
-            if (str(active_path) and active_path.is_file() and not self.llm_config.is_ninfer())
+            if (str(active_path) and active_path.is_file() and self.llm_config.is_llamacpp())
             else ((active_path.stat().st_size / GIB) if (str(active_path) and active_path.is_file()) else 11.94)
         )
         m_gib = (mmproj_path.stat().st_size / GIB) if (str(mmproj_path) and mmproj_path.is_file()) else 0.0
@@ -1689,26 +1841,26 @@ class BerthClient:
         other_apps_mib, other_apps = gpu_other_apps_mib(gpu=gpu)
         usable_lease_mib = (
             ninfer_usable_mib(eff_card_gib, other_apps_mib)
-            if self.llm_config.is_ninfer()
+            if not self.llm_config.is_llamacpp()
             else llamacpp_usable_mib(eff_card_gib, other_apps_mib)
         )
         candidate_drafts = [
             d["path"] for d in (self.pipeline_config.discovered_models.get("draft_gguf_items") or []) if d.get("path")
         ]
         spec_report = self._speculation_report(eff_card_gib, candidate_drafts, other_apps_mib)
-        draft_path = "" if self.llm_config.is_ninfer() else str(spec_report.get("draft_model") or "")
+        draft_path = "" if not self.llm_config.is_llamacpp() else str(spec_report.get("draft_model") or "")
         try:
             d_gib = (Path(draft_path).stat().st_size / GIB) if draft_path else 0.0
         except OSError:
             d_gib = 0.0
         eff_cpu_mmproj = (
             bool(spec_report.get("cpu_mmproj", self.llm_config.cpu_mmproj))
-            if not self.llm_config.is_ninfer()
+            if self.llm_config.is_llamacpp()
             else self.llm_config.cpu_mmproj
         )
         minfo = (
             inspect_gguf_model(active_path)
-            if (str(active_path) and active_path.is_file() and not self.llm_config.is_ninfer())
+            if (str(active_path) and active_path.is_file() and self.llm_config.is_llamacpp())
             else None
         )
         extra_kw: dict[str, Any] = {}
@@ -1836,6 +1988,8 @@ class BerthClient:
 
     def build_active_llm_command(self) -> list[str]:
         vram = float(self.pipeline_config.hardware.vram_gib or 24.0)
+        if self.llm_config.is_basalt():
+            return build_basalt_serve_command(self.llm_config)
         if self.llm_config.is_ninfer():
             return build_ninfer_serve_command(self.llm_config, vram)
         candidate_drafts = [
@@ -1848,6 +2002,9 @@ class BerthClient:
         try:
             sess = await self._get_session()
             async with sess.get(f"{base}/health", timeout=aiohttp.ClientTimeout(total=2)) as resp:
+                if resp.status == 200 and self.llm_config.is_basalt():
+                    # Basalt answers 200 while it still loads the weights.
+                    return bool((await resp.json()).get("loaded"))
                 return resp.status == 200
         except Exception:
             return False
@@ -2064,8 +2221,9 @@ class BerthClient:
                 except OSError:
                     pass
             try:
-                # ninfer saves its prefix-cache file on SIGTERM: give it time to finish.
-                await asyncio.wait_for(proc.wait(), timeout=15.0 if backend == "ninfer" else 2.0)
+                # ninfer saves its prefix-cache file on SIGTERM, and basalt stops its engine
+                # process: give them time to finish.
+                await asyncio.wait_for(proc.wait(), timeout=2.0 if backend == "llamacpp" else 15.0)
             except asyncio.TimeoutError:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -2088,7 +2246,7 @@ class BerthClient:
     async def degrade_llm_fit(self, reason: str) -> dict[str, Any] | None:
         """The active LLM engine ran out of GPU memory: move its next launch one fallback
         rung down and reload berth on that plan. None when already on the last rung."""
-        backend = "ninfer" if self.llm_config.is_ninfer() else "llamacpp"
+        backend = self.llm_config.active_backend()
         level = current_fit_level(backend)
         if level >= MAX_FIT_LEVEL:
             return None
@@ -2142,7 +2300,7 @@ class BerthClient:
         """Ensure ComfyUI is parked and llama.cpp is ready."""
         async with self._turn_lock:
             engine_name = self.active_llm_engine_name()
-            backend = "ninfer" if self.llm_config.is_ninfer() else "llamacpp"
+            backend = self.llm_config.active_backend()
 
             if await self.is_gateway_reachable():
                 await self._maybe_restore_full_fit(backend, engine_name, gateway=True)
@@ -2185,6 +2343,8 @@ class BerthClient:
                 card_gib = float(self.pipeline_config.hardware.vram_gib or 24.0)
                 if backend == "ninfer":
                     want_mib = ninfer_needs_mib(self.llm_config, card_gib)
+                elif backend == "basalt":
+                    want_mib = basalt_needs_mib(self.llm_config)
                 else:
                     want_mib = llamacpp_needs_mib(
                         self.llm_config, card_gib,
@@ -2226,7 +2386,7 @@ class BerthClient:
                 self._llm_stderr_tail = tail
                 drain = asyncio.create_task(self._drain_stderr(self._managed_llm_proc, tail))
                 self._llm_stderr_task = drain
-                deadline = time.monotonic() + (240.0 if backend == "ninfer" else 90.0)
+                deadline = time.monotonic() + (90.0 if backend == "llamacpp" else 240.0)
                 while time.monotonic() < deadline:
                     if self._managed_llm_proc.returncode is not None:
                         try:

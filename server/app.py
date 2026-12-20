@@ -27,10 +27,12 @@ from pipeline import H3GenerationRequest, H3ImageGenerationRequest, Krea2Generat
 from pipeline.config import (
     GENERATION_PRESETS,
     H3_ASPECT_RATIOS,
+    H3_MAX_DURATION_S,
     HARDWARE_PROFILES,
     KREA2_LOCKED_SAMPLER,
     KREA2_LOCKED_SCHEDULER,
     KREA2_LOCKED_STEPS,
+    LLM_BACKENDS,
     SAMPLER_SCHEDULER_CATALOG,
     _pick_existing,
     discover_local_models,
@@ -50,7 +52,6 @@ from pipeline.reference_cluster import (
     ROLES as CLUSTER_ROLES,
     ClusterError,
     attached_subjects_text,
-    catalog_text,
     enabled_members,
     finalize_prompt,
     mentioned_handles,
@@ -58,12 +59,17 @@ from pipeline.reference_cluster import (
     refmod_name,
     refmod_ready,
     resolve_subjects,
+    rewrite_mentions,
 )
 from pipeline.schemas import apply_config_patch
 from pipeline.berth import (
+    BASALT_LAUNCH_KEYS,
     LLM_PRESETS,
     NINFER_LAUNCH_KEYS,
+    apply_basalt_settings,
     apply_ninfer_settings,
+    basalt_pack_refusal,
+    basalt_speculation_report,
     is_gpu_oom_error,
     llamacpp_speculation_report,
     ninfer_speculation_report,
@@ -154,6 +160,7 @@ def _berth_launch_snapshot(cfg: PipelineConfig) -> dict[str, Any]:
                           ("native_preview_enabled", "native_preview_method", "native_preview_size")},
         "artifacts": {
             "ninfer": _fp(llm.ninfer_model_path),
+            "basalt": _fp(llm.basalt_model_path),
             "model": _fp(llm.model_path),
             "draft": _fp(getattr(llm, "ninfer_draft_model", "")),
         },
@@ -1561,7 +1568,7 @@ class StudioServer:
             img_adapter, img_stack = self._resolve_image_adapter(body)
         edit_profile = str(body.get("edit_profile") or "identity_v2_restage")
         mode = raw_mode
-        duration = round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2)
+        duration = round(max(0.5, min(H3_MAX_DURATION_S, float(body.get("duration") or cfg.generation.duration or 8.0))), 2)
         default_img_ar = (
             (img_stack or {}).get("defaults", {}).get("aspect_ratio")
             or (
@@ -1687,7 +1694,7 @@ class StudioServer:
         if modality == "video":
             conv_update["ref_subject_ids"] = [str(s["id"]) for s in explicit]
         self.store.update_conversation(cid, **conv_update)
-        subject_text = self._subject_prompt_text(plan, all_subjects, explicit)
+        subject_text = attached_subjects_text(plan) if plan is not None else ""
 
         # Smart sequence: the composer sends one turn per item; the writer gets the full brief,
         # the thread shows a short tag.
@@ -1702,9 +1709,10 @@ class StudioServer:
                 seq_total = 0
             if seq_total:
                 noun = "image" if modality == "image" else "clip"
-                # A chained video turn carries the previous clip's last frame as its last image.
+                # A continuing turn carries its anchor as its last image: the previous clip's last frame,
+                # or image 1 of an Identity Edit image run.
                 n_img = sum(1 for a in attachments if a.get("kind") == "image")
-                frame = f"<Picture {n_img}>" if seq.get("continues") and modality == "video" and n_img else ""
+                frame = f"<Picture {n_img}>" if seq.get("continues") and n_img else ""
                 llm_text = sequence_turn_text(user_text, seq_index, seq_total, noun, frame)
                 shown_text = f"[{noun.capitalize()} {seq_index}/{seq_total}] {user_text}"
                 # The chat folds a run's turns into one turn by this; the tagged text stays for the LLM history.
@@ -1746,80 +1754,45 @@ class StudioServer:
             mode, preset, len(attachments), len(explicit), duration, aspect_ratio, megapixels, steps, h3_snap,
             use_video_audio,
         )
-        llm_attachments = attachments  # subjects are known by name and notes, never by their media
-        run_mode = mode
-        reran = False
-        pulled_before_rerun: list[str] = []
         try:
-            while True:
-                final_ev: dict[str, Any] | None = None
-                async for ev in self.pipeline.enhance_prompt(
-                    history=history,
-                    user_text=llm_text,
-                    attachments=llm_attachments,
-                    preset=preset,
-                    default_mode=run_mode,
-                    default_duration=duration,
-                    default_aspect_ratio=aspect_ratio,
-                    default_megapixels=megapixels,
-                    default_steps=steps,
-                    default_snap=h3_snap,
-                    use_video_audio=use_video_audio,
-                    modality=modality,
-                    edit_profile=edit_profile,
-                    image_adapter=(img_adapter if modality == "image" else None),
-                    subject_text=subject_text,
-                    cancel_event=cancel_ev,
-                ):
-                    if ev["type"] == "done":
-                        final_ev = ev
-                    elif not await send_sse(ev):
-                        cancel_ev.set()
-                        break
-                if final_ev is None:
+            final_ev: dict[str, Any] | None = None
+            # Subjects are known to the LLM by name and notes, never by their media.
+            async for ev in self.pipeline.enhance_prompt(
+                history=history,
+                user_text=llm_text,
+                attachments=attachments,
+                preset=preset,
+                default_mode=mode,
+                default_duration=duration,
+                default_aspect_ratio=aspect_ratio,
+                default_megapixels=megapixels,
+                default_steps=steps,
+                default_snap=h3_snap,
+                use_video_audio=use_video_audio,
+                modality=modality,
+                edit_profile=edit_profile,
+                image_adapter=(img_adapter if modality == "image" else None),
+                subject_text=subject_text,
+                cancel_event=cancel_ev,
+            ):
+                if ev["type"] == "done":
+                    final_ev = ev
+                elif not await send_sse(ev):
+                    cancel_ev.set()
                     break
+            if final_ev is not None:
                 parsed = dict(final_ev["parsed"])
-                pulled: list[dict[str, Any]] = []
-                if all_subjects:
-                    pulled = [
-                        s for s in resolve_subjects(all_subjects, (), mentioned_handles(parsed.get("enhanced_prompt") or ""))
-                        if s not in explicit and enabled_members(s)
-                    ]
-                if pulled and not reran and parsed.get("guide") != "ref":
-                    # A Base-guide reply pulled saved subjects: write it again under the Ref guide
-                    # (subject_definitions etc.), since the render uses their RefMods as references.
-                    reran = True
-                    explicit = explicit + pulled
-                    pulled_before_rerun = [str(s.get("handle")) for s in pulled]
-                    plan = plan_references(attachments, explicit, soundtrack_count=soundtracks)
-                    run_mode = "REF2VA"
-                    subject_text = self._subject_prompt_text(plan, all_subjects, explicit)
-                    user_msg = self.store.update_message(user_msg["id"], h3_meta=self._subject_turn_meta(plan)) or user_msg
-                    names = ", ".join(f"@{s.get('handle')}" for s in pulled)
-                    LOGGER.info("[llm] Reply pulled %s from the Reference Cluster; rewriting for their RefMods", names)
-                    if not await send_sse({
-                        "type": "restart",
-                        "message": f"Pulling {names} from the Reference Cluster; rewriting the prompt for their RefMods...",
-                        "user_message": user_msg,
-                    }):
-                        cancel_ev.set()
-                        break
-                    continue
-                if plan is not None or pulled:
+                # Only the user attaches subjects. A saved one the reply names anyway (e.g. from an older
+                # turn) becomes plain text, so the render does not pick up its RefMod from the @handle.
+                parsed["enhanced_prompt"] = rewrite_mentions(
+                    parsed.get("enhanced_prompt") or "", {},
+                    {str(x.get("handle")): str(x.get("name")) for x in all_subjects if x not in explicit},
+                )
+                if plan is not None:
                     # The chat prompt keeps @handles; /api/generate binds them to RefMod labels.
-                    fin = finalize_prompt(
-                        parsed.get("enhanced_prompt") or "", attachments, explicit, pulled,
-                        soundtrack_count=soundtracks, expand=False,
-                    )
-                    parsed["enhanced_prompt"] = fin.text
-                    if fin.plan.subjects:
-                        parsed["mode"] = "REF2VA"
-                        parsed["subjects"] = fin.plan.summaries()
-                        parsed["subject_ids"] = fin.plan.subject_ids()
-                    pulled_handles = pulled_before_rerun + [str(s.get("handle")) for s in fin.pulled]
-                    if pulled_handles:
-                        parsed["subjects_pulled"] = list(dict.fromkeys(pulled_handles))
-                    self.store.update_conversation(cid, ref_subject_ids=fin.plan.subject_ids())
+                    parsed["mode"] = "REF2VA"
+                    parsed["subjects"] = plan.summaries()
+                    parsed["subject_ids"] = plan.subject_ids()
                 a_msg = self.store.add_message(
                     cid,
                     "assistant",
@@ -1850,7 +1823,6 @@ class StudioServer:
                     (" | subjects " + ", ".join(f"@{x.get('handle')}" for x in parsed["subjects"])) if parsed.get("subjects") else "",
                 )
                 await send_sse({"type": "assistant_message", "message": a_msg, "parsed": parsed, "metrics": final_ev["metrics"]})
-                break
         except (ConnectionResetError, ConnectionError):
             LOGGER.info("Chat SSE client disconnected")
         except Exception as exc:
@@ -1864,18 +1836,6 @@ class StudioServer:
             except Exception:
                 pass
         return resp
-
-    @staticmethod
-    def _subject_prompt_text(plan: Any, all_subjects: list[dict[str, Any]], explicit: list[dict[str, Any]]) -> str:
-        """System-prompt text: the subjects attached to this turn, then the pullable catalog."""
-        if not all_subjects:
-            return ""
-        chosen = {str(s.get("id")) for s in explicit}
-        parts = [
-            attached_subjects_text(plan) if plan is not None else "",
-            catalog_text([s for s in all_subjects if str(s.get("id")) not in chosen]),
-        ]
-        return "\n\n".join(p for p in parts if p)
 
     @staticmethod
     def _subject_turn_meta(plan: Any) -> dict[str, Any] | None:
@@ -1966,7 +1926,7 @@ class StudioServer:
         req = H3GenerationRequest(
             prompt=prompt_text,
             mode=effective_mode,
-            duration=round(max(0.5, min(150.0, float(body.get("duration") or cfg.generation.duration or 8.0))), 2),
+            duration=round(max(0.5, min(H3_MAX_DURATION_S, float(body.get("duration") or cfg.generation.duration or 8.0))), 2),
             h3_snap_mode=body.get("h3_snap_mode") or cfg.generation.h3_snap_mode,
             aspect_ratio=raw_ar,
             unet_name=body.get("unet_name") or v_comps.get("unet") or None,
@@ -2306,6 +2266,9 @@ class StudioServer:
             ref_position=str(body.get("ref_position") or cfg.krea2.ref_position or ed.get("ref_position") or "auto (recipe)"),
             ref_position_first=str(body.get("ref_position_first") or cfg.krea2.ref_position_first or ed.get("ref_position_first") or "auto (recipe)"),
             bypass_edit=bypass_edit,
+            color_match=max(0.0, min(1.0, float(
+                body.get("color_match") if body.get("color_match") is not None else cfg.krea2.color_match
+            ))),
             ref_images=ref_images,
             loras=list(loras_in or []),
             lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
@@ -4063,24 +4026,32 @@ class StudioServer:
     async def _apply_llm_body(self, body: dict[str, Any]) -> web.Response:
         llm = self.pipeline.config.llm
         backend = str(body.get("backend") or llm.backend or "llamacpp").strip().lower()
-        if backend not in ("llamacpp", "ninfer"):
+        if backend not in LLM_BACKENDS:
             return web.json_response(
-                {"error": f"Unsupported LLM backend: {backend}. Use 'llamacpp' or 'ninfer'."},
+                {"error": f"Unsupported LLM backend: {backend}. Use one of: {', '.join(LLM_BACKENDS)}."},
                 status=400,
             )
         if backend == "ninfer":
             npath = str(body.get("ninfer_model_path") or llm.ninfer_model_path or "")
             if not npath or not Path(npath).is_file():
                 return web.json_response({"error": "Pick a .ninfer model for the NInfer engine."}, status=400)
+        if backend == "basalt":
+            bpath = str(body.get("basalt_model_path") or llm.basalt_model_path or "")
+            if not bpath or not Path(bpath).is_file():
+                return web.json_response({"error": "Pick a .basalt model for the Basalt engine."}, status=400)
+            # Checked before the switch, so a pack this build can't load leaves the current LLM running.
+            if refusal := await asyncio.to_thread(basalt_pack_refusal, llm, bpath):
+                return web.json_response({"error": refusal}, status=400)
         # Settings that only shape the chat request (applied per message) vs. settings baked
         # into the engine command line (need the engine restarted).
         launch_keys = ("backend", "model_path", "mmproj_path", "draft_model_path", "model_alias", "kv_cache_type", "context_length",
                        "cpu_embed", "cpu_mmproj", "video_fps", "speculation", "spec_draft_n_max",
                        "cache_reuse", "batch_size", "ubatch_size", "cache_ram_mib",
-                       *NINFER_LAUNCH_KEYS)
+                       *NINFER_LAUNCH_KEYS, *BASALT_LAUNCH_KEYS)
         before = {k: getattr(llm, k, None) for k in launch_keys}
         llm.backend = backend
         apply_ninfer_settings(llm, body)
+        apply_basalt_settings(llm, body)
 
         for key in (
             "model_path",
@@ -4165,7 +4136,8 @@ class StudioServer:
                 "model_ready": model_ready,
                 "note": note,
                 "speculation": (
-                    ninfer_speculation_report(llm, card_gib) if llm.is_ninfer()
+                    basalt_speculation_report(llm) if llm.is_basalt()
+                    else ninfer_speculation_report(llm, card_gib) if llm.is_ninfer()
                     else llamacpp_speculation_report(llm, card_gib, candidate_drafts=candidate_drafts)
                 ),
                 "config": self.pipeline.config.to_dict(),

@@ -1,5 +1,5 @@
 """Reference Cluster: label planning, @mentions, encrypted storage, media ingest, RefMod
-compile/render graphs, endpoints, and the chat pull flow. Everything runs in tmp_path."""
+compile/render graphs, endpoints, and the chat flow. Everything runs in tmp_path."""
 from __future__ import annotations
 
 import asyncio
@@ -26,7 +26,6 @@ from pipeline.h3_workflow import build_h3_workflow
 from pipeline.loader import load_pipeline
 from pipeline.reference_cluster import (
     ClusterError,
-    catalog_text,
     find_mentions,
     finalize_prompt,
     members_signature,
@@ -140,7 +139,7 @@ def test_refmod_ready_only_while_it_matches_the_media():
     assert not refmod_ready(_subject("s2", "bob", members))  # never compiled
 
 
-def test_rewrite_remap_and_finalize_with_pulled_subjects():
+def test_rewrite_remap_and_finalize():
     labels = {"alice": {"visual": ["<Picture 2>", "<Picture 3>"], "audio": ["<Audio 1>"]}}
     out = rewrite_mentions("@alice waves. @alice:voice says <d>hi @alice</d>", labels)
     assert out == "<Picture 2> and <Picture 3> waves. <Audio 1> says <d>hi @alice</d>"
@@ -148,39 +147,31 @@ def test_rewrite_remap_and_finalize_with_pulled_subjects():
         == "<Picture 3> then <Picture 2>"
 
     atts = [{"kind": "image", "path": "/a.png"}]
-    alice = _subject("s1", "alice", [_member("a1", "image")], refmod=True)   # explicit
-    bob = _subject("s2", "bob", [_member("b1", "image"), _member("b2", "image")])  # pulled from the catalog
-    # Chat: the LLM wrote @handles; the chat prompt keeps them (no labels), and settles the pull.
-    fin = finalize_prompt("@alice hugs @bob in <Picture 1>.", atts, [alice], [bob], expand=False)
-    assert fin.text == "@alice hugs @bob in <Picture 1>."
-    assert [s["handle"] for s in fin.pulled] == ["bob"] and fin.plan.subject_ids() == ["s1", "s2"]
+    alice = _subject("s1", "alice", [_member("a1", "image")], refmod=True)
+    bob = _subject("s2", "bob", [_member("b1", "image"), _member("b2", "image")])
     # Render: each @handle becomes its RefMod's labels, after the attachment.
-    out = finalize_prompt(fin.text, atts, [alice, bob]).text
+    fin = finalize_prompt("@alice hugs @bob in <Picture 1>.", atts, [alice, bob])
+    out = fin.text
+    assert fin.plan.subject_ids() == ["s1", "s2"]
     assert out == "<Picture 2> hugs <Picture 3> and <Picture 4> in <Picture 1>."
 
     # Older replies stored labels; ``previous`` still remaps them to the current plan.
     old = [{"id": "s1", "labels": {"visual": ["<Picture 4>"], "audio": []}}]
     assert finalize_prompt("<Picture 4> waves", atts, [alice], previous=old).text == "<Picture 2> waves"
 
-    # A full set of attachments leaves room for any pulled subject.
+    # A full set of attachments leaves room for any subject.
     crowd = [{"kind": "image", "path": f"/{i}.png"} for i in range(9)]
-    fin2 = finalize_prompt("@bob waves", crowd, [], [bob], expand=False)
-    assert fin2.text == "@bob waves" and fin2.plan.subject_ids() == ["s2"]
-    assert finalize_prompt(fin2.text, crowd, [bob]).text == "<Picture 10> and <Picture 11> waves"
+    assert finalize_prompt("@bob waves", crowd, [bob]).text == "<Picture 10> and <Picture 11> waves"
 
 
 def test_llm_knows_subjects_by_name_and_notes_only():
     alice = _subject("s1", "alice", [_member("a", "image"), _member("a2", "image")],
                      description="Red coat, short hair", aliases=["Ali"])
     narrator = _subject("s3", "narrator", [_member("n", "audio")], category="voice")
-    text = catalog_text([alice, _subject("s2", "empty", []), narrator])
-    assert "@alice — Alice (also: Ali), person: Red coat, short hair" in text
-    assert "@narrator — Narrator, voice; voice/sound: @narrator:voice" in text
-    assert "@empty" not in text and "never invent handles" in text
-    assert "You do not see its media" in text and "image" not in text.split("\n")[1]  # no media counts
-
-    attached = attached_subjects_text(plan_references([{"kind": "image", "path": "/a.png"}], [alice]))
+    attached = attached_subjects_text(plan_references([{"kind": "image", "path": "/a.png"}], [alice, narrator]))
     assert "- @alice = Alice (person). Notes: Red coat, short hair" in attached
+    assert "- @narrator = Narrator (voice; voice/sound: @narrator:voice)." in attached
+    assert "You do not see its media" in attached and "image" not in attached.split("\n")[1]  # no media counts
     assert "<Picture 2>" not in attached and "Never write <Picture>/<Video>/<Audio> labels for a subject" in attached
 
 
@@ -475,52 +466,66 @@ def test_generate_binds_subject_handles_to_their_refmods(tmp_path):
     assert req3.prompt == "<Picture 10>" and len(req3.ref_images) == 9 and len(req3.refmods) == 1
 
 
-def test_chat_pulls_catalog_subject_without_its_media_and_keeps_the_handle(tmp_path):
+def test_chat_attaches_only_the_subjects_the_user_added(tmp_path):
+    """The writer is never offered other saved subjects, and one it names anyway is not attached."""
     async def _run():
         pipe, st, app = _app(tmp_path)
         srv: StudioServer = app["studio_server"]
-        alice = srv.cluster.add_member_file(srv.cluster.create({"name": "Alice", "description": "red coat"})["id"],
-                                            _png(tmp_path / "a.png"), "a.png")
+        alice, bob = (
+            srv.cluster.add_member_file(srv.cluster.create({"name": name, "description": notes})["id"],
+                                        _png(tmp_path / f"{name}.png"), f"{name}.png")
+            for name, notes in (("Alice", "red coat"), ("Bob", "tall hat")))
         calls: list[dict] = []
 
         async def fake_enhance_prompt(**kw):
             calls.append(kw)
-            first = len(calls) == 1
-            yield {"type": "content_delta", "delta": "..."}
-            yield {
-                "type": "done", "reasoning": "", "content": "x",
-                "parsed": {"mode": kw["default_mode"], "duration": 5, "aspect_ratio": "16:9",
-                           "enhanced_prompt": "@alice walks in the rain" if first
-                           else "subject_definitions: <Subject 1> is @alice, in a red coat. <Subject 1> walks in the rain",
-                           "guide": "base" if kw["default_mode"] == "T2VA" else "ref"},
-                "metrics": {"elapsed_s": 0.1, "completion_tokens": 5, "tok_per_s": 50.0},
-            }
+            yield {"type": "done", "reasoning": "", "content": "x",
+                   "parsed": {"mode": kw["default_mode"], "duration": 5, "aspect_ratio": "16:9",
+                              "enhanced_prompt": "@alice hugs @bob", "guide": "base"},
+                   "metrics": {"elapsed_s": 0.1, "completion_tokens": 5, "tok_per_s": 50.0}}
 
         pipe.enhance_prompt = fake_enhance_prompt
         async with TestClient(TestServer(app)) as client:
             hdrs = await _client_headers(client)
-            r = await client.post("/api/chat/stream", headers=hdrs, json={"message": "Alice walking in the rain", "mode": "T2VA"})
-            events = [json.loads(line[5:]) for line in (await r.text()).split("\n\n")
-                      if line.startswith("data:") and line[5:].strip() != "[DONE]"]
-            user = next(e for e in events if e["type"] == "user_message")["message"]
-            conv = st.get_conversation(user["conversation_id"])
-            stored_user = st.get_message(user["id"])
-        assert len(calls) == 2
-        assert "@alice" in calls[0]["subject_text"] and calls[0]["default_mode"] == "T2VA"
-        assert calls[1]["default_mode"] == "REF2VA"
-        assert calls[0]["attachments"] == [] and calls[1]["attachments"] == []  # never the subject's media
-        assert "Attached Reference Cluster subjects" in calls[1]["subject_text"]
-        assert "@alice = Alice (person). Notes: red coat" in calls[1]["subject_text"]
-        assert any(e["type"] == "restart" for e in events)
-        done = next(e for e in events if e["type"] == "assistant_message")
-        parsed = done["parsed"]
-        assert parsed["mode"] == "REF2VA" and parsed["subject_ids"] == [alice["id"]]
-        assert parsed["subjects_pulled"] == ["alice"]  # still credited to the LLM after the re-read
-        # The chat prompt keeps the handle: labels are bound only when it renders.
-        assert parsed["enhanced_prompt"] == "subject_definitions: <Subject 1> is @alice, in a red coat. <Subject 1> walks in the rain"
-        assert conv["ref_subject_ids"] == [alice["id"]]
-        assert stored_user["attachments"] == [] and stored_user["h3_meta"]["subject_ids"] == [alice["id"]]
-        assert "subject_media" not in stored_user["h3_meta"]
+
+            async def send(**body):
+                r = await client.post("/api/chat/stream", headers=hdrs, json={"mode": "T2VA", **body})
+                events = [json.loads(line[5:]) for line in (await r.text()).split("\n\n")
+                          if line.startswith("data:") and line[5:].strip() != "[DONE]"]
+                user = next(e for e in events if e["type"] == "user_message")["message"]
+                parsed = next(e for e in events if e["type"] == "assistant_message")["parsed"]
+                return parsed, st.get_conversation(user["conversation_id"]), user
+
+            # Naming a saved subject without @ attaches nothing, in the chat or in the render.
+            parsed, conv, _ = await send(message="Alice and Bob in the rain")
+            assert len(calls) == 1 and calls[0]["subject_text"] == ""
+            assert parsed["enhanced_prompt"] == "Alice hugs Bob" and parsed["mode"] == "T2VA"
+            assert not parsed.get("subject_ids") and conv["ref_subject_ids"] == []
+            req, _ = srv._request_from_body({"prompt": parsed["enhanced_prompt"], "mode": "T2VA"})
+            assert not req.refmods
+
+            # Typing @alice attaches her, without her media, and never bob.
+            parsed, conv, user = await send(message="@alice in the rain", conversation_id=conv["id"], subject_ids=[])
+            assert "@alice = Alice (person). Notes: red coat" in calls[1]["subject_text"]
+            assert "bob" not in calls[1]["subject_text"].lower()
+            assert calls[1]["default_mode"] == "REF2VA" and calls[1]["attachments"] == []
+            assert parsed["enhanced_prompt"] == "@alice hugs Bob" and parsed["mode"] == "REF2VA"
+            assert parsed["subject_ids"] == conv["ref_subject_ids"] == user["h3_meta"]["subject_ids"] == [alice["id"]]
+
+            # Removed in the composer: gone, though the chat history still names her.
+            parsed, conv, _ = await send(message="Again, at night", conversation_id=conv["id"], subject_ids=[])
+            assert calls[2]["subject_text"] == "" and parsed["enhanced_prompt"] == "Alice hugs Bob"
+            assert not parsed.get("subject_ids") and conv["ref_subject_ids"] == []
+
+            # Removed while the writer is still replying: the end of the reply does not put it back.
+            async def remove_mid_reply(**kw):
+                st.update_conversation(conv["id"], ref_subject_ids=[])
+                async for ev in fake_enhance_prompt(**kw):
+                    yield ev
+
+            pipe.enhance_prompt = remove_mid_reply
+            _, conv, _ = await send(message="Once more", conversation_id=conv["id"], subject_ids=[alice["id"]])
+            assert conv["ref_subject_ids"] == []
 
     asyncio.run(_run())
 

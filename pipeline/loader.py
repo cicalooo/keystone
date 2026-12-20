@@ -102,7 +102,13 @@ class KeystonePipeline:
     def llm_weight_files(self) -> list[Path]:
         out: list[Path] = []
         candidates: list[str] = [self.config.llm.active_model_path(), self.config.llm.mmproj_path]
-        if not self.config.llm.is_ninfer():
+        if self.config.llm.is_basalt():
+            from .basalt_meta import inspect_basalt
+
+            # A MoE pack can hold a 20 GiB n-gram table that the engine reads from disk.
+            pack = inspect_basalt(self.config.llm.basalt_model_path)
+            candidates = [] if pack.moe else [pack.path]
+        elif self.config.llm.is_llamacpp():
             from .berth import _active_llamacpp_draft_path, _llamacpp_shard_paths
 
             candidates = [str(sp) for sp in _llamacpp_shard_paths(self.config.llm.model_path)] + candidates

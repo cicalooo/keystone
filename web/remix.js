@@ -91,7 +91,7 @@ export function applyRemixToState(remix, state) {
     state.megapixels = remix.megapixels;
     state.steps = Math.max(1, Math.min(50, Math.round(remix.steps || 6)));
     state.cfg = Math.max(1.0, Number(remix.cfg || 1.0));
-    state.duration = Math.max(0.5, Math.min(150, Number(remix.duration || 5.0)));
+    state.duration = Math.max(0.5, Math.min(15, Number(remix.duration || 5.0)));
     state.samplerName = normalizeSamplerName(remix.sampler_name, "minimax_h3");
     state.scheduler = normalizeSchedulerName(remix.scheduler, "minimax_h3");
     if (remix.aspect_ratio) state.videoAspectRatio = remix.aspect_ratio;

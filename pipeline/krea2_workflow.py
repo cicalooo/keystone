@@ -460,9 +460,18 @@ def build_krea2_workflow(
 
     # 7. VAE Decode & SaveImage
     dec_id = g.add("VAEDecode", {"samples": [sampler_adv_id, 0], "vae": [vae_id, 0]}, title="VAE Decode")
+    image_ref: list[Any] = [dec_id, 0]
+    color_match = max(0.0, min(1.0, float(req.color_match or 0.0)))
+    if is_edit and color_match > 0.0:
+        cm_id = g.add(
+            "KeystoneColorMatch",
+            {"image": image_ref, "reference": img_refs[0], "strength": color_match},
+            title="Keystone Color Match (source tone)",
+        )
+        image_ref = [cm_id, 0]
     save_id = g.add(
         "SaveImage",
-        {"images": [dec_id, 0], "filename_prefix": req.filename_prefix},
+        {"images": image_ref, "filename_prefix": req.filename_prefix},
         title="Save Image",
     )
 
@@ -473,6 +482,7 @@ def build_krea2_workflow(
         "prompt": req.prompt,
         "seed": seed,
         "cfg": KREA2_CFG_LOCKED,
+        "color_match": color_match if is_edit else 0.0,
         "steps": steps,
         "sampler_name": sampler_name,
         "scheduler": scheduler,

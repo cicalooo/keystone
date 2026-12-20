@@ -20,6 +20,7 @@ from .config import (
     resolve_live_preview_cadence,
     snap_h3_duration,
 )
+from .h3_video_contract import retime_frame_line
 
 
 class _GraphBuilder:
@@ -278,6 +279,7 @@ def build_h3_workflow(
     if snap_mode not in ("nearest", "down", "up"):
         snap_mode = "nearest"
     snapped_frames, actual_duration_s = snap_h3_duration(req.duration, snap_mode)
+    prompt = retime_frame_line(req.prompt, actual_duration_s)
     attn_key, attn_preset, notes = _resolve_attention_preset(
         req, config, megapixels,
         est_tokens=_estimate_h3_tokens(snapped_frames, megapixels, ar_w, ar_h, int(cf.multiple or 32)),
@@ -539,7 +541,7 @@ def build_h3_workflow(
         i2v_inputs: dict[str, Any] = {
             "clip": [clip_id, 0],
             "vae": [v_vae_id, 0],
-            "prompt": req.prompt,
+            "prompt": prompt,
             "width": width_ref,
             "height": height_ref,
             "length": length_val,
@@ -587,7 +589,7 @@ def build_h3_workflow(
             "KeystoneReferenceGeneration",
             {
                 "clip": [clip_id, 0],
-                "prompt": req.prompt,
+                "prompt": prompt,
                 "width": width_ref,
                 "height": height_ref,
                 "length": length_val,
@@ -612,7 +614,7 @@ def build_h3_workflow(
                 "clip": [clip_id, 0],
                 "vae": [v_vae_id, 0],
                 "audio_vae": [a_vae_id, 0],
-                "prompt": req.prompt,
+                "prompt": prompt,
                 "width": width_ref,
                 "height": height_ref,
                 "length": length_val,
@@ -725,7 +727,7 @@ def build_h3_workflow(
         "modality": "video",
         "adapter": "minimax_h3",
         "mode": req.mode,
-        "prompt": req.prompt,
+        "prompt": prompt,
         "seed": seed,
         "steps": steps,
         "cfg": cfg_val,

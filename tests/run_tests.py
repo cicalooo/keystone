@@ -83,6 +83,7 @@ def main() -> int:
         "test_prefetch_and_park",
         "test_gguf_speculation",
         "test_ninfer_engine",
+        "test_basalt_engine",
         "test_gpu_fallback",
         "test_refmod_core",
         "test_reference_cluster",

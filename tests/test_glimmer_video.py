@@ -22,7 +22,6 @@ from pipeline.vision_llm import (
     build_glimmer_layout_parts,
     build_system_prompt,
     glimmer_frame_size,
-    load_official_guide,
     parse_h3_response,
     uniform_indices,
 )
@@ -99,26 +98,7 @@ def test_picture_tag_alignment(tmp_path):
     assert texts[-1] == "Combine these two"
 
 
-def test_official_guides_loaded_and_auto_selected():
-    base_g = load_official_guide("base")
-    ref_g = load_official_guide("ref")
-    assert "integrated_multimodal_description" in base_g
-    assert "subject_definitions" in ref_g
-
-    sys_t2v, k_t2v = build_system_prompt("auto_official", mode="T2VA", duration=8, aspect_ratio="9:16", attachments=[])
-    assert k_t2v == "base"
-    assert "STRICT OUTPUT CONTRACT" in sys_t2v
-
-    sys_ref, k_ref = build_system_prompt(
-        "auto_official",
-        mode="REF2VA",
-        duration=8,
-        aspect_ratio="9:16",
-        attachments=[{"kind": "image", "path": "x.png"}],
-    )
-    assert k_ref == "ref"
-    assert "subject_definitions" in sys_ref
-
+def test_unfenced_video_reply_is_still_parsed():
     unfenced = (
         "Mode: T2VA\n"
         "Duration: 8 seconds | Aspect ratio: 9:16\n\n"
@@ -131,19 +111,7 @@ def test_official_guides_loaded_and_auto_selected():
     assert parsed.enhanced_prompt.startswith("integrated_multimodal_description:")
 
 
-def test_improved_contracts_all_aspect_ratios_and_presets():
-    from pipeline.vision_llm import PROMPT_PRESETS
-
-    assert "dialogue_story" in PROMPT_PRESETS
-    assert "clean_faithful" in PROMPT_PRESETS
-
-    sys_p, kind = build_system_prompt("dialogue_story", mode="T2VA", duration=8, aspect_ratio="21:9", attachments=[])
-    assert kind == "base"
-    assert "Aspect ratio: <W:H>" in sys_p
-    assert "Aspect ratio=21:9" in sys_p
-    assert "snapped S.SS=" in sys_p
-    assert "<d>...</d>" in sys_p
-
+def test_video_aspect_ratio_echo_is_validated():
     # Valid non-default ratio is preserved
     p_valid = parse_h3_response("Mode: REF2VA\nDuration: 8 seconds | Aspect ratio: 21:9\n```prompt\nsubject_definitions: x\n```")
     assert p_valid.aspect_ratio == "21:9"
@@ -258,7 +226,7 @@ def test_multimodal_labels_trimmed_range(tmp_path):
     assert notes[0]["trim_start"] == 0.5
 
 
-def test_h3_contracts_cover_all_scenarios_and_midturn_settings(tmp_path):
+def test_ref_contract_covers_video_jobs_and_midturn_settings(tmp_path):
     from pipeline.config import LLMConfig
     from pipeline.vision_llm import VisionLLMClient, build_system_prompt
 
@@ -273,14 +241,11 @@ def test_h3_contracts_cover_all_scenarios_and_midturn_settings(tmp_path):
     )
     assert kind == "ref"
     for marker in (
-        "Pure Text-to-Video",
-        "First-Frame / Keyframe Anchor",
-        "Last-Frame Anchor",
-        "Video Keyframe Extension / Continuation",
-        "Video Editing",
-        "Object Swap",
-        "Person Swap",
-        "Audio References",
+        "Continue a video",
+        "Edit a video",
+        "Swap an object",
+        "Swap a person",
+        "Reference audio",
         "Keep ref audio=off",
     ):
         assert marker in sys_p

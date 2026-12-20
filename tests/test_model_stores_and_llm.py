@@ -58,7 +58,7 @@ def test_multi_folder_discovery_and_extra_model_paths_yaml(tmp_path):
     assert "h3_style.safetensors" in disc["loras"]
     assert len(disc["llm_gguf_items"]) == 1
     assert len(disc["mmproj_items"]) == 1
-    assert list(disc["backends"].keys()) == ["llamacpp", "ninfer"]
+    assert list(disc["backends"].keys()) == ["llamacpp", "ninfer", "basalt"]
     assert disc["ninfer_items"] == []
 
     yaml_out = write_comfy_extra_model_paths([str(store1)], tmp_path / "extra_model_paths.yaml")

@@ -533,9 +533,11 @@ def test_apply_llm_reports_model_loading_state(tmp_path):
 def test_stream_chat_empty_completion_raises_instead_of_fake_done():
     import pipeline.vision_llm as vllm_mod
 
+    lines: list[bytes] = []
+
     class _FakeEmptyContent:
         async def readline(self):
-            return b""
+            return lines.pop(0) if lines else b""
 
     class _FakeEmptyResp:
         status = 200
@@ -580,6 +582,11 @@ def test_stream_chat_empty_completion_raises_instead_of_fake_done():
                 raise AssertionError("expected RuntimeError for empty completion")
             except RuntimeError as exc:
                 assert "empty completion" in str(exc)
+            # An engine's HTTP 400 as Berth's gateway streams it: status 200, the bare JSON body.
+            lines.append(b'{"error": {"message": "this server cannot read video", "type": "x"}}\n')
+            with pytest.raises(RuntimeError, match="LLM stream error: this server cannot read video"):
+                async for _ in client.stream_chat(history=[], user_text="hi"):
+                    pass
         finally:
             vllm_mod.aiohttp.ClientSession = real_session
 
@@ -698,14 +705,14 @@ def test_chat_stream_honours_user_mode_and_migrates_v2v_guide(tmp_path):
 
 def test_sequence_contracts_reach_every_writer():
     from pipeline.vision_llm import (
-        H3_IMAGE_PROMPT_PRESETS, KREA2_PROMPT_PRESETS, MOSS_IMAGE_PROMPT_PRESETS, PROMPT_PRESETS,
+        H3_IMAGE_PROMPT_PRESETS, H3_IMAGE_SEQUENCE_EXTRA, KREA2_PROMPT_PRESETS, MOSS_IMAGE_PROMPT_PRESETS, PROMPT_PRESETS,
         SEQUENCE_BATCH_EXTRA, VIDEO_SEQUENCE_EXTRA, build_system_prompt,
     )
 
     # The composer's Sequence toggle switches to these keys (web/app.js SEQUENCE_CONTRACTS).
     cases = [
         (KREA2_PROMPT_PRESETS, "krea2_sequence", "KREA2_T2I", "krea2_turbo_kredit", "image", SEQUENCE_BATCH_EXTRA),
-        (H3_IMAGE_PROMPT_PRESETS, "h3_img_sequence", "H3_IMG_T2I", "minimax_h3_image", "image", SEQUENCE_BATCH_EXTRA),
+        (H3_IMAGE_PROMPT_PRESETS, "h3_img_sequence", "H3_IMG_T2I", "minimax_h3_image", "image", H3_IMAGE_SEQUENCE_EXTRA),
         (MOSS_IMAGE_PROMPT_PRESETS, "moss_sequence", "MOSS_T2I", "moss_image", "image", SEQUENCE_BATCH_EXTRA),
         (PROMPT_PRESETS, "video_sequence", "T2VA", None, "video", VIDEO_SEQUENCE_EXTRA),
     ]
@@ -724,6 +731,36 @@ def test_sequence_contracts_reach_every_writer():
     slots = dict(re.findall(r'(\w+): \["\w+", "(\w+)"\]', block))
     assert slots == {"video": "video_sequence", "krea2": "krea2_sequence",
                      "h3_image": "h3_img_sequence", "moss_image": "moss_sequence"}
+
+
+def test_off_the_rails_contract_reaches_krea2_and_moss_writers():
+    from pipeline.vision_llm import (
+        KREA2_PROMPT_PRESETS, MOSS_IMAGE_PROMPT_PRESETS, OFF_THE_RAILS_EXTRA,
+        build_system_prompt,
+    )
+
+    for presets, key, mode, adapter in (
+        (KREA2_PROMPT_PRESETS, "krea2_off_the_rails", "KREA2_T2I", "krea2_turbo_kredit"),
+        (MOSS_IMAGE_PROMPT_PRESETS, "moss_off_the_rails", "MOSS_T2I", "moss_image"),
+    ):
+        assert presets[key]["label"].startswith("Off The Rails (")
+        assert next(iter(presets)).endswith("_auto")  # the UI falls back to the first entry
+        sys_prompt, _ = build_system_prompt(
+            key, mode=mode, duration=0, aspect_ratio="16:9", modality="image", image_adapter=adapter,
+        )
+        assert sys_prompt.rstrip().endswith(OFF_THE_RAILS_EXTRA), key  # last, so it overrides the guide
+        assert "Faithful to the user's prose" not in sys_prompt
+
+
+def test_edit_sequence_anchor_brief():
+    from pipeline.vision_llm import sequence_turn_text
+
+    first = sequence_turn_text("10 images of a photoshoot", 1, 10, "image")
+    assert "is image 1 of this series" not in first
+    later = sequence_turn_text("10 images of a photoshoot", 4, 10, "image", "<Picture 1>")
+    assert "<Picture 1> is image 1 of this series" in later and "Identity Edit" in later
+    clip = sequence_turn_text("3 clips of a chase", 2, 3, "clip", "<Picture 1>")
+    assert "<Picture 1> is the final frame of the previous clip" in clip  # clips keep the last-frame brief
 
 
 def test_chat_stream_sequence_turn_briefs_writer_and_tags_thread(tmp_path):
@@ -771,10 +808,15 @@ def test_chat_stream_sequence_turn_briefs_writer_and_tags_thread(tmp_path):
             body3 = {"message": "6 clips of a chase", "modality": "video", "mode": "REF2VA",
                      "attachment_ids": ids, "sequence": {"index": 2, "total": 6, "continues": True}}
             await (await client.post("/api/chat/stream", headers=hdrs, json=body3)).text()
+            # A Krea 2 image run anchored on image 1: the anchor is the turn's only image.
+            body4 = {"message": ask, "modality": "image", "mode": "KREA2_EDIT", "attachment_ids": ids[:1],
+                     "sequence": {"index": 2, "total": 10, "continues": True}}
+            await (await client.post("/api/chat/stream", headers=hdrs, json=body4)).text()
 
         assert seen[0].startswith(ask) and "image 3 of 10" in seen[0] and "Continue from the earlier" in seen[0]
         assert seen[1] == ask
         assert "<Picture 2> is the final frame of the previous clip" in seen[2] and "clip 2 of 6" in seen[2]
+        assert "<Picture 1> is image 1 of this series" in seen[3] and "image 2 of 10" in seen[3]
         assert users == [f"[Image 3/10] {ask}", ask]
         # The chat folds a run into one turn by this meta, not by parsing the tag.
         assert metas[0]["sequence"] == {"index": 3, "total": 10, "noun": "image", "request": ask}

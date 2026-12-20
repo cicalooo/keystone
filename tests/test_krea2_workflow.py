@@ -45,6 +45,32 @@ def _cfg_with_krea2_models(*, with_edit_loras: bool = True) -> PipelineConfig:
     return cfg
 
 
+def test_krea2_color_match_follows_decode_only_for_edits():
+    cfg = _cfg_with_krea2_models(with_edit_loras=True)
+
+    def save_input(graph):
+        save = next(n for n in graph.values() if n["class_type"] == "SaveImage")
+        return graph[save["inputs"]["images"][0]]
+
+    edit = Krea2GenerationRequest(prompt="Same woman, waist-up by the escalator", mode="KREA2_EDIT",
+                                  edit_profile="identity_v1_2", ref_boost=1.0, color_match=1.0,
+                                  ref_images=["anchor.png"])
+    graph, meta = build_krea2_workflow(edit, cfg)
+    cm = save_input(graph)
+    assert cm["class_type"] == "KeystoneColorMatch" and cm["inputs"]["strength"] == 1.0
+    assert graph[cm["inputs"]["image"][0]]["class_type"] == "VAEDecode"
+    assert graph[cm["inputs"]["reference"][0]]["class_type"] == "LoadImage"  # the edit source
+    kredit = next(n for n in graph.values() if n["class_type"] == "KeystoneKrea2Edit")
+    assert kredit["inputs"]["ref_boost"] == 1.0 and kredit["inputs"]["recipe"] == "identity v1.2"
+    assert meta["color_match"] == 1.0
+
+    edit.color_match = 0.0
+    assert save_input(build_krea2_workflow(edit, cfg)[0])["class_type"] == "VAEDecode"
+    t2i = Krea2GenerationRequest(prompt="A woman by an escalator", mode="KREA2_T2I", color_match=1.0)
+    graph_t, meta_t = build_krea2_workflow(t2i, cfg)
+    assert save_input(graph_t)["class_type"] == "VAEDecode" and meta_t["color_match"] == 0.0
+
+
 def test_krea2_dimensions_snap_16_and_cap_2mp():
     w, h = solve_krea2_dimensions("16:9", 1.0)
     assert w % 16 == 0 and h % 16 == 0

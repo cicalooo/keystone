@@ -6,12 +6,8 @@ encoder is shown. A subject always renders from its RefMod; its media is only
 the compile input. Generation compiles a missing or stale RefMod first (the
 References page can compile one ahead of time).
 
-Chat uses subjects in two ways:
-
-* explicitly: the user picks them or types ``@handle``;
-* from the catalog: the LLM writes ``@handle`` for a saved subject it was told about.
-
-Either way the LLM knows a subject only by its name, category and notes. It
+Only the user attaches a subject to a chat: by picking it or typing ``@handle``. The
+LLM is told about the attached ones only, by name, category and notes. It
 never sees the media and never numbers a subject's references: it writes
 ``@handle`` and the chat prompt keeps it. Only the render prompt binds each
 ``@handle`` to the ``<Picture N>`` / ``<Video N>`` / ``<Audio N>`` labels the
@@ -40,8 +36,7 @@ KINDS = ("image", "video", "audio")
 # is compiled from. RefMods load from their compiled file, not these sockets, so the subjects
 # of a render do not count toward them.
 H3_LIMITS = {"image": 9, "video": 3, "audio": 3}
-CATALOG_MAX = 60
-CATALOG_DESC_CHARS = 220
+NOTES_CHARS = 220
 REFMOD_MODES = ("full", "compressed")
 REFMOD_DEFAULTS: dict[str, Any] = {
     "mode": "full",
@@ -284,33 +279,19 @@ def plan_references(attachments: list[dict[str, Any]] | None, subjects: list[dic
 class FinalPrompt:
     text: str
     plan: ReferencePlan
-    pulled: list[dict[str, Any]]
 
 
-def finalize_prompt(text: str, attachments: list[dict[str, Any]] | None, explicit: list[dict[str, Any]],
-                    pulled: list[dict[str, Any]] | None = None, *, soundtrack_count: int = 0,
-                    previous: Iterable[dict[str, Any]] | None = None, expand: bool = True) -> FinalPrompt:
-    """Settle which subjects a prompt uses, and (``expand``) turn it into its render form.
+def finalize_prompt(text: str, attachments: list[dict[str, Any]] | None, subjects: list[dict[str, Any]],
+                    *, soundtrack_count: int = 0,
+                    previous: Iterable[dict[str, Any]] | None = None) -> FinalPrompt:
+    """Turn a chat prompt into its render form.
 
-    Pulled subjects (with enabled media) are added after ``explicit``, in order.
-    With ``expand=False`` (the chat prompt) @handles stay as written. With
-    ``expand=True`` (the render prompt) labels of subjects in ``previous`` are
-    remapped to the final plan (older replies stored labels) and every @handle is
-    replaced with its RefMod's labels.
+    Labels of subjects in ``previous`` are remapped to the final plan (older replies
+    stored labels) and every @handle is replaced with its RefMod's labels.
     """
-    chosen = list(explicit)
-    added: list[dict[str, Any]] = []
-    for subject in pulled or []:
-        if subject not in chosen and enabled_members(subject):
-            chosen.append(subject)
-            added.append(subject)
-    plan = plan_references(attachments, chosen, soundtrack_count=soundtrack_count)
-    if expand:
-        out = remap_labels(text, label_mapping(previous, plan))
-        out = rewrite_mentions(out, plan.labels_by_handle)
-    else:
-        out = text
-    return FinalPrompt(text=out, plan=plan, pulled=added)
+    plan = plan_references(attachments, subjects, soundtrack_count=soundtrack_count)
+    out = remap_labels(text, label_mapping(previous, plan))
+    return FinalPrompt(text=rewrite_mentions(out, plan.labels_by_handle), plan=plan)
 
 
 # ---------------------------------------------------------------- LLM text
@@ -320,7 +301,7 @@ def _voice_text(subject: dict[str, Any]) -> str:
     return f"; voice/sound: @{subject.get('handle')}:voice" if enabled_members(subject, ("audio",)) else ""
 
 
-def _short(text: str, limit: int = CATALOG_DESC_CHARS) -> str:
+def _short(text: str, limit: int = NOTES_CHARS) -> str:
     text = " ".join(str(text or "").split())
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
@@ -345,28 +326,6 @@ def attached_subjects_text(plan: ReferencePlan) -> str:
         desc = _short(s.get("description") or "")
         lines.append(f"- @{s.get('handle')} = {s.get('name')} ({s.get('category')}{_voice_text(s)})"
                      + (f". Notes: {desc}" if desc else "."))
-    return "\n".join(lines)
-
-
-def catalog_text(subjects: list[dict[str, Any]]) -> str:
-    """System-prompt catalog of saved subjects the LLM may pull with @handle."""
-    usable = [s for s in subjects if enabled_members(s)]
-    if not usable:
-        return ""
-    shown = usable[:CATALOG_MAX]
-    lines = [
-        "Reference Cluster catalog — saved subjects you may pull into this render by writing their @handle. "
-        + _SUBJECT_RULES + " Pull a subject only when the request clearly refers to it (by name, handle, or "
-        "an unambiguous description); never invent handles.",
-    ]
-    for s in shown:
-        desc = _short(s.get("description") or "")
-        aliases = [a for a in (s.get("aliases") or []) if a]
-        alias = f" (also: {', '.join(aliases[:4])})" if aliases else ""
-        lines.append(f"- @{s.get('handle')} — {s.get('name')}{alias}, {s.get('category')}{_voice_text(s)}"
-                     + (f": {desc}" if desc else ""))
-    if len(usable) > len(shown):
-        lines.append(f"(+{len(usable) - len(shown)} more saved subjects not listed; the user can attach them with @handle.)")
     return "\n".join(lines)
 
 

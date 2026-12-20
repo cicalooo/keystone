@@ -12,7 +12,8 @@
     "comfy_engine_name": "keystone-comfyui",
     "min_free_gib_for_llm": 17.5,
     "vram_wait_timeout_s": 15.0,
-    "ninfer_engine_name": "keystone-ninfer"
+    "ninfer_engine_name": "keystone-ninfer",
+    "basalt_engine_name": "keystone-basalt"
   },
   "llm": {
     "backend": "llamacpp",
@@ -65,7 +66,14 @@
     "ninfer_prefix_cache_file": "~/.cache/keystone/ninfer-prefix.cache",
     "ninfer_suspend": true,
     "ninfer_stats_port": 0,
-    "ninfer_native_video": true
+    "ninfer_native_video": true,
+    "basalt_bin": "basalt",
+    "basalt_direct_url": "http://127.0.0.1:8083",
+    "basalt_model_path": "",
+    "basalt_model_id": "",
+    "basalt_context_length": 32768,
+    "basalt_kv": "int8",
+    "basalt_vision": true
   },
   "comfy": {
     "direct_url": "http://127.0.0.1:8188",
