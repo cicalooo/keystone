@@ -57,8 +57,38 @@ class SecretToolKeyring:
             raise VaultError("secret-tool binary not found; Linux Secret Service keyring is required.")
         return self._bin
 
+    # Desktop switches (KDE <-> GNOME/COSMIC) hand org.freedesktop.secrets to a different daemon,
+    # but the old one usually still runs under its own bus name; libsecret honors SECRET_SERVICE_BUS_NAME.
+    FALLBACK_BUS_NAMES = ("org.kde.ksecretd", "org.gnome.keyring")
+
     def lookup(self) -> bytes | None:
+        primary_err: VaultError | None = None
+        try:
+            key = self._lookup_on(None)
+        except VaultError as exc:
+            primary_err, key = exc, None
+        if key is not None:
+            return key
+        for bus in self.FALLBACK_BUS_NAMES:
+            try:
+                key = self._lookup_on(bus)
+            except VaultError:
+                continue
+            if key is not None:
+                try:
+                    self.store(key)  # mirror into the active provider so the next start is direct
+                except VaultError:
+                    pass
+                return key
+        if primary_err is not None:
+            raise primary_err
+        return None
+
+    def _lookup_on(self, bus_name: str | None) -> bytes | None:
         st = self._require_bin()
+        env = None
+        if bus_name:
+            env = {**os.environ, "SECRET_SERVICE_BUS_NAME": bus_name}
         try:
             res = subprocess.run(
                 [st, "lookup", "service", self.service, "account", self.account],
@@ -66,6 +96,7 @@ class SecretToolKeyring:
                 text=True,
                 timeout=self.timeout_s,
                 check=False,
+                env=env,
             )
         except Exception as exc:
             raise VaultError("Linux keyring lookup failed (redacted).") from exc

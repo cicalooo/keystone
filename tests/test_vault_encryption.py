@@ -435,3 +435,29 @@ def test_vault_hf_token_secret_encryption_lock_and_rotation(tmp_path):
         assert secret_tok.encode("utf-8") not in db_file.read_bytes()
     finally:
         st.close()
+
+
+def test_secret_tool_keyring_falls_back_to_old_desktop_provider_and_mirrors(tmp_path):
+    # Fake secret-tool: the key only exists on the KDE bus name, as after a Plasma -> COSMIC/GNOME switch.
+    from server.vault import SecretToolKeyring
+
+    key = os.urandom(32)
+    store_log = tmp_path / "stored"
+    fake = tmp_path / "secret-tool"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = store ]; then cat > "{store_log}"; exit 0; fi\n'
+        f'if [ "$1" = lookup ] && [ "$SECRET_SERVICE_BUS_NAME" = org.kde.ksecretd ]; then '
+        f'printf %s "{base64.urlsafe_b64encode(key).decode()}"; exit 0; fi\n'
+        "exit 1\n"
+    )
+    fake.chmod(0o755)
+    kr = SecretToolKeyring()
+    kr._bin = str(fake)
+
+    assert kr.lookup() == key
+    assert base64.urlsafe_b64decode(store_log.read_text()) == key
+
+    vault = VaultManager(tmp_path / "vault.json", keyring=kr)
+    vault.unlock_or_init()
+    assert vault.is_unlocked
