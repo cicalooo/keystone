@@ -19,7 +19,7 @@ default_torch_index() {
 }
 TORCH_INDEX_URL="${TORCH_INDEX_URL:-$(default_torch_index)}"
 COMFYUI_REPO="${COMFYUI_REPO:-https://github.com/comfyanonymous/ComfyUI.git}"
-COMFYUI_REF="${COMFYUI_REF:-9e5ee7619}"
+COMFYUI_REF="${COMFYUI_REF:-42fcf290e}"
 SKIP_TORCH=0
 SKIP_COMFYUI=0
 

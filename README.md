@@ -92,7 +92,7 @@ cd keystone
 <details>
 <summary>Optional build overrides &amp; manual <code>config.json</code> setup</summary>
 
-`scripts/setup_venv.sh` picks CUDA 13.0 (`https://download.pytorch.org/whl/cu130`) on NVIDIA driver R580+ (required for Comfy Kitchen sparse/INT8 kernels) and CUDA 12.8 otherwise and pinned ComfyUI commit `9e5ee7619` (v0.48.0+, includes the P-H3 Image text-encoder fix that the v0.48.0–v0.48.2 tags lack). Override `TORCH_INDEX_URL`, `COMFYUI_REF`, `PYTHON_BIN`, or pass `--skip-torch` / `--skip-comfyui`:
+`scripts/setup_venv.sh` picks CUDA 13.0 (`https://download.pytorch.org/whl/cu130`) on NVIDIA driver R580+ (required for Comfy Kitchen sparse/INT8 kernels) and CUDA 12.8 otherwise and pinned ComfyUI commit `42fcf290e` (v0.50.0+, includes LTX 2.5 support, the P-H3 Image text-encoder fix, H3 still tile-row decode batching and quantized-weight GEMM speedups). Override `TORCH_INDEX_URL`, `COMFYUI_REF`, `PYTHON_BIN`, or pass `--skip-torch` / `--skip-comfyui`:
 
 ```bash
 TORCH_INDEX_URL=https://download.pytorch.org/whl/cu130 ./scripts/setup_venv.sh
