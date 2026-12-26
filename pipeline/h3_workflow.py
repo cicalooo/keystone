@@ -130,6 +130,74 @@ def _native_qkv_token_budget(vram_gib: float) -> int:
     return 65536
 
 
+def _upscale_max_mp(vram_gib: float) -> float:
+    """Largest two-pass Upscale target per GPU class; only the 24 GiB (RTX 3090) value is tested."""
+    for limit, mp in ((13.0, 0.5), (17.0, 0.6), (25.0, 1.0), (33.0, 1.5)):
+        if vram_gib <= limit:
+            return mp
+    return 2.0
+
+
+def _resolve_upscale(
+    req: H3GenerationRequest, config: PipelineConfig, base_mp: float, notes: list[str],
+) -> tuple[float, dict[str, Any] | None]:
+    """Two-pass Upscale settings (request over cf3090 defaults) -> (base MP, plan or None)."""
+    cf = config.cf3090
+    if not (req.upscale if req.upscale is not None else cf.upscale):
+        return base_mp, None
+    base = round(_clamp(base_mp, 0.2, 0.6), 2)
+    if base != base_mp:
+        notes.append(f"Upscale: base {base_mp:.2f}MP -> {base:.2f}MP (two-pass base range is 0.2-0.6).")
+    cap = _upscale_max_mp(float(config.hardware.vram_gib))
+    want = float(req.upscale_mp if req.upscale_mp is not None else cf.upscale_mp)
+    target = round(_clamp(want, 0.5, cap), 2)
+    if target != round(want, 2):
+        notes.append(f"Upscale: target {want:.2f}MP -> {target:.2f}MP (limit {cap:.1f}MP for this GPU).")
+    if target <= base:
+        notes.append(f"Upscale skipped: target {target:.2f}MP is not above the {base:.2f}MP base.")
+        return base, None
+
+    method = str(req.upscale_method or cf.upscale_method or "auto").strip().lower()
+    if method not in ("auto", "model", "latent"):
+        method = "auto"
+    installed = cf.upscale_model in (config.discovered_models.get("latent_upscalers") or [])
+    if method == "auto":
+        method = "model" if installed else "latent"
+    elif method == "model" and not installed:
+        notes.append(f"Upscale: {cf.upscale_model} is not installed in latent_upscale_models; using latent resize.")
+        method = "latent"
+    strength = req.upscale_strength
+    if strength is None:
+        strength = cf.upscale_strength_model if method == "model" else cf.upscale_strength_latent
+    steps = req.upscale_steps if req.upscale_steps is not None else cf.upscale_steps
+    audio = req.upscale_audio_refine if req.upscale_audio_refine is not None else cf.upscale_audio_refine
+    return base, {
+        "method": method,
+        "model": cf.upscale_model if method == "model" else None,
+        "target_mp": target,
+        "strength": round(_clamp(strength, 0.05, 1.0), 2),
+        "steps": max(1, min(16, int(steps))),
+        "audio_refine": round(_clamp(audio, 0.0, 1.0), 2),
+    }
+
+
+# Lightx2v's own sampling settings for these LoRAs (LightX2V configs/minimax_h3/distill/4steps).
+_FL2V_TURBO_4STEP = re.compile(r"fl2v_turbo_4step_v[\d.]+_768p", re.IGNORECASE)
+_TURBO_SLA = re.compile(r"fl2v_turbo_4step_v[\d.]+_768p_sla", re.IGNORECASE)
+
+
+def _fl2v_lora(req: H3GenerationRequest, pattern: re.Pattern[str]) -> bool:
+    """True when a matching LoRA is active on a clip it was trained for: text or first/last frame, no references."""
+    if req.mode.upper() == "REF2VA" or req.ref_videos or req.ref_audios or req.refmods:
+        return False
+    return any(pattern.search(row["lora"]) for row in _normalize_lora_rows(req.loras))
+
+
+def _auto_sla(req: H3GenerationRequest, config: PipelineConfig) -> bool:
+    preset = normalize_attention_preset(req.attention_preset or config.attention.preset)
+    return preset == "h3_auto" and _fl2v_lora(req, _TURBO_SLA)
+
+
 def _resolve_attention_preset(
     req: H3GenerationRequest,
     config: PipelineConfig,
@@ -157,6 +225,15 @@ def _resolve_attention_preset(
             if v is not None and k in _CURVE_OVERRIDE_KEYS:
                 preset[k] = v
 
+    if _auto_sla(req, config):
+        # After the overrides: the web UI always sends Auto's keep % and dense steps.
+        key = "h3_sla"
+        sla = ATTENTION_PRESETS[key]
+        for k in ("label", "short_label", "vram_note", "selection", "keep_percent", "keep_percent_end",
+                  "dense_steps", "dense_last_steps"):
+            preset[k] = sla[k]
+        notes.append("Turbo-SLA LoRA: using the settings it was trained with (SLA 15%, Euler, Simple).")
+
     if preset["backend"] == "curveattn" and not _sol_sparse_available():
         notes.append(
             "Comfy Kitchen sol_attn is not available (needs PyTorch cu130+ and an sm_80+ "
@@ -169,12 +246,12 @@ def _resolve_attention_preset(
         preset["keep_percent"] = _clamp(preset.get("keep_percent", 10.0), 0.5, 95.0)
         kpe = float(preset.get("keep_percent_end", -1.0))
         preset["keep_percent_end"] = -1.0 if kpe < 0.5 else _clamp(kpe, 0.5, 95.0)
-        preset["tau"] = _clamp(preset.get("tau", 1.3), 0.0, 4.0)
+        preset["tau"] = _clamp(preset.get("tau", 1.5), 0.0, 4.0)
         te = float(preset.get("tau_end", -1.0))
         preset["tau_end"] = -1.0 if te < 0.0 else _clamp(te, 0.0, 4.0)
         preset["min_tokens"] = max(0, min(1 << 20, int(preset.get("min_tokens", 12288))))
         preset["dense_last_steps"] = max(0, min(16, int(preset.get("dense_last_steps", 0))))
-        preset["dense_steps"] = str(preset.get("dense_steps", "1") or "")
+        preset["dense_steps"] = str(preset.get("dense_steps") or "")
         if preset.get("qkv_mode") not in ("auto", "native", "owned_bf16", "chunked"):
             preset["qkv_mode"] = "auto"
         if preset["qkv_mode"] == "auto":
@@ -216,7 +293,7 @@ def _wire_attention_patch(
             "model": model_ref,
             "selection": sel,
             "min_tokens": int(preset.get("min_tokens", 12288)),
-            "dense_steps": str(preset.get("dense_steps", "1")),
+            "dense_steps": str(preset.get("dense_steps", "")),
             "dense_last_steps": int(preset.get("dense_last_steps", 0)),
             "start_percent": float(preset.get("start_percent", 0.0)),
             "end_percent": float(preset.get("end_percent", 1.0)),
@@ -230,13 +307,13 @@ def _wire_attention_patch(
             "verbose": False,
         }
         if sel == "auto":
-            inputs["selection.tau"] = float(preset.get("tau", 1.3))
+            inputs["selection.tau"] = float(preset.get("tau", 1.5))
             inputs["selection.keep_percent"] = float(preset.get("keep_percent", 10.0))
         elif sel in ("vsa", "sla"):
             inputs["selection.keep_percent"] = float(preset.get("keep_percent", 10.0 if sel == "vsa" else 20.0))
             inputs["selection.keep_percent_end"] = float(preset.get("keep_percent_end", -1.0))
         elif sel == "sol-attn":
-            inputs["selection.tau"] = float(preset.get("tau", 1.3))
+            inputs["selection.tau"] = float(preset.get("tau", 1.5))
             inputs["selection.tau_end"] = float(preset.get("tau_end", -1.0))
         nid = g.add("KeystoneCurveAttnSparse", inputs, title=f"Keystone Sparse Attention ({sel})")
         return [nid, 0]
@@ -283,10 +360,14 @@ def build_h3_workflow(
         snap_mode = "nearest"
     snapped_frames, actual_duration_s = snap_h3_duration(req.duration, snap_mode)
     prompt = retime_frame_line(req.prompt, actual_duration_s)
+    up_notes: list[str] = []
+    megapixels, up = _resolve_upscale(req, config, megapixels, up_notes)
+    plan_mp = up["target_mp"] if up else megapixels  # attention and the VRAM guard plan for the bigger pass
     attn_key, attn_preset, notes = _resolve_attention_preset(
-        req, config, megapixels,
-        est_tokens=_estimate_h3_tokens(snapped_frames, megapixels, ar_w, ar_h, int(cf.multiple or 32)),
+        req, config, plan_mp,
+        est_tokens=_estimate_h3_tokens(snapped_frames, plan_mp, ar_w, ar_h, int(cf.multiple or 32)),
     )
+    notes[:0] = up_notes
 
     # A video edit has to know the source video by its label and the new person or object in detail.
     if req.ref_videos and re.search(r"\[[^\]]*\bvideo editing\b[^\]]*\]", prompt):
@@ -420,11 +501,15 @@ def build_h3_workflow(
             notes.append(f"Keystone Residual Cache ({cache_preset}) skipped because '{attn_key}' manages its own turbo patch.")
 
     # 5. ComfyUI Core MiniMax H3 Sigma Shift + CLIP + Video VAE + Audio VAE
+    shift_video = float(req.shift_video)
+    if shift_video == H3GenerationRequest.shift_video and _fl2v_lora(req, _FL2V_TURBO_4STEP):
+        shift_video = 6.0
+        notes.append(f"FL2V 4-step Turbo LoRA: video shift {req.shift_video:g} -> 6, as it was trained.")
     shift_id = g.add(
         "MiniMaxH3SigmaShift",
         {
             "model": model_ref,
-            "shift_video": float(req.shift_video),
+            "shift_video": shift_video,
             "shift_audio": float(req.shift_audio),
         },
         title="ModelSamplingMiniMaxH3",
@@ -447,7 +532,7 @@ def build_h3_workflow(
             "size_by.megapixels": megapixels,
             "multiple": str(cf.multiple),
             "duration": int(max(1, min(150, round(actual_duration_s)))),
-            "upscale": 1.0,
+            "upscale": up["target_mp"] if up else 1.0,
         }
     else:
         mult = max(16, int(cf.multiple or 32))
@@ -463,7 +548,7 @@ def build_h3_workflow(
             "size_by.height": custom_h,
             "multiple": str(cf.multiple),
             "duration": int(max(1, min(150, round(actual_duration_s)))),
-            "upscale": 1.0,
+            "upscale": up["target_mp"] if up else 1.0,
         }
     frameset_id = g.add(
         "KeystoneH3Frameset",
@@ -549,6 +634,7 @@ def build_h3_workflow(
     mode_upper = req.mode.upper()
 
     # 8. Conditioning & AV Latent
+    pos2_ref: list[Any] | None = None  # Upscale refine conditioning; text and ref tokens are size-independent
     if (mode_upper in ("I2VA", "L2VA") and img_node_refs and not vid_node_refs and not aud_node_refs
             and refmod_ref is None):
         i2v_inputs: dict[str, Any] = {
@@ -569,6 +655,14 @@ def build_h3_workflow(
                 i2v_inputs["last_frame"] = img_node_refs[1]
             title = "MiniMax H3 I2VA (First/Last Frame)"
         ref_gen_id = g.add("MiniMaxH3ImageToVideo", i2v_inputs, title=title)
+        if up:
+            # keyframe latents live in the conditioning at the render size: rebuild them at the pass-2 size
+            up_i2v_id = g.add(
+                "MiniMaxH3ImageToVideo",
+                {**i2v_inputs, "width": [frameset_id, 5], "height": [frameset_id, 6]},
+                title=f"{title} · Upscale",
+            )
+            pos2_ref = [up_i2v_id, 0]
     elif has_refs:
         use_vid_own_audio = bool(req.use_video_audio) if vid_node_refs else False
         enc_inputs: dict[str, Any] = {
@@ -646,25 +740,29 @@ def build_h3_workflow(
         )
 
     pos_ref: list[Any] = [ref_gen_id, 0]
+    if pos2_ref is None:
+        pos2_ref = pos_ref
     latent_ref: list[Any] = [ref_gen_id, 1]
 
     # 10. Guider + SamplerCustomAdvanced
     cfg_val = max(1.0, float(req.cfg))
-    if cfg_val <= 1.0:
-        guider_id = g.add(
-            "BasicGuider",
-            {"model": model_ref, "conditioning": pos_ref},
-            title="BasicGuider (CFG 1.0 Turbo)",
-        )
-        guider_type = "BasicGuider"
-    else:
-        neg_id = g.add("ConditioningZeroOut", {"conditioning": pos_ref}, title="Negative (ZeroOut)")
-        guider_id = g.add(
+    guider_type = "BasicGuider" if cfg_val <= 1.0 else "CFGGuider"
+
+    def add_guider(cond: list[Any], suffix: str = "") -> str:
+        if guider_type == "BasicGuider":
+            return g.add(
+                "BasicGuider",
+                {"model": model_ref, "conditioning": cond},
+                title=f"BasicGuider (CFG 1.0 Turbo){suffix}",
+            )
+        neg_id = g.add("ConditioningZeroOut", {"conditioning": cond}, title=f"Negative (ZeroOut){suffix}")
+        return g.add(
             "CFGGuider",
-            {"model": model_ref, "positive": pos_ref, "negative": [neg_id, 0], "cfg": cfg_val},
-            title="CFG Guider",
+            {"model": model_ref, "positive": cond, "negative": [neg_id, 0], "cfg": cfg_val},
+            title=f"CFG Guider{suffix}",
         )
-        guider_type = "CFGGuider"
+
+    guider_id = add_guider(pos_ref)
     noise_id = g.add("RandomNoise", {"noise_seed": int(seed)}, title="RandomNoise")
 
     raw_sampler = str(req.sampler_name or "").strip().lower()
@@ -672,6 +770,8 @@ def build_h3_workflow(
     scheduler = normalize_scheduler_name(req.scheduler, "minimax_h3")
     if raw_sampler in ("res4com_turbo", "keystone_turbo"):
         notes.append(f"Legacy sampler '{raw_sampler}' is removed; using '{sampler_name}' + '{scheduler}'.")
+    if _auto_sla(req, config):
+        sampler_name, scheduler = "euler", "simple"
 
     if sampler_name == "er_sde":
         samp_id = g.add(
@@ -709,16 +809,59 @@ def build_h3_workflow(
         },
         title="SamplerCustomAdvanced",
     )
+    sampler_node_ids = [sampler_adv_id]
+    video_out: list[Any] = [sampler_adv_id, 0]
+    audio_out: list[Any] = [sampler_adv_id, 0]
+
+    # 10b. Two-pass Upscale: video-only latent upscale, then a short refine at the pass-2 size.
+    if up:
+        up_inputs: dict[str, Any] = {
+            "samples": [sampler_adv_id, 0],
+            "width": [frameset_id, 5],
+            "height": [frameset_id, 6],
+            "method": "model" if up["method"] == "model" else "bilinear",
+            "audio_refine": up["audio_refine"],
+        }
+        if up["method"] == "model":
+            up_model_id = g.add(
+                "LatentUpscaleModelLoader", {"model_name": up["model"]}, title="Load H3 Latent Upscale Model"
+            )
+            up_inputs["upscale_model"] = [up_model_id, 0]
+        up_id = g.add(
+            "KeystoneH3LatentUpscale", up_inputs,
+            title=f"Keystone H3 Latent Upscale ({up['method']} · {up['target_mp']:.1f}MP)",
+        )
+        guider2_id = add_guider(pos2_ref, " · Upscale") if pos2_ref is not pos_ref else guider_id
+        sched2_id = g.add(
+            "BasicScheduler",
+            {"model": model_ref, "scheduler": scheduler, "steps": up["steps"], "denoise": up["strength"]},
+            title=f"BasicScheduler ({scheduler} · Upscale {up['strength']:.2f})",
+        )
+        refine_id = g.add(
+            "SamplerCustomAdvanced",
+            {
+                "noise": [noise_id, 0],
+                "guider": [guider2_id, 0],
+                "sampler": sampler_ref,
+                "sigmas": [sched2_id, 0],
+                "latent_image": [up_id, 0],
+            },
+            title="SamplerCustomAdvanced (Upscale Refine)",
+        )
+        sampler_node_ids.append(refine_id)
+        video_out = [refine_id, 0]
+        if up["audio_refine"] > 0.0:
+            audio_out = video_out  # locked audio decodes from pass 1: bit-identical, mask or not
 
     # 11. AV Decode + KeystoneSaveVideo
     v_dec_id = g.add(
         "VAEDecode",
-        {"samples": [sampler_adv_id, 0], "vae": [v_vae_id, 0]},
+        {"samples": video_out, "vae": [v_vae_id, 0]},
         title="VAE Decode Video",
     )
     a_dec_id = g.add(
         "VAEDecodeAudio",
-        {"samples": [sampler_adv_id, 0], "vae": [a_vae_id, 0]},
+        {"samples": audio_out, "vae": [a_vae_id, 0]},
         title="VAE Decode Audio",
     )
     save_id = g.add(
@@ -771,8 +914,10 @@ def build_h3_workflow(
         "cache_preset": cache_applied,
         "aspect_ratio": aspect_ratio,
         "megapixels": megapixels,
+        "upscale": up,
         "live_preview_node_id": live_preview_node_id,
         "save_node_id": save_id,
+        "sampler_node_ids": sampler_node_ids,
         "ref_gen_node_id": ref_gen_id,
         "refmods": refmod_names,
         "subjects": [dict(x) for x in (req.subjects or [])],

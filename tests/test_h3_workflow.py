@@ -117,10 +117,75 @@ def test_default_preset_is_auto_and_wires_tau_and_vsa_keep():
     assert meta["attention_preset"] == "h3_auto"
     sparse = next(n for n in graph.values() if n["class_type"] == "KeystoneCurveAttnSparse")
     assert sparse["inputs"]["selection"] == "auto"
-    assert sparse["inputs"]["selection.tau"] == 1.3
+    assert sparse["inputs"]["selection.tau"] == 1.5
+    assert sparse["inputs"]["dense_steps"] == ""
     assert sparse["inputs"]["selection.keep_percent"] == 10.0
     assert sparse["inputs"]["protect_audio"] is True
     assert _validate_subset(graph) == []
+
+
+def test_no_dense_step_by_default_anywhere():
+    from custom_nodes.keystone_nodes.curve_attn.nodes import KeystoneCurveAttnSparse
+
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    assert cfg.attention.dense_steps == ""
+    assert {k: p["dense_steps"] for k, p in ATTENTION_PRESETS.items() if p.get("dense_steps")} == {}
+    node_default = next(i for i in KeystoneCurveAttnSparse.define_schema().inputs if i.id == "dense_steps").default
+    assert node_default == ""
+
+
+SLA_LORA = "minimax_h3_fl2v_turbo_4step_v0.1_768p_sla_comfyui_bf16.safetensors"
+# What the web UI always sends with the Auto preset.
+UI_AUTO_OVERRIDES = {"keep_percent": 10.0, "keep_percent_end": -1.0, "tau": 1.5, "dense_steps": "1", "qkv_mode": "auto"}
+
+
+def _sampling_nodes(lora: str, **kw):
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    req = H3GenerationRequest(**{
+        "prompt": "Turbo LoRA settings.", "mode": "T2VA", "steps": 4,
+        "sampler_name": "res_multistep", "scheduler": "flow_turbo",
+        "loras": [{"on": True, "lora": lora, "strength": 1.0}], **kw,
+    })
+    graph, meta = build_h3_workflow(req, cfg)
+    assert _validate_subset(graph) == []
+    return {n["class_type"]: n["inputs"] for n in graph.values()}, meta
+
+
+def test_auto_runs_the_turbo_sla_lora_with_its_trained_settings():
+    nodes, meta = _sampling_nodes(SLA_LORA, attention_preset="h3_auto", attention_overrides=UI_AUTO_OVERRIDES)
+    sparse = nodes["KeystoneCurveAttnSparse"]
+    assert (sparse["selection"], sparse["selection.keep_percent"], sparse["dense_steps"]) == ("sla", 15.0, "")
+    assert nodes["KSamplerSelect"]["sampler_name"] == "euler"
+    assert nodes["BasicScheduler"]["scheduler"] == "simple"
+    assert nodes["MiniMaxH3SigmaShift"]["shift_video"] == 6.0
+    assert meta["attention_preset"] == "h3_sla"
+    assert any("Turbo-SLA" in n for n in meta["notes"])
+
+
+def test_turbo_sla_lora_leaves_a_chosen_preset_and_reference_mode_alone():
+    nodes, meta = _sampling_nodes(SLA_LORA, attention_preset="h3_sol_quality")
+    assert nodes["KeystoneCurveAttnSparse"]["selection"] == "sol-attn"
+    assert nodes["KSamplerSelect"]["sampler_name"] == "res_multistep"
+    assert meta["attention_preset"] == "h3_sol_quality"
+
+    nodes, meta = _sampling_nodes(SLA_LORA, mode="REF2VA", ref_images=["glimmer_studio/ref1.png"])
+    assert nodes["KeystoneCurveAttnSparse"]["selection"] == "auto"
+    assert nodes["MiniMaxH3SigmaShift"]["shift_video"] == 12.0
+    assert meta["attention_preset"] == "h3_auto"
+
+
+@pytest.mark.parametrize(("lora", "kw", "shift"), [
+    ("minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors", {}, 6.0),
+    ("minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors", {"shift_video": 9.0}, 9.0),
+    ("minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors", {}, 12.0),
+    ("minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+     {"mode": "REF2VA", "ref_images": ["glimmer_studio/ref1.png"]}, 12.0),
+])
+def test_video_shift_follows_the_turbo_lora(lora: str, kw: dict[str, Any], shift: float):
+    nodes, meta = _sampling_nodes(lora, **kw)
+    assert nodes["MiniMaxH3SigmaShift"]["shift_video"] == shift
+    assert nodes["KSamplerSelect"]["sampler_name"] == "res_multistep"
+    assert any("shift" in n for n in meta["notes"]) is (shift == 6.0)
 
 
 @pytest.mark.parametrize("legacy", [
@@ -599,3 +664,108 @@ def test_video_edit_sends_the_video_to_the_text_encoder_and_the_picture_at_full_
     assert sizes(edit, qwen="0.4MP", image="native") == (("0.4MP", "native"), 0)
     assert sizes(edit, pictures=3) == (("0.1MP", "0.6MP"), 1)
     assert sizes("summary:\n[reference generation] A walk.") == (("none", "0.6MP"), 0)
+
+
+def _by_class(graph: dict[str, dict[str, Any]], class_type: str) -> list[tuple[str, dict[str, Any]]]:
+    return [(nid, n) for nid, n in graph.items() if n["class_type"] == class_type]
+
+
+def _upscale_cfg(installed: bool) -> PipelineConfig:
+    cfg = load_pipeline_config(STUDIO_ROOT / "nonexistent.json")
+    cfg.hardware.vram_gib = 24.0
+    cfg.discovered_models = {"latent_upscalers": [cfg.cf3090.upscale_model] if installed else []}
+    return cfg
+
+
+def test_upscale_off_keeps_the_single_pass_graph():
+    cfg = _upscale_cfg(installed=True)
+    req = H3GenerationRequest(prompt="Ocean waves at dusk.", mode="T2VA", duration=5, aspect_ratio="16:9")
+    graph, meta = build_h3_workflow(req, cfg)
+    assert meta["upscale"] is None
+    assert not _by_class(graph, "KeystoneH3LatentUpscale")
+    assert meta["sampler_node_ids"] == [nid for nid, _ in _by_class(graph, "SamplerCustomAdvanced")]
+    assert len(meta["sampler_node_ids"]) == 1
+    assert _by_class(graph, "KeystoneH3Frameset")[0][1]["inputs"]["upscale"] == 1.0
+
+
+def test_upscale_t2va_model_method_reuses_conditioning_and_locks_audio():
+    cfg = _upscale_cfg(installed=True)
+    req = H3GenerationRequest(prompt="Ocean waves at dusk.", mode="T2VA", duration=5, aspect_ratio="16:9",
+                              megapixels=0.4, upscale=True)
+    graph, meta = build_h3_workflow(req, cfg)
+    up = meta["upscale"]
+    assert up["method"] == "model" and up["target_mp"] == 1.0 and up["audio_refine"] == 0.0
+    assert up["strength"] == cfg.cf3090.upscale_strength_model and up["steps"] == cfg.cf3090.upscale_steps
+    assert _validate_subset(graph) == []
+
+    frameset_id = _by_class(graph, "KeystoneH3Frameset")[0][0]
+    assert graph[frameset_id]["inputs"]["upscale"] == 1.0
+    (loader_id, loader), = _by_class(graph, "LatentUpscaleModelLoader")
+    assert loader["inputs"]["model_name"] == cfg.cf3090.upscale_model
+    (up_id, up_node), = _by_class(graph, "KeystoneH3LatentUpscale")
+    assert up_node["inputs"]["method"] == "model"
+    assert up_node["inputs"]["upscale_model"] == [loader_id, 0]
+    assert up_node["inputs"]["width"] == [frameset_id, 5] and up_node["inputs"]["height"] == [frameset_id, 6]
+
+    samplers = dict(_by_class(graph, "SamplerCustomAdvanced"))
+    pass1_id = next(nid for nid, n in samplers.items() if n["inputs"]["latent_image"] != [up_id, 0])
+    pass2_id = next(nid for nid, n in samplers.items() if n["inputs"]["latent_image"] == [up_id, 0])
+    assert up_node["inputs"]["samples"] == [pass1_id, 0]
+    assert meta["sampler_node_ids"] == [pass1_id, pass2_id]
+    # T2VA conditioning is size-independent: one guider serves both passes, no second text encode
+    assert samplers[pass1_id]["inputs"]["guider"] == samplers[pass2_id]["inputs"]["guider"]
+    assert len(_by_class(graph, "KeystoneReferenceGeneration")) == 1
+    sched2 = graph[samplers[pass2_id]["inputs"]["sigmas"][0]]
+    assert sched2["inputs"]["denoise"] == up["strength"] and sched2["inputs"]["steps"] == up["steps"]
+    # video decodes from the refine pass, locked audio from pass 1
+    assert _by_class(graph, "VAEDecode")[0][1]["inputs"]["samples"] == [pass2_id, 0]
+    assert _by_class(graph, "VAEDecodeAudio")[0][1]["inputs"]["samples"] == [pass1_id, 0]
+
+
+def test_upscale_falls_back_to_latent_resize_and_clamps():
+    cfg = _upscale_cfg(installed=False)
+    req = H3GenerationRequest(prompt="x", mode="T2VA", duration=5, aspect_ratio="9:16", megapixels=0.9,
+                              upscale=True, upscale_method="model", upscale_mp=1.8, upscale_audio_refine=0.3)
+    graph, meta = build_h3_workflow(req, cfg)
+    up = meta["upscale"]
+    assert meta["megapixels"] == 0.6 and up["target_mp"] == 1.0  # 3090 cap
+    assert up["method"] == "latent" and up["strength"] == cfg.cf3090.upscale_strength_latent
+    assert not _by_class(graph, "LatentUpscaleModelLoader")
+    (up_id, up_node), = _by_class(graph, "KeystoneH3LatentUpscale")
+    assert up_node["inputs"]["method"] == "bilinear" and "upscale_model" not in up_node["inputs"]
+    assert sum("Upscale" in n for n in meta["notes"]) == 3
+    refine_id = next(nid for nid, n in _by_class(graph, "SamplerCustomAdvanced") if n["inputs"]["latent_image"] == [up_id, 0])
+    assert _by_class(graph, "VAEDecodeAudio")[0][1]["inputs"]["samples"] == [refine_id, 0]
+
+    # target not above base -> single pass with a note
+    cfg.hardware.vram_gib = 12.0
+    graph, meta = build_h3_workflow(H3GenerationRequest(prompt="x", mode="T2VA", duration=5, megapixels=0.6, upscale=True), cfg)
+    assert meta["upscale"] is None and not _by_class(graph, "KeystoneH3LatentUpscale")
+
+
+def test_upscale_i2va_rebuilds_keyframe_conditioning_at_the_upscale_size():
+    cfg = _upscale_cfg(installed=True)
+    req = H3GenerationRequest(prompt="<Picture 1> turns.", mode="I2VA", duration=5, aspect_ratio="9:16",
+                              ref_images=["glimmer_studio/p1.png"], upscale=True)
+    graph, meta = build_h3_workflow(req, cfg)
+    assert _validate_subset(graph) == []
+    frameset_id = _by_class(graph, "KeystoneH3Frameset")[0][0]
+    i2vs = _by_class(graph, "MiniMaxH3ImageToVideo")
+    assert len(i2vs) == 2
+    up_i2v_id, up_i2v = next((nid, n) for nid, n in i2vs if n["inputs"]["width"] == [frameset_id, 5])
+    assert up_i2v["inputs"]["height"] == [frameset_id, 6] and "first_frame" in up_i2v["inputs"]
+    guiders = _by_class(graph, "BasicGuider")
+    assert len(guiders) == 2
+    assert any(n["inputs"]["conditioning"] == [up_i2v_id, 0] for _, n in guiders)
+
+
+def test_upscale_plans_attention_for_the_target_size():
+    cfg = _upscale_cfg(installed=True)
+    cfg.hardware.vram_gib = 24.0
+    base = H3GenerationRequest(prompt="x", mode="T2VA", duration=5, aspect_ratio="9:16", megapixels=0.4,
+                               attention_preset="h3_auto")
+    _, meta_off = build_h3_workflow(base, cfg)
+    _, meta_on = build_h3_workflow(H3GenerationRequest(**{**base.__dict__, "upscale": True}), cfg)
+    assert meta_off["attention_effective"].get("qkv_mode") == "native"
+    assert meta_on["attention_effective"].get("qkv_mode") == "chunked"
+    assert meta_off["megapixels"] == meta_on["megapixels"] == 0.4

@@ -306,7 +306,7 @@
                 </label>
                 <label class="tune-field">
                   <span>Dense Steps</span>
-                  <input type="text" id="att-dense-steps" placeholder="1, 0-1 or blank" />
+                  <input type="text" id="att-dense-steps" placeholder="none" />
                 </label>
                 <label class="tune-field">
                   <span>Dense Last</span>
@@ -854,6 +854,13 @@
                   <label class="composer-num-pill wheel-pill" id="mp-pill-wrap" title="Resolution in megapixels (0.1–2.0 MP · scroll to adjust, Shift for 0.2)">
                     <input type="number" id="composer-mp" min="0.1" max="2.0" step="0.1" value="0.4" />
                     <span class="dur-unit">MP</span>
+                  </label>
+                  <button type="button" class="pill-toggle media-attach-btn" id="btn-upscale" aria-pressed="false" title="Two-pass Upscale (MiniMax H3 video): render at the MP on the left (0.2–0.6), upscale the latent to the target, then a short refine pass. Uses the H3 latent upscaler model when installed (Models tab), else a plain latent resize. Pass-1 audio is kept">
+                    <span>Upscale</span>
+                  </button>
+                  <label class="composer-num-pill wheel-pill hidden" id="upscale-pill-wrap" title="Upscale target in megapixels (0.5–2.0 · capped per GPU, 1.0 on an RTX 3090 · scroll to adjust)">
+                    <input type="number" id="composer-upscale-mp" min="0.5" max="2.0" step="0.1" value="1.0" aria-label="Upscale target megapixels" />
+                    <span class="dur-unit">→MP</span>
                   </label>
                   <label class="composer-num-pill wheel-pill" id="steps-pill-wrap" title="Sampling steps (1–50 · scroll to adjust, Shift for 5)">
                     <input type="number" id="composer-steps" min="1" max="50" step="1" value="6" />

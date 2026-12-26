@@ -919,6 +919,42 @@ def _watchdog_fixture(tmp_path):
     return pipe, st, srv, broadcasts
 
 
+def test_both_upscale_passes_log_and_broadcast_their_steps(tmp_path, caplog):
+    async def _run():
+        _, st, srv, broadcasts = _watchdog_fixture(tmp_path)
+        conv = st.create_conversation(title="Upscale", h3_mode="T2VA")
+        msg = st.add_message(conv["id"], "assistant", "prompt")
+        for pid, samplers in (("two_pass", ["20", "24"]), ("one_pass", ["20"])):
+            st.create_job(prompt_id=pid, conversation_id=conv["id"], message_id=msg["id"], aspect_ratio="16:9",
+                          duration=5.0, mode="T2VA", attention_preset="h3_auto", cache_preset="off", total_steps=2,
+                          meta={"sampler_node_ids": samplers})
+
+        async def send(ev_type, pid, **data):
+            await srv.on_comfy_event({"type": ev_type, "data": {"prompt_id": pid, **data}})
+
+        try:
+            for pid, nodes in (("two_pass", ("20", "22", "24", "30")), ("one_pass", ("20", "30"))):
+                await send("execution_start", pid)
+                for node in nodes:
+                    await send("executing", pid, node=node)
+                    if node in ("20", "24"):
+                        for step in (1, 2):
+                            await send("progress", pid, value=step, max=2)
+                            await send("keystone_live_preview", pid, step=step, total=2)
+        finally:
+            st.close()
+        return broadcasts
+
+    with caplog.at_level("INFO"):
+        broadcasts = asyncio.run(_run())
+    steps = [r.getMessage().split("] ", 2)[2].split(" (")[0] for r in caplog.records if " Step " in r.getMessage()]
+    assert steps == ["Pass 1/2 · Step 1/2", "Pass 1/2 · Step 2/2", "Pass 2/2 · Step 1/2", "Pass 2/2 · Step 2/2",
+                     "Step 1/2", "Step 2/2"]
+    want = ["Pass 1/2", "Pass 1/2", "Pass 2/2", "Pass 2/2", "", ""]
+    assert [b["job"]["pass"] for b in broadcasts if b["type"] == "job_progress"] == want
+    assert [b["payload"]["pass"] for b in broadcasts if b["type"] == "live_preview"] == want
+
+
 def test_watchdog_fails_running_job_when_comfy_stops_responding(tmp_path):
     """The hang: ComfyUI dies mid-load and never sends execution_error."""
     async def _run():

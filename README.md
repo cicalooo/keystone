@@ -170,7 +170,7 @@ curl -fsSL https://github.com/cicalooo/ninfer-linux/releases/latest/download/ins
 | `hardware.profile` / `comfy.ram_profile` | `auto` / `auto` | Auto-detects GPU VRAM & host RAM (`--cache-ram` / `--cache-none` / `--disable-pinned-memory`) |
 | `generation.mode` / `aspect_ratio` / `duration` | `T2VA` / `2:3` / `5.0` | 19 ratios; switches mode automatically when media is attached |
 | `cf3090.megapixels` / `steps` / `sampler_name` | `0.4` / `6` / `er_sde` | H3 Video baseline (`0.1`–`2.0 MP`, `power_shift` scheduler, `seed: 0`, `use_video_audio: true`) |
-| `attention.preset` | `h3_auto` | Sparse CurveAttn: VSA on gated checkpoints, Sol-Attn τ1.3 otherwise; QKV resident for moderate clips, chunked for long/large ones. Also `h3_sol_quality`, `h3_sol_fast`, `h3_vsa`, `h3_dense`. Falls back to Kitchen INT8 dense without CUDA 13 kernels. Old preset names migrate automatically. |
+| `attention.preset` | `h3_auto` | Sparse CurveAttn: SLA 15% with the Turbo-SLA LoRA, VSA on gated checkpoints, Sol-Attn τ1.5 otherwise, no dense step; QKV resident for moderate clips, chunked for long/large ones. Also `h3_sol_quality`, `h3_sol_fast`, `h3_sla`, `h3_vsa`, `h3_dense`. Falls back to Kitchen INT8 dense without CUDA 13 kernels. Old preset names migrate automatically. |
 | `live_preview.enabled` / `pip_auto_open` | `true` / `false` | MiniMax H3 24fps TAEHV previews; floating PiP off until enabled |
 | `krea2.preferred_lora_rank` / `steps` / `megapixels` | `full` / `8` / `1.0` | Krea 2 Turbo (`euler` / `simple`, locked `CFG 1.0`, native `--preview-method auto`) |
 | `krea2` / `h3_image` / `moss_image` `aspect_ratio` | `2:3` | Vertical default for all image stacks (and H3 Video `generation.aspect_ratio`) |

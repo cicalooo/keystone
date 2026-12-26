@@ -325,11 +325,10 @@ def apply_stack(model, entries, mode="auto", adaln_mode="auto", grid_path=""):
         report.add(line)
 
     if per_module:
-        report.bank_bytes = branch_mod.bank_bytes(per_module, model.model_dtype())
         n = 0
         while patcher.get_additional_models_with_key(f"{BANK_TAG}{n}"):
             n += 1      # a chain of CF Loras nodes must not overwrite each other's bank
-        branch_mod.attach(patcher, per_module, model.model_dtype(), f"{BANK_TAG}{n}")
+        report.bank_bytes = branch_mod.attach(patcher, per_module, model.model_dtype(), f"{BANK_TAG}{n}")
         report.add(f"branch bank: {len(per_module)} layers, "
                    f"{report.bank_bytes / (1024 ** 2):.0f} MB")
 

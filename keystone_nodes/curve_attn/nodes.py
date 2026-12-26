@@ -32,7 +32,7 @@ class KeystoneCurveAttnSparse(io.ComfyNode):
                 io.Model.Input("model", tooltip="MiniMax H3 model to patch."),
                 io.DynamicCombo.Input("selection", display_name="Selection", options=[
                     io.DynamicCombo.Option("auto", [
-                        io.Float.Input("tau", display_name="Tau", default=1.3, min=0.0, max=4.0,
+                        io.Float.Input("tau", display_name="Tau", default=1.5, min=0.0, max=4.0,
                                        step=0.05,
                                        tooltip="Sol-Attn threshold used on stock H3 checkpoints. "
                                                "Higher is sparser and faster; 1.0 is closest to dense."),
@@ -52,7 +52,7 @@ class KeystoneCurveAttnSparse(io.ComfyNode):
                                                "run. -1 disables."),
                     ]),
                     io.DynamicCombo.Option("sol-attn", [
-                        io.Float.Input("tau", display_name="Tau", default=1.3, min=0.0, max=4.0,
+                        io.Float.Input("tau", display_name="Tau", default=1.5, min=0.0, max=4.0,
                                        step=0.05, tooltip="Adaptive threshold. Higher is sparser."),
                         io.Float.Input("tau_end", display_name="Tau end", default=-1.0, min=-1.0,
                                        max=4.0, step=0.05,
@@ -110,10 +110,10 @@ class KeystoneCurveAttnSparse(io.ComfyNode):
                 io.Int.Input("min_tokens", display_name="Min tokens", default=12288, min=0,
                              max=1 << 20, step=512,
                              tooltip="Sequences shorter than this stay fully dense."),
-                io.String.Input("dense_steps", display_name="Dense steps", default="1",
-                                tooltip="0-based steps that always run dense. 1 means the second "
-                                        "step (SLA default). Examples: 1, 0-1, 0,2. 0 or blank = "
-                                        "none; 0-0 = step 0 only."),
+                io.String.Input("dense_steps", display_name="Dense steps", default="",
+                                tooltip="0-based steps that always run dense. 0 or blank = none "
+                                        "(default). 1 means the second step. Examples: 1, 0-1, 0,2. "
+                                        "0-0 = step 0 only."),
                 io.Int.Input("dense_last_steps", display_name="Dense last steps", default=0,
                              min=0, max=16, tooltip="Force the last N sampler steps dense."),
                 io.Float.Input("start_percent", display_name="Sparse start", default=0.0,
@@ -155,7 +155,7 @@ class KeystoneCurveAttnSparse(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, selection, min_tokens=12288, dense_steps="1",
+    def execute(cls, model, selection, min_tokens=12288, dense_steps="",
                 dense_last_steps=0, start_percent=0.0, end_percent=1.0,
                 protect_audio=False, protect_prefix=False, extra_tokens=0, tail=False,
                 disable_fp16_accum=True, dense_backend="comfy_kitchen_int8",
@@ -165,7 +165,7 @@ class KeystoneCurveAttnSparse(io.ComfyNode):
             model, selection=mode,
             keep_percent=selection.get("keep_percent", 20.0),
             keep_percent_end=selection.get("keep_percent_end", -1.0),
-            tau=selection.get("tau", 1.3), tau_end=selection.get("tau_end", -1.0),
+            tau=selection.get("tau", 1.5), tau_end=selection.get("tau_end", -1.0),
             min_tokens=min_tokens, dense_steps=dense_steps, dense_last_steps=dense_last_steps,
             start_percent=start_percent, end_percent=end_percent, extra_tokens=extra_tokens,
             tail=tail, protect_audio=protect_audio, protect_prefix=protect_prefix,

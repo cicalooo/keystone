@@ -207,7 +207,7 @@ export class PipPreviewController {
     if (!this.activeJobId && jobId) this.activeJobId = jobId;
 
     if (payload.step !== undefined) {
-      this.stepEl.textContent = payload.total ? `Step ${payload.step}/${payload.total}` : `Step ${payload.step}`;
+      this.stepEl.textContent = `${payload.pass ? `${payload.pass} · ` : ""}Step ${payload.step}${payload.total ? `/${payload.total}` : ""}`;
     }
     const rawSrc = String(payload.source || "taehv");
     const srcLabel = rawSrc === "comfy_native"

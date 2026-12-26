@@ -289,10 +289,10 @@ const state = {
     auto_vram_guard: true,
     keep_percent: 10.0,
     keep_percent_end: -1.0,
-    tau: 1.3,
+    tau: 1.5,
     tau_end: -1.0,
     qkv_mode: "auto",
-    dense_steps: "1",
+    dense_steps: "",
     dense_last_steps: 0,
     min_tokens: 12288,
     protect_audio: true,
@@ -318,6 +318,8 @@ const state = {
   samplerName: "res_multistep",
   scheduler: "flow_turbo",
   megapixels: 0.4,
+  upscale: false, // H3 video two-pass Upscale (base MP pass -> latent upscale -> short refine)
+  upscaleMp: 1.0,
   loraQuantizedLayers: "auto",
   stackLoras: {}, // stack id -> LoRA rows { on, lora, strength }; mirrors stack.defaults.loras
   hardware: {
@@ -608,7 +610,7 @@ function estimateVramTier(mp = state.megapixels, dur = state.duration, vramGib =
   return estimatePreflightVram({
     modality: isImage ? "image" : "video",
     adapter,
-    megapixels: isImage ? getActiveMegapixels() : mp,
+    megapixels: isImage ? getActiveMegapixels() : (state.upscale ? Math.max(mp, state.upscaleMp) : mp),
     duration: dur,
     vramGib,
     qkvMode: state.attention?.qkv_mode || "auto",
@@ -1295,6 +1297,8 @@ function buildSettingsPayload() {
     },
     cf3090: {
       megapixels: state.megapixels,
+      upscale: !!state.upscale,
+      upscale_mp: state.upscaleMp,
       ref_image_size: $("set-ref-image-size")?.value || "auto",
       ref_video_size: $("set-ref-video-size")?.value || "0.15MP",
       ref_qwen_size: $("set-ref-qwen-size")?.value || "0.1MP",
@@ -1407,7 +1411,7 @@ function getPatchSummaryText() {
     const qkv = a.qkv_mode === "auto" ? "" : ` · ${a.qkv_mode}`;
     if (info.selection === "sol-attn") return `Sol τ${Number(a.tau).toFixed(2)}${qkv}`;
     if (info.selection === "auto") return `Auto τ${Number(a.tau).toFixed(1)}/${Number(a.keep_percent).toFixed(0)}%${qkv}`;
-    return `VSA ${Number(a.keep_percent).toFixed(0)}%${qkv}`;
+    return `${info.short_label} ${Number(a.keep_percent).toFixed(0)}%${qkv}`;
   }
   return "dense";
 }
@@ -1955,6 +1959,10 @@ function syncModalityUI() {
   $("btn-bbox")?.classList.toggle("hidden", !isMoss);
   syncMossBboxUI();
   $("h3img-denoise-pill-wrap")?.classList.toggle("hidden", !(isH3Image && getEffectiveH3ImageMode() === "H3_IMG_I2I"));
+  $("btn-upscale")?.classList.toggle("hidden", isImage);
+  $("btn-upscale")?.setAttribute("aria-pressed", String(!!state.upscale));
+  $("upscale-pill-wrap")?.classList.toggle("hidden", isImage || !state.upscale);
+  if ($("composer-upscale-mp") && document.activeElement !== $("composer-upscale-mp")) $("composer-upscale-mp").value = Number(state.upscaleMp).toFixed(1);
   $("wrap-pipe-cfg")?.classList.toggle("hidden", isImage);
   $("wrap-krea2-cfg-lock")?.classList.toggle("hidden", !isImage);
   $("krea2-edit-sampling-section")?.classList.toggle("hidden", !isKrea2);
@@ -2220,7 +2228,7 @@ function applyPresetDefaultsToAttention(presetKey) {
     if (info.tau !== undefined) state.attention.tau = Number(info.tau);
     if (info.tau_end !== undefined) state.attention.tau_end = Number(info.tau_end);
     state.attention.qkv_mode = info.qkv_mode || "auto";
-    state.attention.dense_steps = info.dense_steps ?? "1";
+    state.attention.dense_steps = info.dense_steps ?? "";
     state.attention.dense_last_steps = Number(info.dense_last_steps ?? 0);
     state.attention.min_tokens = Number(info.min_tokens ?? 12288);
     state.attention.protect_audio = !!info.protect_audio;
@@ -3266,7 +3274,7 @@ function createPreviewCardEl(job, outputItem = null) {
       ? "Error"
       : (isCancelled
         ? "Stopped"
-        : (job.step ? `Step ${job.step}/${job.total_steps || "?"}`
+        : (job.step ? stepLabel(job, job.total_steps || "?")
           : (job.status === "queued" && job.meta?.refmod_wait?.length
             ? `Compiling RefMod (${job.meta.refmod_wait.map((h) => `@${h}`).join(", ")})…`
             : (job.status || "Queued")))));
@@ -4832,6 +4840,8 @@ function buildWorkflowRequestBody(overrides = {}) {
     },
     auto_vram_guard: !!a.auto_vram_guard,
     megapixels: state.megapixels,
+    upscale: !!state.upscale,
+    upscale_mp: state.upscaleMp,
     steps: state.steps,
     cfg: state.cfg,
     seed: overrides.seed !== undefined ? overrides.seed : state.seed,
@@ -5060,6 +5070,11 @@ async function triggerGenerate(overrides = {}) {
 
 /* ------------------ Live Preview, Telemetry, Queue, Output, Berth ------------------ */
 
+// "Pass 2/2 · Step 1/4" during a two-pass Upscale, plain "Step 1/4" otherwise.
+function stepLabel(o, total) {
+  return `${o.pass ? `${o.pass} · ` : ""}Step ${o.step}${total ? `/${total}` : ""}`;
+}
+
 function updateInlineLivePreview(promptId, payload) {
   const card = document.querySelector(`.preview-card[data-prompt-id="${CSS.escape(promptId)}"]`);
   if (!card) return;
@@ -5067,7 +5082,7 @@ function updateInlineLivePreview(promptId, payload) {
   if (stepEl) {
     const srcTag = payload.source === "comfy_native" ? " · Native" : "";
     if (payload.step !== undefined) {
-      stepEl.textContent = (payload.total ? `Step ${payload.step}/${payload.total}` : `Step ${payload.step}`) + srcTag;
+      stepEl.textContent = stepLabel(payload, payload.total) + srcTag;
     } else if (payload.source === "comfy_native") {
       stepEl.textContent = "Native Preview";
     }
@@ -5414,7 +5429,7 @@ function revokeInlineCardUrl(promptId) {
 
 function updateJobProgressInPlace(job) {
   if (!job || !job.prompt_id) return;
-  const stepText = job.step ? `Step ${job.step}/${job.total_steps || state.steps}` : (job.status || "Running");
+  const stepText = job.step ? stepLabel(job, job.total_steps || state.steps) : (job.status || "Running");
   const card = document.querySelector(`.preview-card[data-prompt-id="${CSS.escape(job.prompt_id)}"]`);
   if (card) {
     const lbl = card.querySelector(".preview-step-label");
@@ -5666,6 +5681,8 @@ function populateSelectors() {
   state.krea2.scheduler = KREA2_LOCKED.scheduler;
   state.krea2.steps = KREA2_LOCKED.steps;
   state.megapixels = clampMegapixels(cfg.cf3090?.megapixels ?? 0.4);
+  state.upscale = !!cfg.cf3090?.upscale;
+  state.upscaleMp = clampMegapixels(cfg.cf3090?.upscale_mp ?? 1.0);
   state.hardware = { ...state.hardware, ...(cfg.hardware || {}) };
   state.loraQuantizedLayers = gen.lora_quantized_layers || "auto";
   const rawGenLoras = Array.isArray(gen.loras) ? gen.loras.map((r) => ({ ...r })) : [];
@@ -6731,6 +6748,23 @@ function wireUI() {
   });
   $("btn-direct-create").addEventListener("click", () => composerSubmit(true));
   $("btn-sequence").addEventListener("click", () => setSequenceMode(!state.sequenceMode));
+  const setUpscale = (on, mp = state.upscaleMp, immediate = true) => {
+    state.upscale = !!on;
+    state.upscaleMp = Math.max(0.5, Math.min(2.0, clampMegapixels(mp)));
+    syncModalityUI();
+    updatePreflightVramUI();
+    scheduleAutoSave(immediate);
+  };
+  $("btn-upscale")?.addEventListener("click", () => setUpscale(!state.upscale));
+  $("composer-upscale-mp")?.addEventListener("change", () => setUpscale(true, $("composer-upscale-mp").value));
+  attachWheelStepper($("upscale-pill-wrap"), $("composer-upscale-mp"), {
+    step: 0.1,
+    shiftStep: 0.2,
+    min: 0.5,
+    max: 2.0,
+    decimals: 1,
+    onChange: (next) => setUpscale(true, next, false),
+  });
 
   // ComfyUI Workflow Inspector
   $("btn-inspect-workflow").addEventListener("click", async () => {

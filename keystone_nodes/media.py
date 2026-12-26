@@ -28,7 +28,7 @@ import comfy.patcher_extension
 import comfy.utils
 from comfy.cli_args import args
 from comfy_api.latest import ComfyExtension, Input, InputImpl, Types, io, ui
-from .log import cf_log
+from .log import cf_log, cf_warn
 # Shared tensor fingerprint + VAE latent cache (also used by cf_reference.py, so a
 # ref cable and Masked Edit's identical source pixels encode once across nodes).
 from .cache import ENCODE_CACHE as _CF_ENCODE_CACHE
@@ -37,6 +37,7 @@ from .cache import cache_get as _cf_encode_cache_get
 from .cache import cache_put as _cf_encode_cache_put
 from .cache import vae_encode_cached as _cf_vae_encode_cached
 from comfy_extras.nodes_minimax_h3 import FPS as _H3_FPS
+from comfy_extras.nodes_minimax_h3 import MiniMaxH3LatentUpscaleWithModel
 from comfy_extras.nodes_minimax_h3 import align_frame_count as _h3_align_frame_count
 from comfy_extras.nodes_minimax_h3 import _empty_av_latent as _h3_empty_av_latent
 from comfy_extras.nodes_minimax_h3 import _encode_ref_audio as _h3_encode_ref_audio
@@ -2384,6 +2385,59 @@ class KeystoneH3Frameset(io.ComfyNode):
             int(out_w), int(out_h), int(duration_int_out), float(duration_float_out), int(snapped),
             int(upscale_w), int(upscale_h)
         )
+
+
+class KeystoneH3LatentUpscale(io.ComfyNode):
+    """Pass-2 latent for two-pass H3: resize only the video, keep the audio as clean context."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="KeystoneH3LatentUpscale",
+            display_name="Keystone H3 Latent Upscale",
+            category="Keystone/video",
+            search_aliases=["h3 upscale", "h3 hires", "two pass", "latent upscale minimax"],
+            description=(
+                "Upscales the video of a MiniMax H3 AV latent for a refine pass: 'model' runs a latent "
+                "upscale model (falls back to bilinear when none is wired), the others resize. Audio is "
+                "untouched and masked by audio_refine (0 keeps pass-1 audio exactly; the model still "
+                "attends to it, so lip sync holds)."
+            ),
+            inputs=[
+                io.Latent.Input("samples"),
+                io.Int.Input("width", default=768, min=32, max=nodes.MAX_RESOLUTION, step=16,
+                             tooltip="Wire Keystone H3 Frameset upscale_w."),
+                io.Int.Input("height", default=1344, min=32, max=nodes.MAX_RESOLUTION, step=16,
+                             tooltip="Wire Keystone H3 Frameset upscale_h."),
+                io.Combo.Input("method", options=["model", "bilinear", "bislerp", "nearest-exact"], default="model"),
+                io.Float.Input("audio_refine", default=0.0, min=0.0, max=1.0, step=0.05,
+                               tooltip="Audio denoise in the refine pass. 0 keeps pass-1 audio, 1 re-generates it."),
+                io.LatentUpscaleModel.Input("upscale_model", optional=True),
+            ],
+            outputs=[io.Latent.Output()],
+        )
+
+    @classmethod
+    def execute(cls, samples, width, height, method="model", audio_refine=0.0, upscale_model=None) -> io.NodeOutput:
+        if method == "model" and upscale_model is None:
+            cf_warn("[Keystone H3 Latent Upscale] method 'model' without an upscale_model; using bilinear.")
+            method = "bilinear"
+        latents = samples["samples"]
+        if method == "model":
+            out = dict(MiniMaxH3LatentUpscaleWithModel.execute(upscale_model, samples, width, height).result[0])
+        else:
+            video = latents.tensors[0] if latents.is_nested else latents
+            video = comfy.utils.common_upscale(video, width // 16, height // 16, method, "disabled")
+            out = samples.copy()
+            out["samples"] = comfy.nested_tensor.NestedTensor((video, latents.tensors[1])) if latents.is_nested else video
+            out.pop("noise_mask", None)
+        if latents.is_nested:
+            video, audio = out["samples"].tensors
+            out["noise_mask"] = comfy.nested_tensor.NestedTensor((
+                torch.ones_like(video[:, :1]),
+                torch.full_like(audio[:, :1], float(audio_refine)),
+            ))
+        return io.NodeOutput(out)
 
 
 

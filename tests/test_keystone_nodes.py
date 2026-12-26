@@ -11,7 +11,7 @@ if str(KEYSTONE_ROOT) not in sys.path:
     sys.path.insert(0, str(KEYSTONE_ROOT))
 
 
-def test_keystone_nodes_register_all_16_and_schedulers():
+def test_keystone_nodes_register_all_17_and_schedulers():
     if str(COMFY_ROOT) not in sys.path:
         sys.path.insert(0, str(COMFY_ROOT))
 
@@ -29,6 +29,7 @@ def test_keystone_nodes_register_all_16_and_schedulers():
             "KeystoneCurveAttnSparse",
             "KeystoneCurveAttnCache",
             "KeystoneH3Frameset",
+            "KeystoneH3LatentUpscale",
             "KeystoneLoadVideo",
             "KeystoneReferenceEncodes",
             "KeystoneReferenceGeneration",
@@ -133,7 +134,7 @@ def test_cflora_branch_fast_path_and_block_dispatch_cpu():
     import types
     import torch
     from collections import OrderedDict
-    from keystone_nodes.loras.branch import CFLoraBank, CFLoraBranch
+    from keystone_nodes.loras.branch import CFLoraBank, CFLoraBranch, fuse
     from keystone_nodes.curve_attn.blocks import CurveBlockDispatch
     from keystone_nodes.live_preview.preview import _rgb_tensor_to_pil
 
@@ -141,7 +142,7 @@ def test_cflora_branch_fast_path_and_block_dispatch_cpu():
     torch.manual_seed(0)
     up = torch.randn((4, 2), dtype=torch.float32)
     down = torch.randn((2, 3), dtype=torch.float32)
-    bank = CFLoraBank(OrderedDict([("blk.lin", (up, down))]))
+    bank = CFLoraBank(OrderedDict([("blk.lin", fuse([(up, down, 1.0)], torch.float32))]))
     patcher = types.SimpleNamespace(model=bank)
     base = lambda x: x[:, :4] if x.shape[-1] >= 4 else torch.cat([x, x[:, :1]], dim=-1)
     branch = CFLoraBranch(patcher, "blk.lin", base)
@@ -164,3 +165,94 @@ def test_cflora_branch_fast_path_and_block_dispatch_cpu():
     assert len(pils_f) == 2 and pils_f[0].size == (8, 8)
     pils_u = _rgb_tensor_to_pil(torch.zeros((2, 8, 8, 3), dtype=torch.uint8))
     assert len(pils_u) == 2 and pils_u[0].size == (8, 8)
+
+
+def test_live_preview_shows_both_upscale_passes_without_a_noise_frame_between_cpu(monkeypatch):
+    if str(COMFY_ROOT) not in sys.path:
+        sys.path.insert(0, str(COMFY_ROOT))
+    import time
+    import types
+    import torch
+    import comfy.latent_formats
+    import comfy.utils
+    from keystone_nodes.live_preview import preview
+
+    monkeypatch.setattr(preview, "load_tae_decoder", lambda *a, **k: None)  # latent2rgb, no model
+    monkeypatch.setattr(preview, "_encode_frames", lambda *a, **k: ("b64", 8, 8, "image/webp"))
+    model = types.SimpleNamespace(latent_format=comfy.latent_formats.MiniMaxH3Video())
+    owner = types.SimpleNamespace(model_patcher=types.SimpleNamespace(model=model))
+    wrapper = preview._H3PreviewWrapper("7", 0, 24, 64, 2)
+    sent: list[dict] = []
+    monkeypatch.setattr(wrapper, "_send", lambda payload, *a, **k: sent.append(dict(payload)))
+
+    def run_pass(h, w, sigmas):
+        sent.clear()
+        latent, shapes = comfy.utils.pack_latents([torch.randn(1, 24, 2, h, w), torch.randn(1, 32, 2, 9)])
+
+        def sample(noise, latent_image, sampler, sig, mask, callback, *a, **k):
+            for i in range(len(sig) - 1):
+                time.sleep(0.05)  # let the encode worker take each frame
+                callback(i, latent, latent, len(sig) - 1)
+            return latent
+
+        sample.class_obj = owner
+        wrapper(sample, latent, latent, None, torch.tensor(sigmas), None, None, True, 0, latent_shapes=shapes)
+        progress = [p["step"] for p in sent if "image" not in p]
+        return progress, sorted({p["step"] for p in sent if "image" in p})
+
+    assert run_pass(4, 6, [1.0, 0.9, 0.7, 0.4, 0.0]) == ([0, 1, 2, 3, 4], [0, 1, 3, 4])
+    # Pass 2 starts from pass 1's video: its frame stays up until pass 2 has one of its own.
+    assert run_pass(6, 10, [0.89, 0.7, 0.4, 0.0]) == ([0, 1, 2, 3], [1, 3])
+
+
+def test_lora_branch_skips_the_zero_blocks_of_stacked_qkv_factors_cpu(monkeypatch):
+    """Lightx2v Turbo LoRAs stack separate q/k/v LoRAs into one factor that is 2/3 zeros."""
+    if str(COMFY_ROOT) not in sys.path:
+        sys.path.insert(0, str(COMFY_ROOT))
+    import torch
+    from comfy.model_patcher import ModelPatcher
+    from keystone_nodes.loras import branch as branch_mod
+
+    monkeypatch.setattr(branch_mod, "_BRANCH_ROW_CHUNK", 4)
+    torch.manual_seed(0)
+    turbo = (torch.block_diag(*(torch.randn(4, 2) for _ in range(3))), torch.randn(6, 5), 0.5)
+    style = (torch.randn(12, 3), torch.randn(3, 5), 0.8)
+    full = lambda rows: sum(s * (rows @ d.t()) @ u.t() for u, d, s in contributions)
+
+    for contributions, stored in (([turbo], 12 * 2 + 6 * 5), ([style, turbo], 12 * (2 + 3) + (6 + 3) * 5)):
+        model = torch.nn.Module()
+        model.qkv = torch.nn.Linear(5, 12, bias=False)
+        base = model.qkv.weight.detach().clone()
+        cpu = torch.device("cpu")
+        patcher = ModelPatcher(model, load_device=cpu, offload_device=cpu)
+        assert branch_mod.attach(patcher, {"qkv": contributions}, torch.float32, "t") == stored * 4
+        forward = patcher.object_patches["qkv.forward"]
+
+        x = torch.randn(10, 5)
+        with torch.no_grad():
+            assert torch.allclose(forward(x), x @ base.t() + full(x), atol=1e-5)
+        x3 = torch.randn(2, 5, 5, requires_grad=True)  # autograd takes the out-of-place path
+        assert torch.allclose(forward(x3), x3 @ base.t() + full(x3), atol=1e-5)
+
+
+def test_h3_latent_upscale_resizes_video_only_and_masks_audio_cpu():
+    if str(COMFY_ROOT) not in sys.path:
+        sys.path.insert(0, str(COMFY_ROOT))
+    import torch
+    import comfy.nested_tensor
+    from custom_nodes.keystone_nodes.media import KeystoneH3LatentUpscale
+
+    video = torch.randn(1, 24, 7, 30, 17)  # 480x272 render
+    audio = torch.randn(1, 32, 2, 116)
+    samples = {"samples": comfy.nested_tensor.NestedTensor((video, audio))}
+
+    # 'model' without a model falls back to a plain resize instead of failing
+    for method, refine in (("bilinear", 0.0), ("model", 0.35)):
+        out = KeystoneH3LatentUpscale.execute(samples, 768, 432, method=method, audio_refine=refine).result[0]
+        v, a = out["samples"].tensors
+        assert v.shape == (1, 24, 7, 27, 48)
+        assert torch.equal(a, audio)
+        mv, ma = out["noise_mask"].tensors
+        assert mv.shape == (1, 1, 7, 27, 48) and bool((mv == 1).all())
+        assert ma.shape == (1, 1, 2, 116) and torch.allclose(ma, torch.full_like(ma, refine))
+    assert "noise_mask" not in samples

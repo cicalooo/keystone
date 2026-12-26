@@ -368,29 +368,29 @@ KV_BYTES_PER_ELEM: dict[str, float] = {
 # to dense PyTorch SDPA: Kitchen int8 dense -10%, VSA 10% -18%, Sol tau 1.3 -30..-40%.
 # QKV "auto" keeps QKV resident for moderate clips (skips chunked Sol's first-step stats pass)
 # and streams it in chunks for long/large/multi-ref clips (lowest VRAM). Every sparse preset
-# falls back to Kitchen int8 dense for short sequences, the protected dense step and
-# unsupported GPUs.
+# falls back to Kitchen int8 dense for short sequences and unsupported GPUs. No preset runs a
+# dense step by default; dense_steps "0-0" or "1" adds one back.
 DEFAULT_ATTENTION_PRESET = "h3_auto"
 
 ATTENTION_PRESETS: dict[str, dict[str, Any]] = {
     "h3_auto": {
-        "label": "Auto · RTX 3090 tuned (Sol-Attn, VSA on VSA checkpoints)",
+        "label": "Auto · RTX 3090 tuned (Sol-Attn, SLA / VSA when trained for it)",
         "short_label": "Auto",
         "backend": "curveattn",
         "selection": "auto",
-        "tau": 1.3,
+        "tau": 1.5,
         "tau_end": -1.0,
         "keep_percent": 10.0,
         "keep_percent_end": -1.0,
         "min_tokens": 12288,
-        "dense_steps": "1",
+        "dense_steps": "",
         "dense_last_steps": 0,
         "protect_audio": True,
         "protect_prefix": False,
         "qkv_mode": "auto",
         "dense_backend": "comfy_kitchen_int8",
         "supports_cache": True,
-        "vram_note": "Sol-Attn tau 1.3 on stock checkpoints (~1.4x faster attention steps than dense); "
+        "vram_note": "Sol-Attn tau 1.5 on stock checkpoints; SLA 15% with the Turbo-SLA LoRA; "
                      "VSA 10% when the checkpoint carries the VSA coarse gate.",
     },
     "h3_sol_quality": {
@@ -401,7 +401,7 @@ ATTENTION_PRESETS: dict[str, dict[str, Any]] = {
         "tau": 1.0,
         "tau_end": -1.0,
         "min_tokens": 12288,
-        "dense_steps": "1",
+        "dense_steps": "",
         "dense_last_steps": 0,
         "protect_audio": True,
         "protect_prefix": False,
@@ -411,7 +411,7 @@ ATTENTION_PRESETS: dict[str, dict[str, Any]] = {
         "vram_note": "Routes more key blocks exactly; closest sparse result to dense, ~8% slower than Auto.",
     },
     "h3_sol_fast": {
-        "label": "Sol-Attn · Fast (tau 1.6, no dense step)",
+        "label": "Sol-Attn · Fast (tau 1.6)",
         "short_label": "Sol Fast",
         "backend": "curveattn",
         "selection": "sol-attn",
@@ -425,7 +425,25 @@ ATTENTION_PRESETS: dict[str, dict[str, Any]] = {
         "qkv_mode": "auto",
         "dense_backend": "comfy_kitchen_int8",
         "supports_cache": True,
-        "vram_note": "Sparsest routing and skips the protected dense step; for drafts and long clips.",
+        "vram_note": "Sparsest Sol-Attn routing; for drafts and long clips.",
+    },
+    "h3_sla": {
+        "label": "SLA 15% (for the Turbo-SLA LoRA)",
+        "short_label": "SLA",
+        "backend": "curveattn",
+        "selection": "sla",
+        "keep_percent": 15.0,
+        "keep_percent_end": -1.0,
+        "min_tokens": 12288,
+        "dense_steps": "",
+        "dense_last_steps": 0,
+        "protect_audio": True,
+        "protect_prefix": False,
+        "qkv_mode": "auto",
+        "dense_backend": "comfy_kitchen_int8",
+        "supports_cache": True,
+        "vram_note": "85% sparse, as Lightx2v trained the Turbo-SLA LoRA. Auto picks it for that LoRA; "
+                     "other LoRAs were not trained for it.",
     },
     "h3_vsa": {
         "label": "VSA 10% (for VSA-distilled checkpoints)",
@@ -435,7 +453,7 @@ ATTENTION_PRESETS: dict[str, dict[str, Any]] = {
         "keep_percent": 10.0,
         "keep_percent_end": -1.0,
         "min_tokens": 12288,
-        "dense_steps": "1",
+        "dense_steps": "",
         "dense_last_steps": 0,
         "protect_audio": False,
         "protect_prefix": False,
@@ -840,6 +858,16 @@ class Keystone3090Config:
     load_video_short_side: int = 480
     save_encoder: str = "auto"
     save_crf: float = 18.0
+    # Two-pass Upscale: base pass at megapixels, latent upscale to upscale_mp, short refine pass.
+    upscale: bool = False
+    upscale_mp: float = 1.0
+    upscale_method: str = "auto"  # auto (model when installed, else latent) | model | latent
+    upscale_model: str = "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors"
+    # shortcut: refine defaults are best guesses for the turbo models on a 3090; retune from real runs.
+    upscale_strength_model: float = 0.4
+    upscale_strength_latent: float = 0.55
+    upscale_steps: int = 4
+    upscale_audio_refine: float = 0.0  # 0 keeps pass-1 audio exactly
 
 
 @dataclass
@@ -848,10 +876,10 @@ class AttentionConfig:
     auto_vram_guard: bool = True
     keep_percent: float = 10.0
     keep_percent_end: float = -1.0
-    tau: float = 1.3
+    tau: float = 1.5
     tau_end: float = -1.0
     qkv_mode: str = "auto"
-    dense_steps: str = "1"
+    dense_steps: str = ""
     dense_last_steps: int = 0
     min_tokens: int = 12288
     protect_audio: bool = True
@@ -1177,6 +1205,13 @@ class H3GenerationRequest:
     loras: list[dict[str, Any]] = field(default_factory=list)
     lora_quantized_layers: str | None = None
     filename_prefix: str = "video/keystone"
+    # Two-pass Upscale; None = the cf3090 default.
+    upscale: bool | None = None
+    upscale_mp: float | None = None
+    upscale_method: str | None = None
+    upscale_strength: float | None = None
+    upscale_steps: int | None = None
+    upscale_audio_refine: float | None = None
 
 
 def _safetensors_comfy_quant_ok(path: Path) -> bool:
@@ -1479,6 +1514,7 @@ def discover_local_models(
     )
 
     taes = _scan_comfy_dirs(("vae_approx",), (".safetensors", ".pth"))
+    latent_upscalers = _scan_comfy_dirs(("latent_upscale_models",), (".safetensors",))
     raw_loras = _scan_comfy_dirs(("loras",), (".safetensors",))
     h3_loras = [l for l in raw_loras if _is_h3_lora(l)]
     krea2_edit_loras: dict[str, list[str]] = {
@@ -1784,6 +1820,7 @@ def discover_local_models(
         "h3_image_vaes": h3_image_vaes,
         "moss_vaes": moss_vaes,
         "tae_decoders": taes,
+        "latent_upscalers": latent_upscalers,
         "loras": loras,
         "h3_loras": h3_loras,
         "krea2_edit_loras": krea2_edit_loras,

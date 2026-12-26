@@ -68,6 +68,8 @@ def _bucket_for_subdir(subdir: str, discovered: dict[str, Any]) -> list[str]:
         return list(discovered.get("tae_decoders") or [])
     if subdir == "loras":
         return list(discovered.get("loras") or [])
+    if subdir == "latent_upscale_models":
+        return list(discovered.get("latent_upscalers") or [])
     if subdir in ("llm", "llm_gguf"):
         return list(discovered.get("llms_gguf") or []) + list(discovered.get("mmprojs") or [])
     return []

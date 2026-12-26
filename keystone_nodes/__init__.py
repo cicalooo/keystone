@@ -13,6 +13,7 @@ from .loras.sidecars import ensure_load_hook as ensure_h3_adaln_sidecar_hook
 from .media import (
     KeystoneH3AddGuide,
     KeystoneH3Frameset,
+    KeystoneH3LatentUpscale,
     KeystoneLoadVideo,
     KeystoneSaveVideo,
 )
@@ -31,6 +32,7 @@ KEYSTONE_NODES: list[type[io.ComfyNode]] = [
     KeystoneCurveAttnSparse,
     KeystoneCurveAttnCache,
     KeystoneH3Frameset,
+    KeystoneH3LatentUpscale,
     KeystoneLoadVideo,
     KeystoneReferenceEncodes,
     KeystoneReferenceGeneration,

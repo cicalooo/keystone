@@ -1626,7 +1626,8 @@ class _H3PreviewWrapper:
                 "sigma": sigmas_list[0] if sigmas_list else None, "sigmas": sigmas_list}
         self._send(init, run_id, prompt_id, target_client_id)
         try:
-            if sigmas is not None and len(sigmas) > 0:
+            # Below full noise (Upscale pass 2) the panel keeps the previous pass's video instead.
+            if sigmas_list and sigmas_list[0] >= 0.999:
                 s0 = sigmas[0].to(noise.device)
                 video0 = comfy.utils.unpack_latents(noise * s0, latent_shapes)[0]
                 frames0, idx0, source0, pixel_total0 = _cheap_frames(video0, still=True)

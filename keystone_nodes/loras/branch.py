@@ -9,7 +9,9 @@ N LoRAs on one Linear are fused along the rank axis,
 
     sum_i s_i * B_i @ A_i @ x  ==  [s_1 B_1 | ... | s_N B_N] @ [A_1; ...; A_N] @ x
 
-so a ten-LoRA stack still costs one extra matmul pair per layer.
+so a ten-LoRA stack still costs one extra matmul pair per layer. LoRAs that stack
+separate q/k/v factors into one fused qkv (Lightx2v H3 Turbo) have a B that is 2/3
+zeros: only its three diagonal blocks are stored and multiplied.
 
 Only used for plain 2-D LoRA factors on ``diffusion_model.*.weight`` keys whose
 weight is a ``QuantizedTensor`` (mode ``auto``) or always (mode ``branch``).
@@ -36,13 +38,15 @@ _BRANCH_ROW_CHUNK = 16384
 class CFLoraBank(nn.Module):
     """Holds every runtime branch's factors as one movable, accountable module."""
 
-    def __init__(self, pairs: "OrderedDict[str, tuple[torch.Tensor, torch.Tensor]]"):
+    def __init__(self, pairs: "OrderedDict[str, tuple[torch.Tensor, torch.Tensor, list]]"):
         super().__init__()
         self.index: dict[str, int] = {}
-        for i, (name, (up, down)) in enumerate(pairs.items()):
+        self.spans: dict[str, list] = {}
+        for i, (name, (up, down, spans)) in enumerate(pairs.items()):
             self.register_parameter(f"up{i}", nn.Parameter(up, requires_grad=False))
             self.register_parameter(f"down{i}", nn.Parameter(down, requires_grad=False))
             self.index[name] = i
+            self.spans[name] = spans
 
     def get(self, name: str):
         i = self.index[name]
@@ -66,6 +70,11 @@ class CFLoraBranch:
         self._up_key = f"up{idx}"
         self._down_key = f"down{idx}"
         self._params = self.bank._parameters
+        self._spans = self.bank.spans[name]
+
+    def _add(self, out, h, up):
+        for rows, up_cols, h_cols in self._spans:
+            out[:, rows].addmm_(h[:, h_cols], up[rows, up_cols].t())
 
     def __call__(self, input: torch.Tensor, *args, **kwargs):
         out = self.original(input, *args, **kwargs)
@@ -99,15 +108,14 @@ class CFLoraBranch:
                     del down_w
                     if h.dtype != out_dtype:
                         h = h.to(out_dtype)
-                    out_2d.addmm_(h, up_w.t())
+                    self._add(out_2d, h, up_w)
                     return out
-                up_t = up_w.t()
                 for start in range(0, rows, _BRANCH_ROW_CHUNK):
                     end = start + _BRANCH_ROW_CHUNK
                     h = F.linear(inp_2d[start:end], down_w)
                     if h.dtype != out_dtype:
                         h = h.to(out_dtype)
-                    out_2d[start:end].addmm_(h, up_t)
+                    self._add(out_2d[start:end], h, up_w)
                     del h
                 return out
         h = F.linear(input, down_w)
@@ -115,7 +123,9 @@ class CFLoraBranch:
         if h.dtype != out_dtype:
             h = h.to(out_dtype)
         up_w = up if (up.device == out_dev and up.dtype == out_dtype) else comfy.model_management.cast_to_device(up, out_dev, out_dtype)
-        delta = F.linear(h, up_w)
+        delta = h.new_zeros(*h.shape[:-1], up_w.shape[0])
+        for rows, up_cols, h_cols in self._spans:
+            delta[..., rows] += F.linear(h[..., h_cols], up_w[rows, up_cols])
         del h, up_w
         if (type(out) is torch.Tensor
                 and not (out.requires_grad or delta.requires_grad)
@@ -124,28 +134,51 @@ class CFLoraBranch:
         return out + delta
 
 
-def fuse(contributions, compute_dtype):
-    """Concatenate per-LoRA ``(up, down, scale)`` triples into one pair.
+def _qkv_blocks(up):
+    """The three diagonal blocks of a stacked q/k/v ``up``, one above the other, or None if it is not one."""
+    if up.ndim != 2 or up.shape[0] % 3 or up.shape[1] % 3:
+        return None
+    n, r = up.shape[0] // 3, up.shape[1] // 3
+    for i in range(3):
+        band = up[i * n:(i + 1) * n]
+        if band[:, :i * r].any() or band[:, (i + 1) * r:].any():
+            return None
+    return torch.cat([up[i * n:(i + 1) * n, i * r:(i + 1) * r] for i in range(3)])
 
-    The strength/alpha scale is folded into ``up``.
+
+def fuse(contributions, compute_dtype):
+    """Concatenate per-LoRA ``(up, down, scale)`` triples into one ``(up, down, spans)``.
+
+    The strength/alpha scale is folded into ``up``. ``spans`` lists the matmuls as
+    ``(output rows, up columns, down rows)`` slices.
     """
-    ups, downs = [], []
+    split, full = [], []
     for up, down, scale in contributions:
-        ups.append((up.to(torch.float32) * float(scale)).to(compute_dtype))
-        downs.append(down.to(compute_dtype))
-    if len(ups) == 1:
-        return ups[0], downs[0]
-    return torch.cat(ups, dim=1).contiguous(), torch.cat(downs, dim=0).contiguous()
+        up = (up.to(torch.float32) * float(scale)).to(compute_dtype)
+        blocks = _qkv_blocks(up)
+        (full if blocks is None else split).append((up if blocks is None else blocks, down.to(compute_dtype)))
+    spans, col, row = [], 0, 0
+    for up, _ in split:
+        n, r = up.shape[0] // 3, up.shape[1]
+        spans += [(slice(i * n, (i + 1) * n), slice(col, col + r), slice(row + i * r, row + (i + 1) * r))
+                  for i in range(3)]
+        col, row = col + r, row + 3 * r
+    if full:
+        spans.append((slice(None), slice(col, None), slice(row, None)))
+    pairs = split + full
+    if len(pairs) == 1:
+        return (*pairs[0], spans)
+    return torch.cat([up for up, _ in pairs], dim=1), torch.cat([down for _, down in pairs], dim=0), spans
 
 
 def attach(model_patcher, per_module, compute_dtype, tag: str) -> int:
-    """Build the bank, register it for VRAM accounting, patch every forward."""
+    """Build the bank, register it for VRAM accounting, patch every forward. Returns the bank's bytes."""
     if not per_module:
         return 0
 
     import comfy.model_patcher
 
-    pairs: "OrderedDict[str, tuple[torch.Tensor, torch.Tensor]]" = OrderedDict()
+    pairs: "OrderedDict[str, tuple[torch.Tensor, torch.Tensor, list]]" = OrderedDict()
     for module_path, contributions in per_module.items():
         pairs[module_path] = fuse(contributions, compute_dtype)
 
@@ -163,14 +196,4 @@ def attach(model_patcher, per_module, compute_dtype, tag: str) -> int:
         model_patcher.add_object_patch(forward_key, CFLoraBranch(bank_patcher, module_path, original))
         # Match core BypassHook so fused linear_input_act / CombinedLinear paths do not bypass .forward.
         model_patcher.add_object_patch(f"{module_path}.comfy_force_forward", True)
-    return len(pairs)
-
-
-def bank_bytes(per_module, compute_dtype) -> int:
-    """Approximate VRAM the bank will occupy, for reporting."""
-    itemsize = torch.empty((), dtype=compute_dtype).element_size()
-    total = 0
-    for contributions in per_module.values():
-        for up, down, _ in contributions:
-            total += (up.numel() + down.numel()) * itemsize
-    return total
+    return sum(p.numel() * p.element_size() for p in bank.parameters())

@@ -387,6 +387,106 @@
       ]
     },
     {
+      "id": "minimax_h3_turbo_loras",
+      "name": "MiniMax H3 Turbo LoRAs (Lightx2v · 4/8-step Ref2V + FL2V)",
+      "modality": "video",
+      "category": "LoRA",
+      "repo": "lightx2v/Minimax-h3-Turbo",
+      "description": "Lightx2v/ModelTC step-distilled LoRAs, 768p, ComfyUI format: Ref2V 4-step v1.0 and 8-step v1.0 for the Ref2VA checkpoint, FL2V 4-step v1.3 and 8-step v1.2 for FL2VA. Strength 1.0, CFG 1.0, steps matching the file name. Works on pruned and full checkpoints. Add from the H3 LoRA stack.",
+      "est_vram_gib": 2.0,
+      "files": [
+        {
+          "slot": "turbo_lora",
+          "repo_path": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+          "filename": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+          "subdir": "loras",
+          "size_gb": 2.0,
+          "required": false
+        },
+        {
+          "slot": "turbo_lora",
+          "repo_path": "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+          "filename": "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+          "subdir": "loras",
+          "size_gb": 2.0,
+          "required": false
+        },
+        {
+          "slot": "turbo_lora",
+          "repo_path": "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+          "filename": "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+          "subdir": "loras",
+          "size_gb": 2.0,
+          "required": false
+        },
+        {
+          "slot": "turbo_lora",
+          "repo_path": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+          "filename": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+          "subdir": "loras",
+          "size_gb": 2.1,
+          "required": false
+        }
+      ]
+    },
+    {
+      "id": "minimax_h3_turbo_sla_lora",
+      "name": "MiniMax H3 Turbo-SLA LoRA (FL2V · 4-step, 85% sparse)",
+      "modality": "video",
+      "category": "LoRA",
+      "repo": "lightx2v/Minimax-h3-Turbo-SLA",
+      "description": "Lightx2v FL2V 4-step LoRA trained with SLA sparse attention at 85% sparsity (768p). Pair with the CurveAttn Sparse 'sla' rule; strength 1.0, CFG 1.0, 4 steps. FL2VA only.",
+      "est_vram_gib": 2.0,
+      "files": [
+        {
+          "slot": "turbo_lora",
+          "repo_path": "minimax_h3_fl2v_turbo_4step_v0.1_768p_sla_comfyui_bf16.safetensors",
+          "filename": "minimax_h3_fl2v_turbo_4step_v0.1_768p_sla_comfyui_bf16.safetensors",
+          "subdir": "loras",
+          "size_gb": 2.0,
+          "required": false
+        }
+      ]
+    },
+    {
+      "id": "minimax_h3_fasth3_lora",
+      "name": "MiniMax H3 FastH3 DMD2 LoRA (FL2VA · 4-step, pruned)",
+      "modality": "video",
+      "category": "LoRA",
+      "repo": "drozbay/MiniMax-H3-FastH3-Preview-LoRA",
+      "description": "FastVideo FastH3 4-step DMD2 extraction for pruned FL2VA checkpoints (rank 128). Strength 1.0, Euler, Simple, CFG 1.0, exactly 4 steps; other step counts are off-distribution. No Ref2VA version.",
+      "est_vram_gib": 1.3,
+      "files": [
+        {
+          "slot": "turbo_lora",
+          "repo_path": "loras/minimax_h3_fl2va_fasth3_preview_v0.2_lora_pruned_rank128_fp16.safetensors",
+          "filename": "minimax_h3_fl2va_fasth3_preview_v0.2_lora_pruned_rank128_fp16.safetensors",
+          "subdir": "loras",
+          "size_gb": 1.33,
+          "required": false
+        }
+      ]
+    },
+    {
+      "id": "minimax_h3_latent_upscaler",
+      "name": "MiniMax H3 Latent Upscaler (3D Conv · two-pass Upscale)",
+      "modality": "video",
+      "category": "Upscaler",
+      "repo": "LBH-123-AI/Minimax_h3_latent_Upscaler",
+      "description": "Community 24-channel H3 latent upscaler (Apache-2.0) used by the composer's two-pass Upscale 'model' method: upscales the base-pass video latent without a VAE round trip, then a short refine pass restores detail.",
+      "est_vram_gib": 1.5,
+      "files": [
+        {
+          "slot": "latent_upscaler",
+          "repo_path": "minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
+          "filename": "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
+          "subdir": "latent_upscale_models",
+          "size_gb": 0.69,
+          "required": true
+        }
+      ]
+    },
+    {
       "id": "moss_image_turbo_int8",
       "name": "MOSS Image Turbo (int8)",
       "modality": "image",

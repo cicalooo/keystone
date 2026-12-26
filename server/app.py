@@ -120,6 +120,27 @@ _LEGACY_VIDEO_MODES = {"V2V_GUIDE": "REF2VA", "FL2VA": "I2VA"}
 def _normalize_video_mode(mode: Any) -> str:
     m = str(mode or "").strip().upper()
     return _LEGACY_VIDEO_MODES.get(m, m)
+
+
+_UPSCALE_BODY_FIELDS = {
+    "upscale": bool, "upscale_mp": float, "upscale_method": str,
+    "upscale_strength": float, "upscale_steps": int, "upscale_audio_refine": float,
+}
+
+
+def _upscale_fields(body: dict[str, Any]) -> dict[str, Any]:
+    """Two-pass Upscale request fields present in the body; the builder clamps the values."""
+    out: dict[str, Any] = {}
+    for key, cast in _UPSCALE_BODY_FIELDS.items():
+        if body.get(key) is None:
+            continue
+        try:
+            out[key] = cast(body[key])
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = STUDIO_ROOT / "web"
 SESSION_COOKIE = "keystone_chat_session"
@@ -556,8 +577,9 @@ class StudioServer:
         pct = int(round((step / total) * 100))
         bar = _progress_bar(step, total)
         LOGGER.info(
-            "[comfy] [%s] Step %d/%d (%d%%) [%s] | %.1fs/step | elapsed %s | ETA %s",
+            "[comfy] [%s] %sStep %d/%d (%d%%) [%s] | %.1fs/step | elapsed %s | ETA %s",
             pid[:8],
+            f"{t['pass']} · " if t.get("pass") else "",
             step,
             total,
             pct,
@@ -635,6 +657,12 @@ class StudioServer:
                             ctype = nspec.get("class_type") or ""
                             label = f"{title} ({ctype})" if (title and ctype and title != ctype) else (title or ctype or node_str)
                     t["last_node_label"] = label
+                    samplers = ((job.get("meta") or {}).get("sampler_node_ids") or []) if job else []
+                    t["pass"] = ""
+                    if len(samplers) > 1 and node_str in samplers:
+                        # Each Upscale pass counts its steps from 1 again.
+                        t.update(last_step=0, last_step_at=time.monotonic(), step_times=[])
+                        t["pass"] = f"Pass {samplers.index(node_str) + 1}/{len(samplers)}"
                     LOGGER.info("[comfy] [%s] Node %s: %s", pid[:8], node_str, label)
 
         elif ev_type == "progress":
@@ -652,6 +680,8 @@ class StudioServer:
                     job = self.store.update_job_by_prompt_id(prompt_id, status="running", step=val, total_steps=mx)
                 except VaultLockedError:
                     job = None
+                if job:
+                    job["pass"] = self._ensure_timing(str(prompt_id)).get("pass", "")
                 await self.broadcast({"type": "job_progress", "prompt_id": prompt_id, "step": val, "total": mx, "job": job})
 
         elif ev_type in ("keystone_live_preview", "minimax_h3_preview"):
@@ -676,6 +706,7 @@ class StudioServer:
                 except VaultLockedError:
                     pass
             enriched = dict(data)
+            enriched["pass"] = self._job_timing.get(pid, {}).get("pass", "")
             enriched.setdefault("source", "keystone_taehv")
             enriched.setdefault("modality", "video")
             await self.broadcast(
@@ -1963,6 +1994,7 @@ class StudioServer:
             subjects=subject_plan.summaries() if subject_plan else [],
             loras=list(loras_in or []),
             lora_quantized_layers=body.get("lora_quantized_layers") or cfg.generation.lora_quantized_layers,
+            **_upscale_fields(body),
         )
         return req, attachments
 

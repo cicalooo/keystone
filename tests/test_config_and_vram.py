@@ -127,7 +127,7 @@ def test_local_comfy_model_discovery_and_gguf_present(tmp_path):
 
 
 def test_attention_and_cache_presets_complete():
-    expected = {"h3_auto", "h3_sol_quality", "h3_sol_fast", "h3_vsa", "h3_dense"}
+    expected = {"h3_auto", "h3_sol_quality", "h3_sol_fast", "h3_sla", "h3_vsa", "h3_dense"}
     assert set(ATTENTION_PRESETS.keys()) == expected
     assert "turbo_safe" in CACHE_PRESETS
     assert "off" in CACHE_PRESETS

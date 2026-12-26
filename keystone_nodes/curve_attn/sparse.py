@@ -147,7 +147,7 @@ class SparseState:
     sol_unavailable_reason = None
 
     def __init__(self, *, dense_attention, selection="sla", keep_ratio=.2,
-                 keep_ratio_end=None, tau=1.3, tau_end=None, min_tokens=12288,
+                 keep_ratio_end=None, tau=1.5, tau_end=None, min_tokens=12288,
                  dense_steps=frozenset(), dense_last_steps=0, tail=False, token_aug=0,
                  protect_audio=False, protect_prefix=False, disable_fp16_accum=True,
                  sigma_start=None, sigma_end=None, dense_backend="comfy_kitchen_int8",
@@ -903,7 +903,7 @@ def make_step_wrapper(state: SparseState):
 # ---------------------------------------------------------------- apply
 
 def apply_sparse(model, *, selection="sla", keep_percent=20.0, keep_percent_end=-1.0,
-                 tau=1.3, tau_end=-1.0, min_tokens=12288, dense_steps="1",
+                 tau=1.5, tau_end=-1.0, min_tokens=12288, dense_steps="",
                  dense_last_steps=0, start_percent=0.0, end_percent=1.0, extra_tokens=0,
                  tail=False, protect_audio=False, protect_prefix=False,
                  disable_fp16_accum=True, dense_backend="comfy_kitchen_int8",
